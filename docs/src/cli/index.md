@@ -1,0 +1,208 @@
+# [Command-Line Interface](@id cli)
+
+!!! warning "Design, not yet implemented"
+    This section is the contract the command-line interface is being built to. No command exists yet. Items marked
+    **Open** are not decided.
+
+CrowdPhot runs as a sequence of *stages*, each of which can be run from the command line. A stage reads its inputs
+from disk and writes everything the next stage needs, so a run can be driven from any language: a shell script,
+Python, or a SLURM job array. The same stages are Julia functions in the package; a command is a thin wrapper around
+its function and gives the same results.
+
+## Stages
+
+| Command | What it does | Unit |
+|:--|:--|:--|
+| `crowdphot query` | the reference catalog (Gaia) for the run's area, from a TAP service ([page](@ref cli_query)) | the run |
+| `crowdphot photometry image` | photometry of each image alone, with PSF refinement and, given a reference catalog, astrometry ([page](@ref cli_photometry_image)) | image |
+| `crowdphot register` | registration across the images, from their single-image catalogs ([page](@ref cli_register)) | the image set |
+| `crowdphot plan` | the tile plan of a joint fit | the target |
+| `crowdphot photometry joint` | the joint fit of all images, tile by tile | job |
+| `crowdphot merge` | each cell's catalog and products from its tiles | cell |
+| `crowdphot report` | the status of every unit | |
+
+`photometry image` stands alone: its outputs are finished per-image catalogs. The later stages build a joint
+catalog from them.
+
+## Invocation
+
+```
+crowdphot <command> <config.toml> [--image k | --job j | --cell c] [--rerun-stale | --keep-stale]
+```
+
+Without a unit, a command runs every unit of its stage and skips those already finished. With one, it runs only
+that unit, as a job-array task does. `--rerun-stale` and `--keep-stale` choose what happens to finished units that
+no longer match the configuration ([stale units](@ref cli_stale)). `--image` takes either the image's 1-based
+index in the run's image list (a value of digits only, as a SLURM `--array=1-100` gives) or its name (anything
+else).
+
+## Configuration
+
+One configuration file holds every option of a run. Each command reads the tables it uses; no stage needs a runner
+that knows the others.
+
+```toml
+run_dir = "runs/field1"
+backend = "auto"
+
+[images]                      # the run's images, read the same way by every stage
+list = "images.txt"
+data_dir = "data"
+instrument = "roman"
+
+[images.roman]                # the loader's options
+dq_flags = ["DO_NOT_USE", "SATURATED"]
+
+[astrometry.reference.gaia_dr3]   # the astrometric reference
+g_max = 20.5
+
+[loop]                        # fitting options every stage starts from
+max_iter = 20
+
+[fit]
+R_fit = 3
+
+[photometry.image.loop]       # one stage's overrides
+min_growth = 0.002
+```
+
+**Notation.** These pages name a table by its full path in brackets, as its TOML header would be: `[images]`,
+`[photometry.image.loop]`. A key is written with its table, `[images].list`, or, in a table of options, as a bare
+name (`list`), a key of the table that section describes.
+
+- The file is TOML. TOML has no null: the string `"nothing"` stands for `nothing` wherever an option allows it.
+- A missing key takes its default. An unknown key, or a value of the wrong type, is an error naming the key.
+- Option tables mirror the Julia option types (`JointLoopOptions`, `JointFitOptions`, `JointDetector`,
+  `PSFRefineOptions`), and are read by the same code that reads a plan file's options, so the two can't differ.
+  The reference of every key, type and default will be generated from those types.
+
+**Run-wide settings**, at the top level:
+
+| Key or table | Meaning |
+|:--|:--|
+| `run_dir` | the run folder, the root of every output |
+| `backend` | `"auto"` (the default): the first working GPU in `Float32`, else the CPU in `Float64`; or `"cpu"`. A stage may set its own |
+| `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `instrument`, the loader (`"roman"`, the default, or `"generic"`) ([Images and loaders](@ref cli_images)) |
+| `[images.roman]`, `[images.generic]` | the loader's options ([Roman](@ref cli_roman_loader), [generic](@ref cli_generic_loader)) |
+| `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry |
+| `[loop]`, `[fit]`, `[detector]` | the fitting options every fitting stage starts from |
+
+The images and their loader are run-wide because every stage that reads pixels (`photometry image`, `photometry
+joint`) must read them the same way: the same masks, the same errors. The astrometric reference and the fit
+options are run-wide because `photometry image` and `register` both use them.
+
+**Stage tables** (`[photometry.image]`, `[register]`, ...) hold each stage's own settings, and its overrides of the
+fitting options in subtables of the same names (`[photometry.image.loop]` overrides single keys of `[loop]`, and so
+on). A stage's options start from the defaults of its Julia function, which are those of the Julia option types;
+then the top-level tables apply; then its own tables. Each stage writes its fully merged options into its record, so
+the options a stage used are always stated in one place.
+
+A table exists at the top level only when more than one stage uses it. For example, PSF refinement is configured in
+`photometry image` alone (`[photometry.image.psf_refine]`): `photometry joint` fits with the ePSFs that stage
+refined but does not refine further.
+
+## The run folder
+
+Every stage writes into its own subfolder of `run_dir`, with a fixed name, so each command finds the previous
+stage's outputs without being told. An explicit path in the configuration overrides it.
+
+```
+<run_dir>/
+  query/<catalog>/              the reference catalog
+  photometry/image/<image>/     one folder per image, named by the image's name
+  register/
+  plan/                         the plan folder
+  photometry/joint/tiles/<hash>/   one folder per tile, named by its identity hash
+  merge/cells/<cell>/           one folder per cell
+```
+
+A stage's folder follows its configuration table: `[photometry.image]` writes into `photometry/image/`.
+
+Joint results are kept per tile, not per job: a job only groups tiles for scheduling, and may run several, so the
+tile is the unit a result belongs to. Naming a tile's folder by its identity hash means a tile that a re-plan leaves
+unchanged already has its result, and is skipped as finished.
+
+A cell's folder is named by its skycell for Roman targets (`merge/cells/270m27x50y29/`), and `cell_<k>` otherwise.
+`merge/cells/` leaves room for merges over larger areas beside it.
+
+## Images
+
+The run's images, how they are named, and the loaders that read them for every stage are on their own page:
+[Images and loaders](@ref cli_images).
+
+## Rules every output follows
+
+- **Atomic and resumable.** A unit writes into a temporary folder beside its output folder and renames it into
+  place when finished, so a complete folder means the unit finished. Rerunning skips finished units.
+- **Recorded.** Each output folder has a `record.toml`: the format version, the CrowdPhot version, the options used
+  (every one, defaults included), the inputs with their content hashes, timings and status, and every warning the
+  unit gave, so that `crowdphot report` can list them after the logs are gone.
+- **Checked.** A content hash covers each output; a stage refuses inputs whose hash doesn't match, or whose format
+  version it doesn't know.
+- **Formats.** Records are TOML. Catalogs are Parquet: flat columns of numbers and strings, with units and other values
+  in the file's metadata and the record. Arrays (ePSFs, coadds, maps) are FITS, in the usual layout (axis 1 is the
+  column, so they read back with `permutedims(read(hdu))` into CrowdPhot's `[y, x]`), with a WCS where they have one.
+- **Never silently stale** (below).
+
+### [Stale units](@id cli_stale)
+
+A finished unit is *stale* when it is no longer what the current configuration and inputs would make. Before
+skipping a finished unit, a command compares its record with the present:
+
+- **Options.** The options recorded (fully merged) against those the stage would use now. Any difference counts,
+  whether it changes the fit or only what is written. Only the stage's own options are compared, so a change to
+  another stage's table makes nothing stale here. An option given as a file of values (an `exclude` file) is recorded
+  as the values it holds, compared as a set, so editing the file makes the unit stale, and reordering or commenting
+  it does not.
+- **Inputs.** The content hashes recorded for its inputs against those of the inputs now. A unit made from an
+  upstream output that has since been redone is stale, so redoing an image in `photometry image` makes the
+  `register` output that read it stale in turn.
+
+What happens to stale units:
+
+| | stale units | units without outputs |
+|:--|:--|:--|
+| default | an error naming each stale unit and what changed (`[loop].max_iter: 20 → 30`), before any work | not run |
+| `--rerun-stale` | redone | run |
+| `--keep-stale` | kept as they are, with a warning naming each and what changed | run |
+
+`--keep-stale` serves a run that is mostly done when a few units need different settings: the finished units keep
+their results, and only the units without outputs run with the current configuration. Each unit's record still
+states the options it was made with, so a run mixing settings says so.
+
+## Pixel coordinates in outputs
+
+Inside CrowdPhot, pixel coordinates are 1-based `(y, x)`, row then column ([Pixel Coordinate
+Conventions](@ref pixel_coords)). Outputs instead use the convention of the image's WCS, so a pixel position can be
+passed straight to that WCS:
+
+- Columns are named `x` (the column) and `y` (the row), as in astropy.
+- The origin is the WCS's: 0 for a GWCS (Roman L2 files), 1 for a FITS WCS. Integer coordinates are pixel centers
+  either way. The record states it as `pixel_origin`. The loader sets it from the kind of WCS; it is not
+  configurable.
+- The rule covers every pixel quantity a stage writes, catalog positions and polynomial centers alike, except
+  inside a file written in another tool's format (a PSF file, for example), whose positions follow that format's
+  convention, so that the tool reads it correctly.
+- Positions are in the file's own pixels (the whole detector), never a cutout's.
+- A source fitted just past an image edge can have a coordinate outside the image (below the origin, or past the
+  last pixel). That is a valid position, not an error.
+
+A joint catalog has no pixel columns: a source seen in many images has no single pixel position. Its positions are
+on the plan's frame (`u`, `v`) and on the sky.
+
+## Units
+
+The instrument's loader sets the units, and every record states them in three fields: `flux_unit`, `mag_system`
+and `zeropoint`. Magnitudes are ``m = \mathrm{zeropoint} - 2.5 \log_{10} f``.
+
+- **Roman** (`instrument = "roman"`): from the photometric calibration given in the files we derive AB magnitudes and fluxes in nJy 
+  (`flux_unit = "nJy"`, `mag_system = "AB"`, `zeropoint = 31.4`, since
+  ``2.5 \log_{10}(3631 \times 10^9) = 31.4``).
+- **Other data** (`instrument = "generic"`): fluxes are in the images' own data units, such as counts/s
+  (`flux_unit` the file's `BUNIT` if it has one, else `"data"`), and magnitudes are instrumental
+  (`mag_system = "instrumental"`), with `zeropoint` from the configuration, 0 by default.
+
+A joint fit shares each band's flux across its images, so the images of a band must be in consistent units. That is
+the user's responsibility for generic data.
+
+Positions on the sky are degrees (ICRS).

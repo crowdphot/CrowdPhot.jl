@@ -34,6 +34,14 @@ makedocs(;
         "Tutorials" => [
             "HST ACS DRC" => "tutorials/HST-DRC.md",
         ],
+        "Command-Line Interface" => [
+            "Overview" => "cli/index.md",
+            "Images and loaders" => "cli/images.md",
+            "Astrometry" => "cli/astrometry.md",
+            "query" => "cli/query.md",
+            "photometry image" => "cli/photometry_image.md",
+            "register" => "cli/register.md",
+        ],
         "Background Estimation" => "background.md",
         "Detection" => "detection.md",
         "Centroid Refinement and Morphology" => "morphology.md",

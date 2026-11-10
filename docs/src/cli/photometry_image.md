@@ -1,0 +1,260 @@
+# [`photometry image`](@id cli_photometry_image)
+
+!!! warning "Design, not yet implemented"
+    The contract of the first stage, being built to. Items marked **Open** are not decided.
+
+```
+crowdphot photometry image <config.toml> [--image k]
+```
+
+Photometry of each image alone: detection, PSF fitting and PSF refinement, then, given a reference catalog, the
+image's astrometric correction. The result is a finished catalog per image, with calibrated magnitudes and positions on the
+sky, for users who want single-image photometry only. The same outputs are what `crowdphot register` reads.
+
+## What it does, per image
+
+1. **Load** the image with the run's loader ([Images and loaders](@ref cli_images)): data, weights, masks and
+   pixel-to-sky map.
+2. **The starting PSF** (`[photometry.image.psf]`): the image's CRDS ePSF for Roman, a PSF file, or an analytic
+   profile tabulated as an ePSF.
+3. **Fit** with the joint fitter on this one image (`fit_joint_multipass`), with PSF refinement when the
+   configuration asks for it.
+4. **Astrometry**, when the [reference](@ref cli_astrometry_reference) is a catalog: its stars (for Gaia, carried to
+   the exposure's epoch with their full covariance) matched to the image's isolated, unsaturated stars, and a
+   polynomial correction of the image's pixel coordinates fitted to them (its order chosen by held-out stars, its
+   error model by REML). Otherwise this step is skipped and positions stay on the file's WCS.
+   An image with no matches at all is not fitted: it gets a warning and no `astrometry.toml`, its record says why, and
+   `register` can still place it. Any other number is fitted, with the order chosen and few stars handled as in every
+   astrometric fit ([the order](@ref cli_astrometry_order), [few stars](@ref cli_astrometry_few)).
+5. **Write** the outputs below.
+
+The fitted pixel positions do not depend on the astrometry: it changes only the map from pixels to the sky, so no
+refit follows it. The file's WCS is never rewritten; the correction is written as data (`astrometry.toml`), and
+applied to the catalog's sky positions.
+
+## Configuration
+
+This stage reads the run-wide settings ([Configuration](@ref cli)): the images and their loader (`[images]`), the
+astrometry ([`[astrometry]`](@ref cli_astrometry)), the backend, and the fitting options. Its own settings are the `[photometry.image]` table:
+
+```toml
+[photometry.image]
+products = ["residual"]
+
+[photometry.image.psf]          # the PSF the fit starts from
+file = "psf_f158.fits"
+
+[photometry.image.psf_refine]   # PSF refinement, this stage only
+reserve_frac = 0.15
+
+[photometry.image.astrometry]   # the per-image astrometric fit
+max_order = 3
+```
+
+| Key or table | Default | Meaning |
+|:--|:--|:--|
+| `products` | none | per-image arrays to write: `residual`, `model`, `background`, `rms` |
+| `backend` | the run's | overrides the run-wide `backend` |
+| `[photometry.image.psf]` | Roman: the CRDS ePSF | the PSF the fit starts from ([below](@ref cli_starting_psf)) |
+| `[photometry.image.loop]` | | overrides `[loop]` (`JointLoopOptions`, including its `background` table) |
+| `[photometry.image.fit]` | | overrides `[fit]` (`JointFitOptions`) |
+| `[photometry.image.detector]` | | overrides `[detector]` (`JointDetector`) |
+| `[photometry.image.psf_refine]` | off | PSF refinement (`PSFRefineOptions`), configured here only: the table turns it on |
+| `[photometry.image.astrometry]` | | the per-image astrometric fit (below); it runs only when the [reference](@ref cli_astrometry_reference) is a catalog |
+
+### [The starting PSF](@id cli_starting_psf)
+
+The `[photometry.image.psf]` table chooses the PSF the fit starts from. Only this stage uses it: the later stages fit
+with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
+
+| Key | Default | Meaning |
+|:--|:--|:--|
+| `file` | none | the PSF files, in a [PSF format](@ref cli_psf_files): a path, which may name each image's own file (below), or a table of paths by band (`{F606W = "...", F814W = "..."}`) |
+| `format` | detected | overrides the detected format of `file` |
+| `model` | none | an analytic profile to tabulate as an ePSF (below): `{profile = "CircularMoffatPSF", fwhm = 4.2, beta = 2.8}` |
+| `oversampling`, `size`, `nodes` | | the ePSF `model` is tabulated on (below) |
+| `bootstrap` | `"none"` | planned: build a better start from the stars a first pass finds (below) |
+| `spectral_type` | `"G2V"` | Roman, CRDS ePSF: its spectral type |
+| `defocus` | `0` | Roman, CRDS ePSF: its defocus (waves; `0` is in focus) |
+| `ipc` | `true` | Roman, CRDS ePSF: with interpixel capacitance (`psf`), or without (`psf_noipc`) |
+| `pixel_integration` | `"exact"` | Roman, an older CRDS file whose stamps are optical PSFs: the pixel response integrated `"exact"`ly, or as `"box"`, which reproduces romancal |
+| `blur` | `0.0` | Roman, CRDS ePSF: a Gaussian (native px) convolved into it |
+
+Set at most one of `file` and `model`. With neither, a Roman image starts from its CRDS ePSF (the keys marked Roman
+choose which), and a generic image is an error: it has no PSF of its own. A PSF from a file is used as the file
+gives it.
+
+**A PSF file per image.** A path in `file` may contain `{name}`, replaced by each image's name, and `{band}`, by its
+band; for Roman images, also `{detector}`, by its detector (`WFI02`, say). So
+`file = "other_run/photometry/image/{name}/psf.fits"` starts each image from the ePSF another run refined for it,
+and `file = "psfs/{band}_{detector}.fits"` gives each Roman detector and band its own file. Every image's file must
+exist; one missing is an error naming it, before any image is fitted. Each file's content hash is in the image's
+record, so changing a file makes that image's output stale.
+
+**An analytic start** (`model`) suits data without a published PSF, such as ground-based images. `profile` is one of
+CrowdPhot's analytic PSF types, by its Julia name: `CircularGaussianPSF`, `GaussianPSF`, `CircularMoffatPSF`,
+`MoffatPSF` or `AiryPSF`. Its other keys give its shape. CrowdPhot takes every profile's size as a FWHM (native px),
+which it converts into the profile type's own parameter; the second column of the following table lists each
+profile's keys, and the third the type's parameters they become and how.
+
+| `profile` | Keys | Type's parameters |
+|:--|:--|:--|
+| `CircularGaussianPSF` | `fwhm` | `fwhm` |
+| `GaussianPSF` | `y_fwhm`, `x_fwhm`, `theta` | `y_fwhm`, `x_fwhm`, `theta` |
+| `CircularMoffatPSF` | `fwhm`, `beta` | ``\alpha = \mathrm{fwhm} / (2 \sqrt{2^{1/\beta} - 1})``, ``\beta`` |
+| `MoffatPSF` | `y_fwhm`, `x_fwhm`, `theta`, `beta` | `y_α`, `x_α` (each as `α` above), `theta`, ``\beta`` |
+| `AiryPSF` | `fwhm` | `radius` ``\approx \mathrm{fwhm} / 0.8437`` (the first dark ring) |
+
+The conversions from a FWHM belong to the types themselves: their keyword constructors will accept `fwhm` (or
+`y_fwhm`, `x_fwhm`) in place of their width parameter (planned), and the configuration's keys are passed to them.
+The profile is not fitted: it is tabulated once as an ePSF, integrated over the detector's pixels, and from then on
+is an ePSF like one read from a file. Its only purpose is to be close enough to the real PSF for the first detection
+pass to find good stars; PSF refinement then makes the PSF.
+
+- `oversampling` (default `4`): the ePSF's oversampling.
+- `size`: the half-width (native px) of the tabulated stamps, which are `2 size + 1` native pixels across. It is
+  also the default refinement window (`[photometry.image.psf_refine].window`), so the whole stamp is refined; as in
+  DAOPHOT, whose PSF RADIUS sets the extent of its empirical PSF, it should reach somewhat beyond the visible
+  extent of the brightest stars of interest.
+- `nodes` (default `[1, 1]`): the grid of ePSF nodes over the image, `[ny, nx]`, for a PSF that varies. The nodes
+  are placed as STPSF places a grid's, evenly from the image's first pixel to its last in each direction, so a grid
+  of CrowdPhot's looks like one of STPSF's; a single node sits at the image's center.
+
+The analytic profiles are also available in Julia, tabulated with `CrowdPhot.PSF.tabulate_epsf` (planned).
+
+**`bootstrap`** (planned). `"empirical"`: the starting PSF serves only the first detection pass; from the stars it
+finds, the bright and isolated ones build an empirical ePSF (CrowdPhot.PSF's ePSF builder), which the fit and
+refinement then start from. `"none"`: the starting PSF goes straight into the fit and refinement.
+
+**Open:** which `bootstrap` is the default, and whether a start far from the real PSF needs refinement settings of its
+own, are to be decided by testing on simulated images whose PSF is known. Refinement's prior scales each correction
+by the starting PSF itself (and `tau` times its peak), so where the start is near zero (the wings of a too-narrow
+profile) refinement can barely add flux; an empirical bootstrap gives a start with the real wings, and the default
+prior may then serve.
+
+### The per-image astrometric fit
+
+`[photometry.image.astrometry]` overrides single keys of [`[astrometry]`](@ref cli_astrometry_options) for this
+stage; it has no keys of its own. Its `max_order` defaults to 3.
+
+## Outputs
+
+`<run_dir>/photometry/image/<image>/`, one folder per image, named by the image's name:
+
+| File | Content |
+|:--|:--|
+| `catalog.parquet` | the image's sources (below) |
+| `psf.fits` | the ePSF fitted, as an STPSF grid ([below](@ref cli_psf_output)) |
+| `astrometry.toml` | with a reference catalog: the polynomial correction (below) |
+| `record.toml` | as every stage's (the [rules](@ref cli)), plus the image's calibration (Jy per data unit), the PSF it started from (its file and content hash, or for Roman the CRDS file, spectral type and defocus), CRDS files, `pixel_origin`, the band, the exposure's start time, convergence, and the astrometric fit's statistics |
+| `history.parquet` | one row per detection pass |
+| `psf_stars.parquet`, `refine.parquet` | the PSF refinement's stars and iterations |
+| `<product>.fits` | each requested per-image array, on the image's pixels |
+
+### [`psf.fits`](@id cli_psf_output)
+
+The ePSF the fit ended with, as an STPSF grid, the one PSF format CrowdPhot writes, so STPSF and photutils read it as
+they read STPSF's own:
+
+- The primary HDU is a cube of the node stamps, `(n, ny, nx)` (axis 1 the stamp's x). A PSF the same everywhere is a
+  cube of one node, not a 2-D image, which some readers misread.
+- Its header holds `OVERSAMP`, `NUM_PSFS`, and per node `DET_YX<i>`, the node's `(y, x)` position in 0-based detector
+  pixels, STPSF's convention whatever the image's `pixel_origin`; and `INSTRUME`, `DETECTOR` and `FILTER` as STPSF
+  writes them, with CrowdPhot's version.
+- `WINDOW` is the half-width (native pixels) of the part of each stamp the refinement fitted; outside it, the stamp
+  is the PSF the fit started from. Without refinement, `WINDOW` is 0.
+- Each stamp sums to the oversampling factor squared, as STPSF grids do.
+- Further HDUs may follow the primary one; the readers above read only the primary HDU.
+
+The PSF the fit started from is not repeated here: the record names it. photutils reads the file with
+`GriddedPSFModel.read(path, format="webbpsf")`, correctly from version 3.1; earlier versions swap each node's x and y.
+
+### `catalog.parquet`
+
+Every CrowdPhot catalog follows one naming rule: a quantity measured per band carries the band in its name
+(`flux_F158`), and a quantity of the source does not (`x`, `ra`). A single-image catalog is then named as a joint
+catalog with one band, so catalogs of different bands stacked together keep each band's columns apart.
+
+| Column | Unit | Meaning |
+|:--|:--|:--|
+| `x`, `y` | px | position in the file's pixels, in `pixel_origin` |
+| `x_err`, `y_err`, `xy_cov` | px, px, px² | position errors and their covariance |
+| `ra`, `dec` | deg | position on the sky: through the astrometric correction when there is one, else the file's WCS (`sky_map`, below) |
+| `flux_<band>`, `flux_err_<band>` | `flux_unit` | |
+| `mag_<band>`, `mag_err_<band>` | `mag_system` | `NaN` where the flux is not positive |
+| `significance_<band>` | | the detection significance in the band |
+| `significance` | | the source's detection significance (for one band, equal to `significance_<band>`) |
+| `pass_number` | | the detection pass that found it |
+
+The positions come from the fit's frame through the same polynomial map from frame to pixels that the fit used, so
+`x, y` are where the model was evaluated (to 1e-4 px). The position errors are carried through its Jacobian
+``J``: ``C_{xy} = J\, C_{uv}\, J^\mathsf{T}``.
+
+Band names are used as given: a band read from a header (such as `HSC-G`) can make a column name that is not a
+Julia identifier, read as `var"flux_HSC-G"`. Parquet, pandas and astropy accept such names.
+
+The catalog has no sky position through the file's WCS beside the corrected one: it is the file's WCS evaluated at
+`x, y`, which are in that WCS's convention.
+
+**The catalog's metadata.** The file's key-value metadata holds `band`, `flux_unit`, `mag_system`, `zeropoint`,
+`pixel_origin`, `sky_map` (the map `ra, dec` came from: the reference table's name, such as `"gaia_dr3"`, or `"wcs"`), the image's name and the format
+version, as strings (Parquet's metadata values are strings), so the
+file says what it holds without its record. The same values are also written in the forms astropy and pandas read
+on their own: `table_meta_yaml` (astropy: each column's unit, and the values as the table's `meta`) and
+`PANDAS_ATTRS` (pandas: the values as `DataFrame.attrs`). The record remains the full statement.
+
+**Open: quality and shape columns** beyond `significance` (fit χ², `qfit_z`, crowding, `spread_model`, sharpness,
+ellipticity, compactness, ...), which the joint fitter does not compute yet. Decided so far: a default set of
+columns, and an option listing by name the extra columns wanted. From the names requested, a stage works out which
+computations they need (one computation may give several columns, as moment-based statistics do from one pass over
+the pixels), runs each once, and writes only the columns requested.
+
+### `astrometry.toml`
+
+The correction is added to the image's pixel coordinates before the file's WCS is applied, as distortion
+corrections such as SIP are: the sky position at the image's pixel ``(x, y)`` is the file's WCS evaluated at
+``(x + \delta x, y + \delta y)``, with the offsets evaluated at ``(x, y)``:
+```math
+\delta x = \sum_{i + j \le k} c^x_{ij} \left(\frac{y - y_0}{h}\right)^i \left(\frac{x - x_0}{h}\right)^j,
+```
+and ``\delta y`` likewise, with coefficients in pixels.
+
+**The center and scale** come from the image's own dimensions, ``n_x \times n_y``: ``x_0 = o + (n_x - 1)/2`` and
+``y_0 = o + (n_y - 1)/2``, with ``o`` the `pixel_origin`, and ``h = \max(n_x, n_y)/2``. Every order of polynomial spans
+the same maps whatever the center, so this choice does not change the fit. It keeps the powers well conditioned, and
+it makes the low-order coefficients readable: the constant is the shift at the image's center, and the linear terms
+are a rotation and scale about it.
+
+**The file holds the map and nothing else**, so that its content hash changes only when the map does:
+
+| Key | Meaning |
+|:--|:--|
+| `format_version` | the format's version |
+| `image`, `pixel_origin` | the image's name, and the origin of every pixel quantity in the file |
+| `wcs_hash` | the content hash of the file WCS the correction applies to. Applying the map to an image whose WCS has a different hash (a file reprocessed since) is an error naming the image |
+| `order` | ``k`` |
+| `x0`, `y0`, `h` | the center and scale |
+| `terms` | the terms ``[i, j]``, in order, with ``i`` the power of ``(y - y_0)/h`` and ``j`` that of ``(x - x_0)/h`` |
+| `cx`, `cy` | the coefficients of ``\delta x`` and ``\delta y``, one per term |
+| `covariance` | the covariance of the coefficients, in the order `cx` then `cy` |
+
+```toml
+format_version = 1
+image = "image_a"
+pixel_origin = 0
+wcs_hash = "sha256:..."
+order = 1
+x0 = 2043.5
+y0 = 2043.5
+h = 2044.0
+terms = [[0, 0], [1, 0], [0, 1]]
+cx = [0.0213, -0.0011, 0.0004]
+cy = [-0.0087, 0.0002, 0.0009]
+covariance = [[...], ...]
+```
+
+The fit's statistics (stars matched and used, the clipped rms, the fitted floor and scale, the map's error over the
+detector, and the held-out error of each order) are in the image's `record.toml`.
+
+A corrected WCS that other tools apply directly (an ASDF GWCS with the correction composed in, or a fitted FITS
+TAN-SIP) is a separate, later export.
