@@ -41,6 +41,7 @@ makedocs(;
             "query" => "cli/query.md",
             "photometry image" => "cli/photometry_image.md",
             "register" => "cli/register.md",
+            "plan" => "cli/plan.md",
         ],
         "Background Estimation" => "background.md",
         "Detection" => "detection.md",

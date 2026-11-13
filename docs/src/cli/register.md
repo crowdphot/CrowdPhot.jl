@@ -32,13 +32,13 @@ file's WCS.
 4. **Align the images without a starting map**: those with no `astrometry.toml` (no reference matches), and every image
    with a `mean` or `image` reference (planned). Such an image can be further off than the link below allows. Working
    outward through the overlaps from the images that have a map (the named one with `image`, any one with `mean`),
-   each is shifted by the peak of its offsets from its aligned neighbors within `coarse_radius`. The shift serves only
+   each is shifted by the peak of its offsets from its aligned neighbors within `coarse_rad`. The shift serves only
    to identify stars; the solve measures the whole correction.
 5. **The reference.** For Gaia, its stars at the middle of the exposures' times with their full covariance, through
    the cuts of its table.
-6. **Cross-identify.** Detections in different images closer than `crossmatch_radius` are linked as the same star, and links
+6. **Cross-identify.** Detections in different images closer than `crossmatch_rad` are linked as the same star, and links
    chain (friends of friends); a group holding two detections from one image is dropped. The reference is matched to each group's mean, by mutual nearest neighbor within
-   `reference_match_radius`. A star needs two members: two images, or one image and a reference star. Each detection matched
+   `reference_match_rad`. A star needs two members: two images, or one image and a reference star. Each detection matched
    to a Gaia star is then moved by that star's proper motion and parallax, from its exposure's time to the middle of
    the exposures' times, so a Gaia star has one position however long the exposures span.
 7. **Solve** for an increment to every image's polynomial, with each star's position eliminated (below).
@@ -127,7 +127,7 @@ snr_min = 20.0
 | Key or table | Default | Meaning |
 |:--|:--|:--|
 | `common_max_order` | `max_order` | the highest order tried for the part common to all images; not used with `mean` or `image` |
-| `crossmatch_radius` | `0.1` | arcsec: detections in different images closer than this are the same star |
+| `crossmatch_rad` | `0.1` | arcsec: detections in different images closer than this are the same star |
 | `max_solves` | `8` | the most solves of each fit; a warning if one is not settled by then |
 | `exclude` | none | images left out of the solve, fitted afterwards on their own (above): an array of names, `["image_a", "image_b"]`, or the path of a text file with one name per line |
 | `band_check` | `true` | also solve each band alone, and report its difference from the all-band solve |

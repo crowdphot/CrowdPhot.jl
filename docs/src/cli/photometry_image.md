@@ -128,7 +128,7 @@ refinement then start from. `"none"`: the starting PSF goes straight into the fi
 
 **Open:** which `bootstrap` is the default, and whether a start far from the real PSF needs refinement settings of its
 own, are to be decided by testing on simulated images whose PSF is known. Refinement's prior scales each correction
-by the starting PSF itself (and `tau` times its peak), so where the start is near zero (the wings of a too-narrow
+by the starting PSF itself (and `prior_floor` times its peak), so where the start is near zero (the wings of a too-narrow
 profile) refinement can barely add flux; an empirical bootstrap gives a start with the real wings, and the default
 prior may then serve.
 

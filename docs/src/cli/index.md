@@ -16,7 +16,7 @@ its function and gives the same results.
 | `crowdphot query` | the reference catalog (Gaia) for the run's area, from a TAP service ([page](@ref cli_query)) | the run |
 | `crowdphot photometry image` | photometry of each image alone, with PSF refinement and, given a reference catalog, astrometry ([page](@ref cli_photometry_image)) | image |
 | `crowdphot register` | registration across the images, from their single-image catalogs ([page](@ref cli_register)) | the image set |
-| `crowdphot plan` | the tile plan of a joint fit | the target |
+| `crowdphot plan` | the tile plan of a joint fit ([page](@ref cli_plan)) | the target |
 | `crowdphot photometry joint` | the joint fit of all images, tile by tile | job |
 | `crowdphot merge` | each cell's catalog and products from its tiles | cell |
 | `crowdphot report` | the status of every unit | |
@@ -60,7 +60,7 @@ g_max = 20.5
 max_iter = 20
 
 [fit]
-R_fit = 3
+fit_rad = 3
 
 [photometry.image.loop]       # one stage's overrides
 min_growth = 0.002
@@ -72,6 +72,12 @@ name (`list`), a key of the table that section describes.
 
 - The file is TOML. TOML has no null: the string `"nothing"` stands for `nothing` wherever an option allows it.
 - A missing key takes its default. An unknown key, or a value of the wrong type, is an error naming the key.
+- Two keys that make the same choice in different ways (`file` and `model` of `[photometry.image.psf]`, say) are an
+  error naming both: which one was meant can't be told.
+- A key that the chosen mode ignores (`kernel_rad` with `[detector].method = "dolphot"`, say) gives a warning naming
+  the key, the table it was set in and why it has no effect, and the run goes on. Only keys written in the file are
+  checked, so a default never warns. An ignored key is left out of the options the stage records, so changing it does
+  not make a finished unit [stale](@ref cli_stale).
 - Option tables mirror the Julia option types (`JointLoopOptions`, `JointFitOptions`, `JointDetector`,
   `PSFRefineOptions`), and are read by the same code that reads a plan file's options, so the two can't differ.
   The reference of every key, type and default will be generated from those types.
@@ -84,7 +90,7 @@ name (`list`), a key of the table that section describes.
 | `backend` | `"auto"` (the default): the first working GPU in `Float32`, else the CPU in `Float64`; or `"cpu"`. A stage may set its own |
 | `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `instrument`, the loader (`"roman"`, the default, or `"generic"`) ([Images and loaders](@ref cli_images)) |
 | `[images.roman]`, `[images.generic]` | the loader's options ([Roman](@ref cli_roman_loader), [generic](@ref cli_generic_loader)) |
-| `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry |
+| `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
 | `[loop]`, `[fit]`, `[detector]` | the fitting options every fitting stage starts from |
 
 The images and their loader are run-wide because every stage that reads pixels (`photometry image`, `photometry

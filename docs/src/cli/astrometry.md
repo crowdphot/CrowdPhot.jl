@@ -18,7 +18,7 @@ g_max = 20.5
 ## [The reference](@id cli_astrometry_reference)
 
 `[astrometry.reference]` holds one table, whose name chooses the reference; two is an error naming both. With none,
-no stage fits astrometry: every stage uses each file's WCS as it is, and `register` is an error. A run has one frame,
+no stage fits astrometry, and every image's file WCS is used as it is ([below](@ref cli_astrometry_none)). A run has one frame,
 so a stage's overrides (`[photometry.image.astrometry]`, `[register.astrometry]`) can't contain a `reference`. Each
 release of a survey is its own table, so a later one (`gaia_dr4`) can have its own columns and defaults.
 
@@ -62,6 +62,24 @@ common, which the images alone cannot determine.
 With either, `photometry image` fits no astrometry: there is nothing it could match to, since many images of a mosaic
 don't overlap any one image. Its catalogs stay on the file's WCS, and `register` makes every map, so it must run.
 
+### [Using the files' WCSs as they are](@id cli_astrometry_none)
+
+When the images' WCSs are already good enough and consistent with each other (registered by another tool, say),
+configure no reference: leave out every `[astrometry.reference.*]` table. Then:
+
+- `photometry image` fits no astrometry and writes no `astrometry.toml`; its catalogs' `ra, dec` are through the file's
+  WCS (`sky_map = "wcs"`);
+- `query` and `register` are not run (each is an error without a reference: neither has anything to do);
+- `plan` gives every image its file WCS, and the joint fit uses those as they are.
+
+Every image is then treated alike, so the images stay consistent with each other, as far as their WCSs are. Their
+errors relative to each other go straight into the joint fit, and nothing measures them: check the WCSs before
+trusting them.
+
+It is all or nothing. With a reference configured, every image needs a map, from `register` or its own
+`astrometry.toml`, and an image with neither is an error rather than left on its file WCS: it would be the one
+unregistered image among registered ones.
+
 ## [Options of the fits](@id cli_astrometry_options)
 
 The keys of `[astrometry]` itself, shared by the per-image fit and [`register`](@ref cli_register). Each stage can
@@ -74,8 +92,8 @@ override single keys (`[photometry.image.astrometry]`, `[register.astrometry]`).
 | `isolation_px`, `isolation_flux` | `2.0`, `0.1` | no catalog neighbor within `isolation_px` brighter than `isolation_flux` times the star |
 | `order` | `"auto"` | the polynomial order of each image's map (in `register`, of its increment): `"auto"`, [chosen by held-out stars](@ref cli_astrometry_order) from 0 to `max_order`, or a fixed order from `0` to `5`, used for every image |
 | `max_order` | `3` in `photometry image`, `5` in `register` | the highest order `"auto"` tries |
-| `reference_match_radius` | `0.1` | arcsec: the match to the reference |
-| `coarse_radius` | `2.0` | arcsec: how far a WCS may be off. A match is centered on the peak of all offsets within this |
+| `reference_match_rad` | `0.1` | arcsec: the match to the reference |
+| `coarse_rad` | `2.0` | arcsec: how far a WCS may be off. A match is centered on the peak of all offsets within this |
 | `clip`, `clip_tol` | `3.0`, `0.01` | clipping at `clip` (2-D χ²), until a pass drops at most `clip_tol` of what is left |
 | `reference_scale` | `true` | fit a scale on the reference's covariance by REML |
 | `reference_floor`, `detection_floor` | `true`, `true` | fit isotropic error floors by REML, on the reference side and on the image's detections |
@@ -84,7 +102,8 @@ override single keys (`[photometry.image.astrometry]`, `[register.astrometry]`).
 constrained by every star the images share, not only the reference's, and support higher orders. Setting `max_order`
 in `[astrometry]` sets it for both. Without `mag_min`, no star is cut for brightness. The per-image fit has one residual per star, so it cannot tell the
 two floors apart: it fits one floor, when either key is on. Where a key has nothing to fit (`reference_scale` and
-`reference_floor` with `mean` or `image`, `reference_scale` with a catalog without errors), setting it is an error.
+`reference_floor` with `mean` or `image`, `reference_scale` with a catalog without errors), setting it gives a warning, as
+for any key its mode ignores ([Configuration](@ref cli)).
 
 ### [How the order is chosen](@id cli_astrometry_order)
 
