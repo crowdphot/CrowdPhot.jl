@@ -63,11 +63,11 @@ end
 # Int32), so `linearize` can read them together with its other sizes.  Counts come from the scan
 # rather than `sum!(...; dims)`: Metal compiles its dims reductions anew for every array shape
 # (~0.2 s each), and N changes every pass.
-function stamp_counts(sc::JointScene, fp::Footprint, R_fit)
+function stamp_counts(sc::JointScene, fp::Footprint, fit_rad)
     be = sc.backend; N, E = size(fp.ay)
     N * E < typemax(Int32) || throw(ArgumentError("$N sources x $E images exceed the Int32 stamp index"))
     el = KA.allocate(be, Int32, N, E)
-    launch!(stamp_eligible_kernel!, be, N * E, el, fp.ay, fp.ax, fp.mR, sc.dev, Int32(R_fit))
+    launch!(stamp_eligible_kernel!, be, N * E, el, fp.ay, fp.ax, fp.mR, sc.dev, Int32(fit_rad))
     pidx = reshape(_scan(vec(el)), N, E)
     counts = KA.zeros(be, Int32, E)
     N > 0 && launch!(stamp_count_kernel!, be, E, counts, pidx, N)
@@ -479,7 +479,7 @@ LinearizeWork(sc::JointScene{T}; bkg = nothing) where {T} =
                   cost_parts(sc.backend, T), bkg)
 
 """
-    linearize(sc, θ, rt, work; R_fit, stamp_budget = 100_000_000, grad_support = :fit) -> Linearization
+    linearize(sc, θ, rt, work; fit_rad, stamp_budget = 100_000_000, grad_support = :fit) -> Linearization
 
 Footprint, cost support and residual, stamps, gradient and equilibrated H at `θ`; with
 `grad_support = :model` the gradient and each source's own H block also cover its model box beyond
@@ -488,10 +488,10 @@ holds the model at `θ` and `work.resid` the weighted residual on return.  One h
 synchronization: the per-image stamp counts, the pair count and the cost partials are read
 together.
 """
-function linearize(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, work::LinearizeWork; R_fit::Integer,
+function linearize(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, work::LinearizeWork; fit_rad::Integer,
         stamp_budget::Integer = 100_000_000, grad_support::Symbol = :fit) where {T}
     grad_support in (:fit, :model) || throw(ArgumentError("grad_support must be :fit or :model, got :$grad_support"))
-    be = sc.backend; P, N = size(θ); E = nimages(sc); R = Int32(R_fit)
+    be = sc.backend; P, N = size(θ); E = nimages(sc); R = Int32(fit_rad)
     fp = footprint(sc, θ, rt)
     fit_mask!(work.mask, sc, fp, R)
     render!(work.model, sc, θ, fp)

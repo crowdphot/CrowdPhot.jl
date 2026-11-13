@@ -218,17 +218,17 @@ a free position when the flux is zero, or a stamp with no weighted pixels).
   or `nothing` (default) for standard L2 fitting
 - `scale_estimator::AbstractScaleEstimator`: scale estimator for IRLS;
   defaults to [`FixedScale`](@ref) (from `inv_var`) or [`MADScale`](@ref) (see above)
-- `weight_reset_tol`: reset `λ` to `λ_init` after an IRLS weight update only
+- `weight_reset_tol`: reset the damping to `damping_init` after an IRLS weight update only
   when the symmetric relative L2 norm of the weight change is at least this
   threshold (default `0.1`)
 - `covariance_estimator::AbstractCovarianceEstimator`: method for estimating
   the covariance matrix of the fitted parameters; defaults to
   [`ReweightedCovarianceEstimator`](@ref) when IRLS is used and
   [`KnownWeightsCovarianceEstimator`](@ref) otherwise
-- `λ_init`: initial damping parameter (default `1e-4`)
-- `λ_up`: factor by which `λ` is multiplied on rejection (default `10`)
-- `λ_down`: factor by which `λ` is divided on acceptance (default `10`)
-- `λ_min`, `λ_max`: lower/upper bounds on the damping parameter
+- `damping_init`: initial damping parameter (default `1e-4`)
+- `damping_up`: factor by which the damping is multiplied on rejection (default `10`)
+- `damping_down`: factor by which the damping is divided on acceptance (default `10`)
+- `damping_min`, `damping_max`: lower/upper bounds on the damping parameter
 - `damping::AbstractLMDamping`: specifies the damping strategy
   ([`MarquardtDamping`](@ref CrowdPhot.MarquardtDamping),
   [`LevenbergDamping`](@ref CrowdPhot.LevenbergDamping), or
@@ -264,11 +264,11 @@ function fit_star(
         inds = axes(image);
         fixed::NamedTuple = (;),
         inv_var = nothing,
-        λ_init::Real = 1.0e-4,
-        λ_up::Real = 10.0,
-        λ_down::Real = 10.0,
-        λ_min::Real = 1.0e-12,
-        λ_max::Real = 1.0e12,
+        damping_init::Real = 1.0e-4,
+        damping_up::Real = 10.0,
+        damping_down::Real = 10.0,
+        damping_min::Real = 1.0e-12,
+        damping_max::Real = 1.0e12,
         damping::AbstractLMDamping = MarquardtDamping(),
         max_iter::Integer = 200,
         x_tol::Real = 1.0e-8,
@@ -283,11 +283,11 @@ function fit_star(
     problem = _star_problem(model, image, inds, fixed, inv_var)
     result = lm_irls(
         problem;
-        λ_init,
-        λ_up,
-        λ_down,
-        λ_min,
-        λ_max,
+        damping_init,
+        damping_up,
+        damping_down,
+        damping_min,
+        damping_max,
         damping,
         max_iter,
         x_tol,

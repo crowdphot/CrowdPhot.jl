@@ -34,8 +34,8 @@ images' PSFs must be `ImagePSF`s or `GriddedPSFModel`s of them; the run's result
 refined PSFs (`psfs`).  Not supported by `fit_joint_tiled`.
 
 - `passes = 1:typemax(Int)`
-- `window = nothing`: half-width (native px) of the refinement box, by default the fit's `R_fit`.
-  Each star contributes its pixels within `min(window, model radius)`.  A window beyond `R_fit` is logged
+- `window = nothing`: half-width (native px) of the refinement box, by default the fit's `fit_rad`.
+  Each star contributes its pixels within `min(window, model radius)`.  A window beyond `fit_rad` is logged
   as a warning: its samples outside the fit stamp are constrained only by this step and its prior,
   which can lead to the fit and the PSF refinement diverging when running many passes
 - `snr_min = 20`, `snr_max = Inf`, `max_stars = 100_000`: stars with band S/N in
@@ -43,16 +43,16 @@ refined PSFs (`psfs`).  Not supported by `fit_joint_tiled`.
   of the band's PSF groups), a fixed random subset.  A finite `snr_max` excludes the brightest stars,
   e.g. when flux-dependent effects (non-linearity, brighter-fatter) make them fit any single PSF
   worse than their S/N implies and there are enough fainter stars to constrain the PSF
-- `eps = 0.1`, `eps_node = 0.02`, `tau = 1e-3`: prior on the correction of each sample of the reference
+- `prior_width = 0.1`, `node_prior_width = 0.02`, `prior_floor = 1e-3`: prior on the correction of each sample of the reference
   PSF `P0` (its node samples): a part common to the group's nodes with scale
-  `eps mean|P0| + tau max P0` and one per node with scale `eps_node |P0| + tau max P0`.  The defaults
+  `prior_width mean|P0| + prior_floor max P0` and one per node with scale `node_prior_width |P0| + prior_floor max P0`.  The defaults
   leave the common correction nearly free and hold each node's own deviation to about 2 % of the
   reference, which keeps the node-to-node structure of real data while damping the noise each node's
   correction picks up from the fewer stars near it; this matters most when every image is its own PSF
-  group.  A larger `eps_node` (e.g. 0.05-0.1) lets the nodes depart further from each other, for a
+  group.  A larger `node_prior_width` (e.g. 0.05-0.1) lets the nodes depart further from each other, for a
   reference that is wrong node by node with many stars per node
-- `c = 2`, `mu = 0.02`, `reject_z = 20`, `irls = 1`: Huber weights (`c`) of
-  `z = residual / sqrt(1/W + (mu model)²)`, zero beyond `|z| = reject_z`; computed at the
+- `huber_z = 2`, `model_error = 0.02`, `reject_z = 20`, `irls = 1`: Huber weights (full up to `|z| = huber_z`) of
+  `z = residual / sqrt(1/W + (model_error model)²)` (`model_error` a fraction of the model), zero beyond `|z| = reject_z`; computed at the
   warm start, then `irls >= 1` reweightings against the refined model
 - `cg_iterations = 10`, `cg_tol = 1e-6`
 - `max_step = 1`: cap on a star's position update (frame px)
@@ -97,11 +97,11 @@ Base.@kwdef struct PSFRefineOptions
     snr_min::Float64 = 20.0
     snr_max::Float64 = Inf
     max_stars::Int = 100_000
-    eps::Float64 = 0.1
-    eps_node::Float64 = 0.02
-    tau::Float64 = 1e-3
-    c::Float64 = 2.0
-    mu::Float64 = 0.02
+    prior_width::Float64 = 0.1
+    node_prior_width::Float64 = 0.02
+    prior_floor::Float64 = 1e-3
+    huber_z::Float64 = 2.0
+    model_error::Float64 = 0.02
     reject_z::Float64 = 20.0
     irls::Int = 1
     cg_iterations::Int = 10
@@ -152,12 +152,12 @@ function _refine_group_setup(sc, g, imgs, band, nodes, window, o::PSFRefineOptio
         throw(ArgumentError("psf_refine window ($window px) exceeds the PSF's $(nd1)x$(nd2) node data"))
     N = length(g.psfs); ns = nw * nw
     ref = [Float64(nd.data[r0 + r - 1, c0 + c - 1]) for r in 1:nw, c in 1:nw, nd in g.psfs]
-    τ = o.tau * maximum(maximum(Float64, nd.data) for nd in g.psfs)
+    τ = o.prior_floor * maximum(maximum(Float64, nd.data) for nd in g.psfs)
     Pk = Array{Float64}(undef, N, N, ns)
     for c in 1:nw, r in 1:nw
         p0 = [abs(ref[r, c, n]) for n in 1:N]
-        C = fill((o.eps * sum(p0) / N + τ)^2, N, N)
-        N > 1 && (C .+= Diagonal((o.eps_node .* p0 .+ τ) .^ 2))
+        C = fill((o.prior_width * sum(p0) / N + τ)^2, N, N)
+        N > 1 && (C .+= Diagonal((o.node_prior_width .* p0 .+ τ) .^ 2))
         Pk[:, :, (c - 1) * nw + r] .= inv(C)
     end
     # sum and first moments (or shift-mode projections) of each phase sub-lattice (samples whose offsets
@@ -187,12 +187,12 @@ function _refine_group_setup(sc, g, imgs, band, nodes, window, o::PSFRefineOptio
               hpsf, xcur = zeros(N * ns))
 end
 
-"Groups of the run's PSFs (the device's node sharing), each set up by `_refine_group_setup` with the window (`R_fit` by default)."
-function _refine_setup(sc::JointScene, psfs, o::PSFRefineOptions, R_fit)
+"Groups of the run's PSFs (the device's node sharing), each set up by `_refine_group_setup` with the window (`fit_rad` by default)."
+function _refine_setup(sc::JointScene, psfs, o::PSFRefineOptions, fit_rad)
     _check_refine_options(o)
     sc.dev.psf isa DevGridded || throw(ArgumentError("psf_refine needs ImagePSF or GriddedPSFModel PSFs (not CircularGaussianPRF)"))
-    window = something(o.window, R_fit)
-    window > R_fit && @warn "psf_refine window ($window px) exceeds R_fit ($R_fit px): the PSF samples outside the fit stamp are constrained only by the refinement and its prior, and can diverge over the passes"
+    window = something(o.window, fit_rad)
+    window > fit_rad && @warn "psf_refine window ($window px) exceeds fit_rad ($fit_rad px): the PSF samples outside the fit stamp are constrained only by the refinement and its prior, and can diverge over the passes"
     gs = map(_as_gridded, psfs)
     units = [unit_psf(g, 0, 0) for g in gs]
     reps, slot = _groups((r, e) -> _same_content(units[r], units[e]), length(gs))   # as `device_psf`
@@ -1139,7 +1139,7 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
     z = KA.zeros(be, T, nz); copyto!(z, 1, T.(g.xcur), 1, np); proj!(z)
     t = _rf_J!(KA.zeros(be, T, p.nr), to_device(be, T, g.xcur), nothing, p, g, buf, be); lc!(t, t, p.r, 1, 1)
     lc!(e, t, _rf_J!(tmp, vx(z), nothing, p, g, buf, be), 1, -1)
-    rob!(ρ, e) = launch!(rf_robust_kernel!, be, p.nr, ρ, e, p.W, p.m, T(o.c), T(o.mu), T(o.reject_z))
+    rob!(ρ, e) = launch!(rf_robust_kernel!, be, p.nr, ρ, e, p.W, p.m, T(o.huber_z), T(o.model_error), T(o.reject_z))
     rob!(ρ, e)
     H = KA.zeros(be, T, 9, ns); Hi = KA.zeros(be, T, 9, ns); Bi = KA.zeros(be, T, N, N, nws); dJb = KA.zeros(be, T, np)
     # the gauge in the preconditioner's metric (rf_gauge_G_kernel!)
@@ -1170,7 +1170,7 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
     nbin = g.window + 1
     chi = KA.zeros(be, T, ns); cnt = KA.zeros(be, Int32, ns); prof = KA.zeros(be, T, nbin, ns); pcnt = KA.zeros(be, Int32, nbin, ns)
     starchi!() = launch!(rf_star_chi_kernel!, be, ns, chi, cnt, prof, pcnt, e, p.W, p.m, ρ, p.d.srow, p.d.sptr, p.d.slist, p.d.soff,
-                         p.d.ebatch, p.d.bP, p.fstar, T(o.mu))
+                         p.d.ebatch, p.d.bP, p.fstar, T(o.model_error))
     rejected = copy(p.masked)
     cnts = KA.zeros(be, T, o.irls + 1)            # CG iterations per round, read with the diagnostics
     for round in 0:o.irls
@@ -1353,7 +1353,7 @@ function _refine!(st, groups, θh, hd, lo; reserve = nothing)
     hp = Dict(e => g.hpsf for g in groups for e in g.images)
     psfs = [get(hp, e, p) for (e, p) in enumerate(st.psfs)]
     f = lo.fit
-    rt = RadiusTable(sc, psfs, [im.weight for im in st.images]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.R_fit, f.R_cap)
+    rt = RadiusTable(sc, psfs, [im.weight for im in st.images]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
     bk = st.jd.banks
     foreach(KA.unsafe_free!, (bk.P, bk.c, bk.cχ, bk.rng))
     jd = JointDetection(sc, psfs, st.offs, lo.detector; weights = lo.band_weights)

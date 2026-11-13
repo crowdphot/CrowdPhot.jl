@@ -20,7 +20,7 @@ function refine_field(; ref = gridded(2.2), truth = ref, N = 40, seed = 3, T = F
     specs = ((0.0, [18.0, 20.0]), (23.0, [24.0, 14.0]))
     mk(psf) = [JointImage(zeros(90, 90), ones(90, 90), psf, affine_sky(frame, a, t); band = :A) for (a, t) in specs]
     sct = JointScene(mk(truth), frame)
-    rt = J.RadiusTable(sct, [truth, truth], [ones(90, 90), ones(90, 90)]; model_rad = 3, R_fit = 3, R_cap = 30)
+    rt = J.RadiusTable(sct, [truth, truth], [ones(90, 90), ones(90, 90)]; model_rad = 3, fit_rad = 3, model_rad_max = 30)
     θt = hcat(θ, extra)
     model = zeros(length(sct.data)); J.render!(model, sct, θt, J.footprint(sct, θt, rt))
     imgs = map(enumerate(mk(ref))) do (e, im)
@@ -34,7 +34,7 @@ end
 function refine_state(f; T = Float64, o = PSFRefineOptions(window = 3), reserve = nothing)
     sc = JointScene(f.imgs, f.frame; T)
     psfs = [im.psf for im in f.imgs]
-    rt = J.RadiusTable(sc, psfs, [im.weight for im in f.imgs]; model_rad = 3, R_fit = 3, R_cap = 30)
+    rt = J.RadiusTable(sc, psfs, [im.weight for im in f.imgs]; model_rad = 3, fit_rad = 3, model_rad_max = 30)
     st = (; sc, images = f.imgs, rt, bkg = J.KA.zeros(sc.backend, T, length(sc.data)), work = (; model = similar(sc.data)))
     θd = T.(f.θ); fp = J.footprint(sc, θd, rt); J.render!(st.work.model, sc, θd, fp)
     groups = J._refine_setup(sc, psfs, o, 3)
@@ -227,11 +227,11 @@ end
     @test J._refine_solve(sm.p, sm.g, o, sm.sc.backend, Float64).rejected == sm.p.masked
     om = PSFRefineOptions(window = 3, max_masked = 0.6)
     @test !any(refine_state(f; o = om).p.masked)
-    # options: the window defaults to R_fit; a wider one warns
+    # options: the window defaults to fit_rad; a wider one warns
     psfs = [im.psf for im in f.imgs]
     @test only(J._refine_setup(s.sc, psfs, PSFRefineOptions(), 2)).window == 2
     @test only(@test_logs J._refine_setup(s.sc, psfs, PSFRefineOptions(window = 2), 3)).window == 2
-    @test only(@test_logs (:warn, r"window \(4 px\) exceeds R_fit \(3 px\)") J._refine_setup(s.sc, psfs, PSFRefineOptions(window = 4), 3)).window == 4
+    @test only(@test_logs (:warn, r"window \(4 px\) exceeds fit_rad \(3 px\)") J._refine_setup(s.sc, psfs, PSFRefineOptions(window = 4), 3)).window == 4
     @test_throws "max_masked must be in [0, 1]" J._refine_setup(s.sc, [im.psf for im in f.imgs], PSFRefineOptions(max_masked = 1.5), 3)
     @test_throws "psf_refine needs irls >= 1" J._refine_setup(s.sc, [im.psf for im in f.imgs], PSFRefineOptions(irls = 0), 3)
     @test_throws "reserve_frac must be in [0, 1)" J._refine_setup(s.sc, [im.psf for im in f.imgs], PSFRefineOptions(reserve_frac = 1.0), 3)

@@ -71,15 +71,15 @@ end
 
 """
 The overlap `:auto` gives (frame px): the reach of a core pixel's inputs in native px,
-`max(R_cap + R_fit, 3 bkg_box_size) + bkg_box_size` (the model of a bright source reaching a fit
+`max(model_rad_max + fit_rad, 3 bkg_box_size) + bkg_box_size` (the model of a bright source reaching a fit
 stamp; the background mesh, three boxes; one box of margin), times the largest native-to-frame
-scale ratio of the footprints `fps`.  `nothing` without `psfs` when `R_cap` is `nothing`: the PSF
+scale ratio of the footprints `fps`.  `nothing` without `psfs` when `model_rad_max` is `nothing`: the PSF
 stamps' extent is then unknown.
 """
 function _auto_overlap(fps, psfs, frame::TanGrid, o::JointLoopOptions)
-    psfs === nothing && o.fit.R_cap === nothing && return nothing
+    psfs === nothing && o.fit.model_rad_max === nothing && return nothing
     box = maximum(_box_dims(o))
-    reach = max(_resolve_R_cap(o.fit.R_cap, psfs, o.fit.R_fit) + o.fit.R_fit, 3box) + box
+    reach = max(_resolve_model_rad_max(o.fit.model_rad_max, psfs, o.fit.fit_rad) + o.fit.fit_rad, 3box) + box
     return ceil(Int, round(reach * maximum(_native_scale(fp) for fp in fps) / frame.scale; digits = 3))
 end
 
@@ -137,7 +137,7 @@ where and in what precision a worker runs, so they are not in the plan (here the
 
 `overlap = :auto` is the reach of a core pixel's inputs (the background mesh, three boxes, plus
 one box: 80 native px with the defaults); from `ImageFootprint`s, which have no PSFs, it needs a
-numeric `options.fit.R_cap`.  A smaller integer (frame px) is accepted with a warning, for
+numeric `options.fit.model_rad_max`.  A smaller integer (frame px) is accepted with a warning, for
 validation studies of the boundary.
 """
 plan_tiles(images::AbstractVector{<:JointImage}, frame::TanGrid; kw...) = first(_plan_tiles(_footprints(images), frame, [im.psf for im in images]; kw...))
@@ -173,7 +173,7 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
         throw(ArgumentError("overlap must be :auto or a non-negative integer, got $(repr(overlap))"))
     oa = _auto_overlap(fps[keep], psfs === nothing ? nothing : psfs[keep], frame, options)
     overlap === :auto && oa === nothing &&
-        throw(ArgumentError("overlap = :auto without PSFs (planning from ImageFootprints) needs a numeric options.fit.R_cap; or give an integer overlap"))
+        throw(ArgumentError("overlap = :auto without PSFs (planning from ImageFootprints) needs a numeric options.fit.model_rad_max; or give an integer overlap"))
     o::Int = overlap === :auto ? oa : overlap
     oa !== nothing && o < oa &&
         @warn "overlap = $o frame px is below the $oa px a core pixel's inputs can reach (overlap = :auto); sources near tile edges may differ from an untiled run"
@@ -195,7 +195,7 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
     end
     box = _box_dims(options)
     # source pairs in H: positions within linearize's pair_reach, here at worst (45 deg) rotation
-    reach = (2 * options.fit.R_fit + 1) * sqrt(2) * maximum(_native_scale(fps[e]) for e in keep) / frame.scale * 1.01
+    reach = (2 * options.fit.fit_rad + 1) * sqrt(2) * maximum(_native_scale(fps[e]) for e in keep) / frame.scale * 1.01
     # the tile of core (cr, cc) in cell ic from footprints `es`, or `nothing` where none reaches it (no default for
     # `es`: a second method would make `tile_at` reassigned, boxing it in split_cell)
     function tile_at(cr, cc, ic, es)
@@ -344,7 +344,7 @@ function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; t
                                  product_eltype, backend, T)
         bands = plan.bands
         _check_bands(bands)
-        K = o.detector.K; grid = oversample(frame, K)
+        K = o.detector.detection_oversampling; grid = oversample(frame, K)
         prods = _assembly(plan.products, images, bands, grid, plan.product_eltype)
         results = []; tiles = []
         for (k, t) in enumerate(plan.tiles)
@@ -472,7 +472,7 @@ function merge_tiles(plan, c::Integer, results)
     rs = [r for r in results if r !== nothing]
     m = _merge_cell(plan, c, rs)
     # the products: the cell's detection grid, each tile's core nodes copied in
-    cell = plan.cells[c]; f = plan.frame; K = plan.options.detector.K; off = first.(cell) .- 1
+    cell = plan.cells[c]; f = plan.frame; K = plan.options.detector.detection_oversampling; off = first.(cell) .- 1
     grid = oversample(TanGrid(f.ra0, f.dec0, f.scale, length(cell[1]), length(cell[2]), f.cy - off[1], f.cx - off[2]), K)
     names = Tuple(p for p in plan.products if p in _MAP_PRODUCTS || p in _COADD_PRODUCTS)
     prods = _assembly(names, (), plan.bands, grid, plan.product_eltype)

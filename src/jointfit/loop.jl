@@ -185,7 +185,8 @@ end
 # above it 2-4x.  Detection keeps the level, which absorbs the ePSF's wing and diffraction structure.  The banks do not
 # depend on it.
 _without_level(jd::JointDetection) = (d = jd.det;
-    JointDetection(JointDetector(d.method, d.rap, d.rchi, false, d.μ, d.mf_half, d.Q, d.K, d.psf_regions), jd.grid, jd.banks, jd.tptr, jd.timg, jd.wf, jd.tile, jd.ntr))
+    JointDetection(JointDetector(d.method, d.aperture_rad_fwhm, d.chi2_rad_fwhm, false, d.model_error, d.kernel_rad, d.subpixel_phases,
+                                d.detection_oversampling, d.psf_regions), jd.grid, jd.banks, jd.tptr, jd.timg, jd.wf, jd.tile, jd.ntr))
 
 # Uniform-bucket index answering "is there a point within `sep`?" (strictly, so `sep = 0` finds none).
 # The buckets only need to be at least `sep` wide for the 3x3 scan to cover it; at least 1 px, as
@@ -202,7 +203,7 @@ end
 
 "Joint detection on the pass's residuals: new (u, v) and per-band seed fluxes after the gate and dedup."
 function _detect_new(st, θh, disc, o::JointLoopOptions, pass)
-    sc = st.sc; jd = st.jd; K = jd.det.K
+    sc = st.sc; jd = st.jd; K = jd.det.detection_oversampling
     maps = joint_maps(jd, sc, st.det_data, st.det_iv)
     pk = find_peaks(maps; floor = o.detect_sigma, dedup = o.dedup * K, accept = o.accept)
     n_peaks = length(pk.y)
@@ -332,7 +333,7 @@ the terminal pass's, the ones the final fit used); `products.grid` is always the
   the per-pixel noise for sums over large areas such as aperture photometry on the coadd, which
   must be requested by name (it costs two more passes per band and an array of the band's input
   pixels; see `coadd`).  `coadd_options` passes `pixfrac`, `units`, `weight`, `clip`,
-  `clip_grow`, `clip_mu` and `clip_min_images` to `coadd`.
+  `clip_grow`, `clip_model_error` and `clip_min_images` to `coadd`.
 """
 function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGrid; backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64,
         product_eltype::Type{<:AbstractFloat} = Float32, options::JointLoopOptions = JointLoopOptions(), show_trace::Bool = false, products = (),
@@ -344,7 +345,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         _check_bands(sc.bands)
         psfs = [im.psf for im in images]; offs = [im.psf_offset for im in images]
         f = o.fit
-        rt = RadiusTable(sc, psfs, [im.weight for im in images]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.R_fit, f.R_cap)
+        rt = RadiusTable(sc, psfs, [im.weight for im in images]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
         jd = JointDetection(sc, psfs, offs, o.detector; weights = o.band_weights)
         bset = _background_settings(o.background)
         _report_background_fallback(bset, o, backend)
@@ -358,14 +359,14 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         st = (; sc, images, rt, jd, tmpl, work = LinearizeWork(sc; bkg), bset,
                 bkg, rms = similar(sc.data), tmp = similar(sc.data), bmask = map!(w -> !(isfinite(w) && w > 0), KA.allocate(sc.backend, Bool, length(sc.weight)), sc.weight),
                 det_data, det_iv, psfs, offs, ivs)
-        groups = o.psf_refine === nothing ? nothing : _refine_setup(sc, psfs, o.psf_refine, f.R_fit)
+        groups = o.psf_refine === nothing ? nothing : _refine_setup(sc, psfs, o.psf_refine, f.fit_rad)
     end
     P = nparams(sc)
     θh = zeros(P, 0); born = Int[]; disc = NTuple{3, Float64}[]   # (u, v, pass pruned)
     # reserved PSF stars, drawn per source at detection in detection order; the last refinement's star rows
     rrng = groups === nothing ? nothing : Random.MersenneTwister(o.psf_refine.reserve_seed)
     resv = Bool[]; psf_stars = nothing
-    λ = f.λ_init; history = NamedTuple[]; converged = false; pass_run = 0; mem_warned = false
+    λ = f.damping_init; history = NamedTuple[]; converged = false; pass_run = 0; mem_warned = false
     for pass in 1:o.max_iter
         pass_run = pass
         t_bkg = @elapsed _backgrounds!(st, to_device(backend, T, θh), pass, o)
@@ -383,7 +384,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         end
         t_fit = @elapsed r = fit_pass(sc, to_device(backend, T, θh), rt, f, λ; n_new, work = st.work)
         mem_est = _memory_estimate(sc, size(r.θ, 2), size(r.lin.Ho, 3))
-        θh = Float64.(Array(r.θ)); λ = r.λ
+        θh = Float64.(Array(r.θ)); λ = r.damping
         hd = Array(r.lin.hdiag)
         js = _flux_significance(θh, hd)
         js[Array(r.lin.nimg) .== 0] .= NaN
@@ -409,7 +410,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
             @warn "Estimated peak memory $(round(mem_est / 1e9, digits = 1)) GB at pass $pass ($(size(r.θ, 2)) sources) exceeds half of the system memory ($(round(Sys.total_memory() / 1e9, digits = 1)) GB); fit a smaller area per run."
         end
         h = (; pass, dn.n_peaks, dn.n_gated, n_blend_rejected = dn.n_blend, n_dup_cat = dn.nd_cat, n_dup_disc = dn.nd_disc, n_new, n_pruned_snr = n_snr,
-               n_pruned_close = n_close, n_catalog = length(born), n_new_surviving = n_surv, λ, r.stats..., mem_est, t_bkg, t_det, t_fit,
+               n_pruned_close = n_close, n_catalog = length(born), n_new_surviving = n_surv, damping = λ, r.stats..., mem_est, t_bkg, t_det, t_fit,
                t_refine, refine)
         push!(history, h)
         if show_trace
@@ -445,7 +446,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
 end
 
 # The `coadd_options` `fit_joint_multipass` passes to `coadd`, with the types a plan file reads them as.
-const _COADD_OPTIONS = (; pixfrac = Float64, units = Symbol, weight = Symbol, clip = Union{Nothing, Float64}, clip_grow = Int, clip_mu = Float64,
+const _COADD_OPTIONS = (; pixfrac = Float64, units = Symbol, weight = Symbol, clip = Union{Nothing, Float64}, clip_grow = Int, clip_model_error = Float64,
                          clip_min_images = Int)
 
 "Checks of `fit_joint_multipass`'s arguments that need no data; `products` with `:coadd` expanded."
@@ -513,7 +514,7 @@ function _products(st, θh, products, coadd_options, product_eltype)
     if !isempty(cq)
         # the scene's arrays and PolyMaps (frame -> image; the detection grid is K times finer)
         inp = (; data = sc.data, weight = sc.weight, bkg = st.bkg, rms = st.rms, model)
-        C = _coadd(sc.dev, sc.footprints, sc.bands, st.jd.grid, st.jd.det.K, inp, cq; backend = be, T, coadd_options...)
+        C = _coadd(sc.dev, sc.footprints, sc.bands, st.jd.grid, st.jd.det.detection_oversampling, inp, cq; backend = be, T, coadd_options...)
         for q in cq; vals[Symbol(:coadd_, q)] = q === :nimg ? C[q] : map(host, C[q]); end   # per band
     end
     names = Tuple(p for p in (_IMAGE_PRODUCTS..., _MAP_PRODUCTS..., _COADD_PRODUCTS...) if p in products)
@@ -536,7 +537,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
     N = size(θh, 2); B = nbands(sc)
     σ = fill(NaN, 2 + B, N); uv_cov = fill(NaN, N); nimg = zeros(Int32, N)
     if N > 0
-        lin = linearize(sc, to_device(be, T, θh), st.rt, st.work; f.R_fit, f.stamp_budget, f.grad_support)
+        lin = linearize(sc, to_device(be, T, θh), st.rt, st.work; f.fit_rad, f.stamp_budget, f.grad_support)
         Σ = marginal_covariances(HostH(lin); k = o.error_neighbors)
         σ = Float64.(marginal_errors(Σ)); uv_cov = Float64.(Σ[1, 2, :])
         nimg = Array(lin.nimg)

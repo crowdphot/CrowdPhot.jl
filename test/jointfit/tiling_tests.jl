@@ -25,7 +25,7 @@ function tiling_field(specs; n = 300, seed = 7, density = 1 / 150, sky = 30.0)
     N = round(Int, density * frame.ny * frame.nx)
     θ = vcat(rand(rng, N)' .* frame.ny .+ 0.5, rand(rng, N)' .* frame.nx .+ 0.5, exp.(randn(rng, 2, N) .* 0.8 .+ 6.5))
     sc = JointScene(imgs, frame)
-    rt = J.RadiusTable(sc, [im.psf for im in imgs], [im.weight for im in imgs]; R_fit = 3, R_cap = 30)
+    rt = J.RadiusTable(sc, [im.psf for im in imgs], [im.weight for im in imgs]; fit_rad = 3, model_rad_max = 30)
     model = zeros(length(sc.data)); J.render!(model, sc, θ, J.footprint(sc, θ, rt))
     imgs = map(enumerate(imgs)) do (e, im)
         m = J.image_view(sc, model, e)
@@ -127,7 +127,7 @@ end
         # cutouts are snapped to the 20 px background box grid
         @test all(c -> (first(c.rows) - 1) % 20 == 0 && (first(c.cols) - 1) % 20 == 0 && (last(c.rows) % 20 == 0 || last(c.rows) == 300) &&
                        (last(c.cols) % 20 == 0 || last(c.cols) == 300), (c for t in p.tiles for c in t.cutouts))
-        # :auto: max(R_cap + R_fit, 3 boxes) + a box, in frame px; a smaller value warns; bad values throw
+        # :auto: max(model_rad_max + fit_rad, 3 boxes) + a box, in frame px; a smaller value warns; bad values throw
         @test plan_tiles(f.imgs, f.frame; options = JointLoopOptions(background = (; bkg_box_size = 30))).overlap == 120
         @test (@test_logs (:warn, r"overlap = 40 frame px is below the 80 px") plan_tiles(f.imgs, f.frame; tile_size = 330, overlap = 40)).overlap == 40
         @test_throws "overlap must be :auto or a non-negative integer" plan_tiles(f.imgs, f.frame; overlap = -1)
@@ -156,9 +156,9 @@ end
         # names must be unique: a worker finds each cutout's file by it
         dup = [ImageFootprint(im, e <= 2 ? "wfi02" : "img$e") for (e, im) in enumerate(f.imgs)]
         @test_throws "image names must be unique; repeated: \"wfi02\"" plan_tiles(dup, f.frame; overlap = 80)
-        # without PSFs, :auto needs a numeric R_cap
-        @test_throws "needs a numeric options.fit.R_cap" plan_tiles(fps, f.frame)
-        oc = JointLoopOptions(fit = JointFitOptions(R_cap = 30))
+        # without PSFs, :auto needs a numeric model_rad_max
+        @test_throws "needs a numeric options.fit.model_rad_max" plan_tiles(fps, f.frame)
+        oc = JointLoopOptions(fit = JointFitOptions(model_rad_max = 30))
         @test plan_tiles(fps, f.frame; options = oc).overlap == plan_tiles(f.imgs, f.frame; options = oc).overlap
         # given cores: one tile each in their order, padded on every side, past the frame's edges too
         ny, nx = f.frame.ny, f.frame.nx
@@ -289,7 +289,7 @@ end
         d = [minimum(hypot.(c.u .- c1.u[i], c.v .- c1.v[i])) for i in eachindex(c1.u) if c1.depth[i] > 0]
         @test count(<(0.5), d) >= 0.99 * length(d) && abs(count(>(0), c.depth) - length(d)) <= 0.01 * length(d)
         # the products: each tile's core on the cell's detection grid
-        K = JointDetector().K; g = m.products.grid
+        K = JointDetector().detection_oversampling; g = m.products.grid
         @test keys(m.products) == (:nu, :nimg, :coadd_data, :coadd_nimg, :grid) && size(m.products.nu) == K .* length.(cell)
         @test all(isapprox.(grid_to_world(g, 1.0, 1.0), grid_to_world(J.oversample(f.frame, K), K * (first(cell[1]) - 1) + 1.0, K * (first(cell[2]) - 1) + 1.0); atol = 1e-12))
         for k in ks
@@ -351,7 +351,7 @@ end
         k = findall((d .< 0.5) .& isfinite.(c0.flux_err_A))
         @test median(abs.((c.flux_A[j[k]] .- c0.flux_A[k]) ./ c0.flux_err_A[k])) < 0.01
         # the assembled products are each tile's own products over its core
-        g = R.products.grid; K = JointDetector().K
+        g = R.products.grid; K = JointDetector().detection_oversampling
         @test g == R0.products.grid && R.products.nimg == R0.products.nimg
         @test all(e -> !any(isnan, R.products.background[e]), 1:4)
         for (kt, t) in enumerate(p.tiles)
@@ -392,7 +392,7 @@ end
         @test all(k -> R.tiles[k].status === :ok, (1, 3, 4)) && !any(==(2), R.catalog.tile)
         cr, cc = p.tiles[2].core
         @test !any(i -> first(cr) + 0.5 <= R.catalog.u[i] < last(cr) - 0.5 && first(cc) + 0.5 <= R.catalog.v[i] < last(cc) - 0.5, eachindex(R.catalog.u))
-        K = JointDetector().K
+        K = JointDetector().detection_oversampling
         core2 = falses(size(R.products.nu)); core2[(K * (first(cr) - 1) + 1):(K * last(cr)), (K * (first(cc) - 1) + 1):(K * last(cc))] .= true
         @test all(isnan, R.products.nu[core2]) && isnan.(R.products.nu)[.!core2] == isnan.(R0.products.nu)[.!core2]
         reads[] = 0
@@ -418,7 +418,7 @@ end
     # columns are matched by band name: the right tile's B fluxes are its band-1 fluxes
     @test count(isfinite, c.flux_B[r]) > 0.8 * count(r) && median(filter(isfinite, c.flux_B[r])) > 0
     @test keys(R.products.coadd_data) == (:A, :B)
-    K = JointDetector().K; cc = R.plan.tiles[3].core[2]
+    K = JointDetector().detection_oversampling; cc = R.plan.tiles[3].core[2]
     @test count(isfinite, R.products.coadd_data.B[:, (K * (first(cc) - 1) + 1):(K * last(cc))]) > 0.5 * K^2 * 326 * length(cc)
     # a fully masked cutout is left out of its tile: A2 masked over its left-tile cutout only
     w = copy(f.imgs[4].weight); w[:, only(c.cols for c in R.plan.tiles[1].cutouts if c.image == 4)] .= 0
@@ -435,23 +435,23 @@ end
 
     @testset "options as TOML" begin
         o = JointLoopOptions(detect_sigma = 4.0, blend_threshold = nothing, band_weights = Dict(:A => 2.0, :B => 0.5), discard_passes = 2,
-                             detector = JointDetector(K = 4), fit = JointFitOptions(R_cap = 30, model_rad = 2.5),
+                             detector = JointDetector(detection_oversampling = 4), fit = JointFitOptions(model_rad_max = 30, model_rad = 2.5),
                              background = (; bkg_estimator = CrowdPhot.MMMBackground(median_factor = 3.5, mean_factor = 2.0), bkg_box_size = (20, 30),
                                            bkg_rms_estimator = CrowdPhot.MADStdRMS()))
         d = J.TOML.parse(sprint(io -> J.TOML.print(io, J._toml(o); sorted = true)))
         # every field is written: nothing as "nothing", estimators by name (with their fields when they have some)
         @test Set(keys(d)) == Set(string.(fieldnames(JointLoopOptions))) && d["blend_threshold"] == "nothing" && d["psf_refine"] == "nothing"
-        @test d["fit"]["max_flux_step"] == Inf && d["fit"]["R_cap"] == 30 && d["accept"] == "nu" && d["band_weights"] == Dict("A" => 2.0, "B" => 0.5)
+        @test d["fit"]["max_flux_step"] == Inf && d["fit"]["model_rad_max"] == 30 && d["accept"] == "nu" && d["band_weights"] == Dict("A" => 2.0, "B" => 0.5)
         @test d["background"]["bkg_rms_estimator"] == "MADStdRMS" && d["background"]["bkg_estimator"] == Dict("type" => "MMMBackground", "median_factor" => 3.5, "mean_factor" => 2.0)
         r = J._options_from(JointLoopOptions, d, "options."; strict = true)
-        @test J._toml(r) == J._toml(o) && r.blend_threshold === nothing && r.psf_refine === nothing && r.fit.model_rad === 2.5 && r.fit.R_cap === 30
-        @test r.accept === :nu && r.detector.K == 4 && r.band_weights == o.band_weights && r.background.bkg_estimator == o.background.bkg_estimator
+        @test J._toml(r) == J._toml(o) && r.blend_threshold === nothing && r.psf_refine === nothing && r.fit.model_rad === 2.5 && r.fit.model_rad_max === 30
+        @test r.accept === :nu && r.detector.detection_oversampling == 4 && r.band_weights == o.band_weights && r.background.bkg_estimator == o.background.bkg_estimator
         @test keys(r.background) == (:bkg_box_size, :bkg_estimator, :bkg_rms_estimator) && r.background.bkg_box_size === (20, 30)
         # a plan records every field, so a missing one is an error; a user's configuration takes the default
-        d2 = deepcopy(d); delete!(d2, "dedup"); delete!(d2["fit"], "R_fit")
+        d2 = deepcopy(d); delete!(d2, "dedup"); delete!(d2["fit"], "fit_rad")
         @test_throws "option options.dedup is missing" J._options_from(JointLoopOptions, d2, "options."; strict = true)
         r2 = J._options_from(JointLoopOptions, d2, "options."; strict = false)
-        @test r2.dedup == JointLoopOptions().dedup && r2.fit.R_fit == JointFitOptions().R_fit && r2.detect_sigma == 4.0
+        @test r2.dedup == JointLoopOptions().dedup && r2.fit.fit_rad == JointFitOptions().fit_rad && r2.detect_sigma == 4.0
         d3 = deepcopy(d); d3["fit"]["bogus"] = 1
         @test_throws "unknown option options.fit.bogus" J._options_from(JointLoopOptions, d3, "options."; strict = true)
         d4 = deepcopy(d); d4["detect_sigma"] = "five"

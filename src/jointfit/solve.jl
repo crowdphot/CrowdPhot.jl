@@ -7,16 +7,17 @@
 
 Fitter settings, mirroring the single-image simultaneous fitter's keywords.
 
-- `R_fit = 3`: fit-stamp half-width (pixels)
-- `model_rad = :auto`, `model_rad_nsigma = 0.5`, `R_cap = nothing`: model half-width rule, as in the
-  single-image fitter (`R_cap` is its `model_rad_max`).  `R_cap = nothing` caps the radius at the
+- `fit_rad = 3`: fit-stamp half-width (native pixels): each source is fit over its `(2 fit_rad + 1)²` stamp
+- `model_rad = :auto`, `model_rad_nsigma = 0.5`, `model_rad_max = nothing`: model half-width rule, as in the
+  single-image fitter.  `model_rad_max = nothing` caps the radius at the
   PSFs' extent: a tabulated PSF's stamp half-width, ±10 FWHM for an
   analytic one.  `model_rad_nsigma = 0.25` renders about 30% more pixels than 0.5 for better faint-star
   errors: on simulated fields improves faint-star flux scatter by a few percent.
   Wall time on a full 8-band WFI detector with PSF refinement (Metal): 0.25 is 10% slower than 0.5.
 - `linearizations = 1`: Gauss-Newton linearizations per pass
 - `cg_iterations = 10`: CG iterations per solve (fixed; no early stop)
-- `max_trials = 8`, `λ_init = 1e-3`, `λ_up = 10`, `λ_down = 10`, `λ_min = 1e-12`, `λ_max = 1e12`: damping schedule
+- `max_trials = 8`, `damping_init = 1e-3`, `damping_up = 10`, `damping_down = 10`, `damping_min = 1e-12`,
+  `damping_max = 1e12`: damping schedule
 - `max_step = 1.0`: per-source position step cap (frame pixels)
 - `max_flux_step = Inf`: a fallback for a rejected trial.  When the step raises the cost, the same
   solve is tried again with each band flux's step capped at `max_flux_step` σ (σ = 1/√(the source's
@@ -30,30 +31,30 @@ Fitter settings, mirroring the single-image simultaneous fitter's keywords.
   fewer than one image's stamps).  It trades memory only: on simulated Roman stacks the
   linearization time was flat (within ~10%) from 17 MB to 1.07 GB.
 - `grad_support = :fit`: the pixels each source's gradient and own H block sum over.  `:fit`, its
-  own (2 `R_fit` + 1)² stamp; `:model`, also the rest of its model box within the cost's mask, so the
+  own (2 `fit_rad` + 1)² stamp; `:model`, also the rest of its model box within the cost's mask, so the
   gradient is the exact gradient of the cost the trials evaluate (which sees every source's light out
   to its model radius over the union of fit stamps) and the own block its matching curvature.  The
   neighbor pairs stay on the stamps either way.
 """
 Base.@kwdef struct JointFitOptions
-    R_fit::Int = 3
+    fit_rad::Int = 3
     model_rad::Union{Symbol, Float64} = :auto
     model_rad_nsigma::Float64 = 0.5
-    R_cap::Union{Nothing, Int} = nothing
+    model_rad_max::Union{Nothing, Int} = nothing
     linearizations::Int = 1
     cg_iterations::Int = 10
     max_trials::Int = 8
-    λ_init::Float64 = 1.0e-3
-    λ_up::Float64 = 10.0
-    λ_down::Float64 = 10.0
-    λ_min::Float64 = 1.0e-12
-    λ_max::Float64 = 1.0e12
+    damping_init::Float64 = 1.0e-3
+    damping_up::Float64 = 10.0
+    damping_down::Float64 = 10.0
+    damping_min::Float64 = 1.0e-12
+    damping_max::Float64 = 1.0e12
     max_step::Float64 = 1.0
     max_flux_step::Float64 = Inf
     stamp_budget::Int = 100_000_000
     grad_support::Symbol = :fit
     # an integer model_rad (3, not only 3.0): Union{Symbol, Float64} has no conversion from Int
-    JointFitOptions(R_fit, model_rad, rest...) = new(R_fit, model_rad isa Real ? Float64(model_rad) : model_rad, rest...)
+    JointFitOptions(fit_rad, model_rad, rest...) = new(fit_rad, model_rad isa Real ? Float64(model_rad) : model_rad, rest...)
 end
 
 @inline loadblock(H, q, ::Val{P}) where {P} = SMatrix{P, P}(ntuple(k -> H[(q - 1) * P * P + k], Val(P * P)))
@@ -279,11 +280,11 @@ end
 end
 
 """
-    fit_pass(sc, θ, rt, o, λ; n_new = 0, work = LinearizeWork(sc)) -> (; θ, λ, lin, stats)
+    fit_pass(sc, θ, rt, o, λ; n_new = 0, work = LinearizeWork(sc)) -> (; θ, damping, lin, stats)
 
 `o.linearizations` damped Gauss-Newton steps from `θ` with the single-image fitter's
-schedule: `λ` floored at `λ_init` when `n_new` sources were just added, divided by `λ_down` on
-an accepted step, multiplied by `λ_up` on a rejected one, up to `max_trials` per
+schedule: the damping `λ` floored at `damping_init` when `n_new` sources were just added, divided by
+`damping_down` on an accepted step, multiplied by `damping_up` on a rejected one, up to `max_trials` per
 linearization.  Trial costs use the linearization's anchors, model radii and cost support.
 `lin` is the last linearization (H at the start of the last accepted step).  `stats` holds the
 first and last trial's gain ratio (actual / predicted cost change, [`predicted_change`](@ref); ~1
@@ -294,7 +295,7 @@ flux cap (`max_flux_step`).
 function fit_pass(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, o::JointFitOptions, λ::Real;
         n_new::Integer = 0, work::LinearizeWork = LinearizeWork(sc)) where {T}
     be = sc.backend; P, N = size(θ)
-    n_new > 0 && (λ = max(λ, o.λ_init))
+    n_new > 0 && (λ = max(λ, o.damping_init))
     cgw = CGWork(be, T, P * N, N)
     θ = copy(θ); θc = similar(θ)
     lin = nothing; n_trials = 0; n_accepted = 0; n_capped = 0; cost_start = NaN; cost = NaN
@@ -304,7 +305,7 @@ function fit_pass(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, o::
         # the previous linearization before its replacement is allocated; the trial's cost read has synchronized
         lin === nothing || free!(lin)
         # synchronize so t_lin holds linearize's kernels, not t_solve (cg!'s first reduction waits for them anyway)
-        t_lin += @elapsed (lin = linearize(sc, θ, rt, work; o.R_fit, o.stamp_budget, o.grad_support); KA.synchronize(be))
+        t_lin += @elapsed (lin = linearize(sc, θ, rt, work; o.fit_rad, o.stamp_budget, o.grad_support); KA.synchronize(be))
         cost = lin.cost
         l == 1 && (cost_start = cost)
         accepted = false
@@ -326,16 +327,16 @@ function fit_pass(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, o::
                 if cc < cost
                     θ, θc = θc, θ
                     cost = cc
-                    λ = max(λ / o.λ_down, o.λ_min)
+                    λ = max(λ / o.damping_down, o.damping_min)
                     accepted = true; n_accepted += 1
                     break
                 end
             end
             accepted && break
-            λ = min(λ * o.λ_up, o.λ_max)
+            λ = min(λ * o.damping_up, o.damping_max)
         end
         accepted || break
     end
     stats = (; n_trials, n_accepted, n_capped, cost_start, cost_end = cost, gain_first, gain_last, t_lin, t_solve, t_trial)
-    return (; θ, λ, lin, stats)
+    return (; θ, damping = λ, lin, stats)
 end

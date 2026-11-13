@@ -570,12 +570,12 @@ a prune produces a *new* catalog rather than compacting one in place.
   diagonal entry rather than the inverted per-source block, so it ignores the
   flux-position covariance and runs optimistic.
 - `pass`: pass on which each source was detected (`0` for warm-start sources).
-- `lambda`: the LM damping factor each source's last fit ended at, `NaN` before
+- `damping`: the LM damping factor each source's last fit ended at, `NaN` before
   its first fit.  Only [`fit_all_stars_multipass`](@ref) uses it, as the next
   fit's starting damping (see there).
 
 The five-argument constructor `Catalog{T}(y, x, flux, flux_snr, pass)` starts
-every `bkg` at zero and every `lambda` at `NaN`.
+every `bkg` at zero and every `damping` at `NaN`.
 """
 struct Catalog{T}
     y::Vector{T}
@@ -584,7 +584,7 @@ struct Catalog{T}
     flux_snr::Vector{T}
     pass::Vector{Int}
     bkg::Vector{T}
-    lambda::Vector{T}
+    damping::Vector{T}
 end
 
 Catalog{T}(y, x, flux, flux_snr, pass) where {T} =
@@ -595,7 +595,7 @@ Base.length(catalog::Catalog) = length(catalog.y)
 Base.isempty(catalog::Catalog) = isempty(catalog.y)
 
 Base.getindex(catalog::Catalog{T}, I) where {T} = Catalog{T}(catalog.y[I], catalog.x[I],
-    catalog.flux[I], catalog.flux_snr[I], catalog.pass[I], catalog.bkg[I], catalog.lambda[I])
+    catalog.flux[I], catalog.flux_snr[I], catalog.pass[I], catalog.bkg[I], catalog.damping[I])
 
 """
     Catalog{T}(sources, psf) → Catalog{T}
@@ -727,7 +727,7 @@ function append_sources(catalog::Catalog{T}, y, x, flux, pass::Integer;
     nan = fill(T(NaN), n_added)
     out = Catalog{T}(vcat(catalog.y, ys), vcat(catalog.x, xs), vcat(catalog.flux, fs),
                      vcat(catalog.flux_snr, nan), vcat(catalog.pass, fill(Int(pass), n_added)),
-                     vcat(catalog.bkg, zeros(T, n_added)), vcat(catalog.lambda, nan))
+                     vcat(catalog.bkg, zeros(T, n_added)), vcat(catalog.damping, nan))
     return (; catalog = sort_morton(out), n_added)
 end
 
@@ -1216,7 +1216,7 @@ function _trace_fit_step(pass, lin, trial, cost, cost_cand, lambda, status)
     println("  lin ", lpad(lin, 2), " trial ", lpad(trial, 2),
         " | cost ", @sprintf("%.4e", cost), " -> ", @sprintf("%.4e", cost_cand),
         " (", @sprintf("%+.2f%%", pct), ")",
-        " | lam ", @sprintf("%.1e", lambda), " | ", status)
+        " | damping ", @sprintf("%.1e", lambda), " | ", status)
     return nothing
 end
 

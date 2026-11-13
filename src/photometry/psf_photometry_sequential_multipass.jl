@@ -29,7 +29,7 @@ fitter keywords.
 - `sweeps`: sweeps through the catalog per pass.
 - `lm_iterations`: `max_iter` of each per-source [`fit_star`](@ref CrowdPhot.PSF.fit_star) call.
 - `fit_bkg`: whether each source fits a local pedestal over its fitting box.
-- `lambda_init`: the floor of every fit's starting damping factor.
+- `damping_init`: the floor of every fit's starting damping factor.
 - `skip_tol`: convergence check threshold, in sigma; `0` disables it.
 - `lm`: the remaining keyword arguments forwarded to every LM solve.
 """
@@ -37,7 +37,7 @@ struct SequentialFitter{L <: NamedTuple} <: AbstractMultipassFitter
     sweeps::Int
     lm_iterations::Int
     fit_bkg::Bool
-    lambda_init::Float64
+    damping_init::Float64
     skip_tol::Float64
     lm::L
 end
@@ -126,7 +126,7 @@ function _checked_fit(m0, image, inds, fixed, w_mat, λ0, fitter::SequentialFitt
     if fitter.skip_tol > 0 && _gn_step_sigma(A0, b0) < fitter.skip_tol
         return (; skipped = true, best = m0, res = nothing)
     end
-    res = lm_irls(prob; max_iter = fitter.lm_iterations, λ_init = λ0,
+    res = lm_irls(prob; max_iter = fitter.lm_iterations, damping_init = λ0,
         initial_normal = (A0, b0, cost0), fitter.lm...)
     best = PSF.model_from_vector(m0, PSF._free_names_val(m0, fixed), res.minimizer, fixed)
     return (; skipped = false, best, res)
@@ -200,7 +200,7 @@ function fit_pass(fitter::SequentialFitter, data::Vector{FT}, w::Vector{FT}, geo
     w_mat = reshape(w, ny, nx)
 
     y, x, flux, bkg = copy(catalog.y), copy(catalog.x), copy(catalog.flux), copy(catalog.bkg)
-    lambda = copy(catalog.lambda)
+    lambda = copy(catalog.damping)
     snr = fill(FT(NaN), n)
     fit_fixed = _seq_fit_fixed(fitter, plan)
     max_step = o.max_step
@@ -231,10 +231,10 @@ function fit_pass(fitter::SequentialFitter, data::Vector{FT}, w::Vector{FT}, geo
                     merge((; y = y0, x = x0, flux = flux[j], bkg = bkg[j]), fit_fixed))
                 # Damping memory: with only a few iterations per fit, a source
                 # whose Gauss-Newton step overshoots would spend every fit's whole
-                # budget climbing back up from `lambda_init` and never accept a
+                # budget climbing back up from `damping_init` and never accept a
                 # step.  Start from where its last fit ended instead, floored at
-                # `lambda_init` so a well-behaved source is not over-damped.
-                λ0 = isnan(lambda[j]) ? FT(fitter.lambda_init) : max(lambda[j], FT(fitter.lambda_init))
+                # `damping_init` so a well-behaved source is not over-damped.
+                λ0 = isnan(lambda[j]) ? FT(fitter.damping_init) : max(lambda[j], FT(fitter.damping_init))
                 out = freeze_positions ?
                     _checked_fit(m0, resid_mat, inds, merge(fit_fixed, (; y = y0, x = x0)), w_mat, λ0, fitter, rbuf) :
                     _checked_fit(m0, resid_mat, inds, fit_fixed, w_mat, λ0, fitter, rbuf)
@@ -258,7 +258,7 @@ function fit_pass(fitter::SequentialFitter, data::Vector{FT}, w::Vector{FT}, geo
                     best, res = PSF.fit_star(ConstructionBase.setproperties(best, (; y = yc, x = xc)),
                         resid_mat, inds; fixed = merge(fit_fixed, (; y = yc, x = xc)),
                         inv_var = w_mat, max_iter = fitter.lm_iterations,
-                        λ_init = FT(fitter.lambda_init), fitter.lm...)
+                        damping_init = FT(fitter.damping_init), fitter.lm...)
                     n_capped += 1
                     n_trials += res.iterations
                 end
@@ -266,7 +266,7 @@ function fit_pass(fitter::SequentialFitter, data::Vector{FT}, w::Vector{FT}, geo
                     y[j], x[j], flux[j] = best.y, best.x, best.flux
                     fitter.fit_bkg && (bkg[j] = best.bkg)
                 end
-                lambda[j] = res.λ_final
+                lambda[j] = res.damping_final
                 _render_unit!(render_buf, psf, plan, y[j], x[j], ay, ax, R, render_scratch)
                 end
             end
@@ -431,15 +431,15 @@ $(_MULTIPASS_DOC_FIT_COMMON)
 - `max_step::Real = 1.0`: cap on a source's position change within one fit, in
   pixels.  When it binds the step is shortened along its own direction and the
   linear parameters are refit at the capped position.
-- `λ_init::Real = 1.0e-4`: floor of each fit's starting damping factor.  Each
+- `damping_init::Real = 1.0e-4`: floor of each fit's starting damping factor.  Each
   source remembers the damping its last fit ended at and its next fit starts
-  from the larger of that and `λ_init`.  Without the memory a source whose
+  from the larger of that and `damping_init`.  Without the memory a source whose
   Gauss-Newton step overshoots -- typically a seed far from its true flux next
   to a brighter neighbor -- spends every fit's `lm_iterations` budget on
-  rejected steps while the damping climbs back up from `λ_init`, and never
+  rejected steps while the damping climbs back up from `damping_init`, and never
   moves.
-- `λ_up::Real = 10.0`, `λ_down::Real = 10.0`, `λ_min::Real = 1.0e-12`,
-  `λ_max::Real = 1.0e12`, `damping = MarquardtDamping()`, `x_tol::Real = 1.0e-8`,
+- `damping_up::Real = 10.0`, `damping_down::Real = 10.0`, `damping_min::Real = 1.0e-12`,
+  `damping_max::Real = 1.0e12`, `damping = MarquardtDamping()`, `x_tol::Real = 1.0e-8`,
   `f_tol::Real = 1.0e-4`, `g_tol::Real = 1.0e-4`, `reweight = nothing`,
   `scale_estimator = nothing`, `weight_reset_tol::Real = 0.1`: forwarded to every
   per-source [`fit_star`](@ref CrowdPhot.PSF.fit_star) call; see there.
@@ -463,11 +463,11 @@ function fit_all_stars_multipass(
         fixed::NamedTuple = (;),
         sweeps_per_pass::Integer = 1,
         lm_iterations::Integer = 5,
-        λ_init::Real = 1.0e-4,
-        λ_up::Real = 10.0,
-        λ_down::Real = 10.0,
-        λ_min::Real = 1.0e-12,
-        λ_max::Real = 1.0e12,
+        damping_init::Real = 1.0e-4,
+        damping_up::Real = 10.0,
+        damping_down::Real = 10.0,
+        damping_min::Real = 1.0e-12,
+        damping_max::Real = 1.0e12,
         damping::AbstractLMDamping = MarquardtDamping(),
         x_tol::Real = 1.0e-8,
         f_tol::Real = 1.0e-4,
@@ -481,11 +481,11 @@ function fit_all_stars_multipass(
     sweeps_per_pass > 0 || throw(ArgumentError("sweeps_per_pass must be positive"))
     lm_iterations > 0 || throw(ArgumentError("lm_iterations must be positive"))
     fit_bkg = !haskey(fixed, :bkg) && haskey(ConstructionBase.getproperties(psf), :bkg)
-    λ_init > 0 || throw(ArgumentError("λ_init must be positive"))
+    damping_init > 0 || throw(ArgumentError("damping_init must be positive"))
     skip_tol >= 0 || throw(ArgumentError("skip_tol must be non-negative"))
-    lm = (; λ_up, λ_down, λ_min, λ_max, damping, x_tol, f_tol, g_tol, reweight,
+    lm = (; damping_up, damping_down, damping_min, damping_max, damping, x_tol, f_tol, g_tol, reweight,
             scale_estimator, weight_reset_tol)
-    fitter = SequentialFitter(Int(sweeps_per_pass), Int(lm_iterations), fit_bkg, Float64(λ_init), Float64(skip_tol), lm)
+    fitter = SequentialFitter(Int(sweeps_per_pass), Int(lm_iterations), fit_bkg, Float64(damping_init), Float64(skip_tol), lm)
     return _fit_all_stars_multipass(fitter, image, psf, sources, fit_rad; fixed, kws...)
 end
 

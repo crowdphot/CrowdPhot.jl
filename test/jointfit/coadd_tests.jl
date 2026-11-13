@@ -153,7 +153,7 @@ end
     J = CrowdPhot.Joint
     # independent of the kernels' two median paths: the exact weighted median and test at every
     # node from the same per-image statistics, rejections grown, then the images left per node
-    function ref_nimg(S; k = 4.0, mu = 0.003, nmin = 5, grow = 1, model = S.mdl)
+    function ref_nimg(S; k = 4.0, model_error = 0.055, nmin = 5, grow = 1, model = S.mdl)
         geo = J._image_geometry(S.ims, S.g, J.KA.CPU(), Float64; degree = 5, max_degree = 9, margin = 40, tol = 1e-4)
         E = length(S.ims); ny, nx = S.g.ny, S.g.nx
         flat(xs) = reduce(vcat, vec.(xs))
@@ -161,7 +161,7 @@ end
         inp = (; data = flat(S.data), weight = flat([im.weight for im in S.ims]), bkg = flat(S.bkg), rms = flat(S.rms), model = flat(model))
         has = falses(E, ny, nx); rej = falses(E, ny, nx)
         for c in 1:nx, r in 1:ny
-            st = [J._clip_stat(geo.dev, e, Float64(r), Float64(c), 1.0, 1.0, inp, Val(:rms), mu) for e in 1:E]
+            st = [J._clip_stat(geo.dev, e, Float64(r), Float64(c), 1.0, 1.0, inp, Val(:rms), model_error^2) for e in 1:E]
             idx = findall(s -> s[1] > 0, st); has[idx, r, c] .= true
             length(idx) >= nmin || continue
             x = [st[e][2] for e in idx]; v = [st[e][3] for e in idx]
@@ -191,21 +191,21 @@ end
     @test isequal(C.data.A[.!hit], plain.data.A[.!hit])
     @test count(hit) > count(coadd(S.ims, S.g; kw(S)..., clip = 4, clip_grow = 0).nimg.A .< plain.nimg.A)
     # a 15% model error in one image (300 counts at the peak, against Poisson noise of 45 there):
-    # covered by clip_mu (√0.003 ≈ 5.5% of the model, 110), clipped without it.  (A 5% error is
+    # covered by clip_model_error (5.5% of the model, 110), clipped without it.  (A 5% error is
     # already within the star's Poisson noise, which the input weights carry.)
     bad = copy(S.mdl); bad[3] = 0.85 .* S.mdl[3]
-    nm(mu) = coadd(S.ims, S.g; kw(S)..., model = bad, clip = 4, clip_mu = mu).nimg.A
-    @test nm(0.003)[star...] == plain.nimg.A[star...] && nm(0.003) == ref_nimg(S; model = bad)
+    nm(f) = coadd(S.ims, S.g; kw(S)..., model = bad, clip = 4, clip_model_error = f).nimg.A
+    @test nm(0.055)[star...] == plain.nimg.A[star...] && nm(0.055) == ref_nimg(S; model = bad)
     @test any(nm(0.0)[star...] .< plain.nimg.A[star...])
 
     # the input weights set the test's variances: with the star's Poisson noise in them the star is
-    # not clipped even without clip_mu; background-only input weights (1/25) reject its core, though
+    # not clipped even without clip_model_error; background-only input weights (1/25) reject its core, though
     # the coadd weights (1/rms²) are the same in both runs
     S = clip_stack(8, 24, 40; seed = 26)
     bkg_only = [JointImage(S.data[k], fill(1 / 25, 24, 24), nothing, S.ims[k].to_sky; band = :A) for k in 1:8]
     plain = coadd(S.ims, S.g; kw(S)...)
-    @test !any(plain.nimg.A[star...] .> coadd(S.ims, S.g; kw(S)..., clip = 4, clip_mu = 0).nimg.A[star...])
-    @test count(plain.nimg.A[star...] .> coadd(bkg_only, S.g; kw(S)..., clip = 4, clip_mu = 0).nimg.A[star...]) >= 5
+    @test !any(plain.nimg.A[star...] .> coadd(S.ims, S.g; kw(S)..., clip = 4, clip_model_error = 0).nimg.A[star...])
+    @test count(plain.nimg.A[star...] .> coadd(bkg_only, S.g; kw(S)..., clip = 4, clip_model_error = 0).nimg.A[star...]) >= 5
 
     # 300 images (pixels beyond the CPU kernel's arrays: the median by bisection; bit masks of 5
     # words), 90 outliers
@@ -219,24 +219,24 @@ end
     @test maximum(plain.nimg.A) > J._clip_fast(J.KA.CPU())
     @test count(C.nimg.A .!= ref_nimg(S)) <= 2          # bisection finds the median to 0.05 of its σ
     # no outliers, noise including the star's Poisson noise (which the input weights carry): with
-    # clip_mu = 0 the rejected fraction of node-image samples, star included, is the Gaussian
+    # clip_model_error = 0 the rejected fraction of node-image samples, star included, is the Gaussian
     # two-sided tail at k (k = 3 for ~180 events; erfc(3 / √2) = 0.0027), times 0.92 at ~100 images:
     # the test adds the median's variance (π/2) / W, while each image's own pull on the median
-    # reduces the variance of its difference by 2 / W.  The default clip_mu widens it at the star.
+    # reduces the variance of its difference by 2 / W.  The default clip_model_error widens it at the star.
     S = clip_stack(100, 16, 28; seed = 24)
     plain = coadd(S.ims, S.g; kw(S)...)
     deep = plain.nimg.A .>= 5
-    nrej(mu) = (C = coadd(S.ims, S.g; kw(S)..., clip = 3, clip_grow = 0, clip_mu = mu); plain.nimg.A .- C.nimg.A)
+    nrej(f) = (C = coadd(S.ims, S.g; kw(S)..., clip = 3, clip_grow = 0, clip_model_error = f); plain.nimg.A .- C.nimg.A)
     r0 = nrej(0.0)
     @test 0.7 < sum(r0[deep]) / (0.92 * 0.0026997960632601866 * sum(plain.nimg.A[deep])) < 1.3
     near = [hypot(r - 14.5, c - 15.5) <= 6 for r in 1:28, c in 1:28]
-    @test sum(nrej(0.003)[near]) < sum(r0[near]) / 2
+    @test sum(nrej(0.055)[near]) < sum(r0[near]) / 2
 
     # a deep Float32 stack near 1e4: the bisection's tolerance (σ / 20 of the median, 4e-5) is below one
     # ulp (1e-3) there, so it must stop on adjacent floats (it once looped forever); values a few ulps apart
     g1 = TanGrid(COADD_RA0, COADD_DEC0, 0.1, 4, 4)
     ims = [JointImage(fill(1e4 + 1e-3 * (k % 5), 4, 4), fill(1e4, 4, 4), nothing, (y, x) -> grid_to_world(g1, y, x); band = :A) for k in 1:257]
-    C = coadd(ims, g1; T = Float32, weight = :input, clip = 4, clip_mu = 0, background = [zeros(4, 4) for _ in 1:257], quantities = (:nimg,))
+    C = coadd(ims, g1; T = Float32, weight = :input, clip = 4, clip_model_error = 0, background = [zeros(4, 4) for _ in 1:257], quantities = (:nimg,))
     @test all(==(257), C.nimg.A)
 
     # 4 images, below clip_min_images: nothing is clipped, however large the outlier

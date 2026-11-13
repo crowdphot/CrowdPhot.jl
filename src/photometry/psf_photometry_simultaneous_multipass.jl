@@ -830,20 +830,20 @@ struct SimultaneousFitter{FT} <: AbstractMultipassFitter
     linear_iterations::Int
     linear_tol::FT
     max_trials::Int
-    lambda_init::FT
-    lambda_up::FT
-    lambda_down::FT
-    lambda_min::FT
-    lambda_max::FT
+    damping_init::FT
+    damping_up::FT
+    damping_down::FT
+    damping_min::FT
+    damping_max::FT
     error_neighbors::Int
 end
 
-initial_fit_state(fitter::SimultaneousFitter, ::Type{FT}) where {FT} = FT(fitter.lambda_init)
+initial_fit_state(fitter::SimultaneousFitter, ::Type{FT}) where {FT} = FT(fitter.damping_init)
 n_free_per_source(::SimultaneousFitter, plan::FitPlan) = plan.p
 min_stamp_pixels(::SimultaneousFitter, ::FitPlan) = 1
 empty_pass_stats(::SimultaneousFitter, lambda, ::Type{FT}) where {FT} =
     (; n_lin = 0, n_trials = 0, n_accepted = 0, cost_start = FT(NaN), cost_end = FT(NaN),
-       lambda_start = lambda, lambda_end = lambda,
+       damping_start = lambda, damping_end = lambda,
        fit_timing = (; setup = 0.0, stamps = 0.0, render = 0.0, solve = 0.0))
 
 """
@@ -872,7 +872,7 @@ function catalog_from_theta(catalog::Catalog{FT}, fit, plan::FitPlan) where {FT}
         # no extra linear algebra.
         snr[j] = theta[base + plan.k_flux] * colnorm[plan.k_flux, j]
     end
-    return Catalog{FT}(y, x, flux, snr, copy(catalog.pass), copy(catalog.bkg), copy(catalog.lambda))
+    return Catalog{FT}(y, x, flux, snr, copy(catalog.pass), copy(catalog.bkg), copy(catalog.damping))
 end
 
 """
@@ -896,7 +896,7 @@ linearization with no accepted trial ends the pass.
 # Keyword arguments
 
 - `n_new`: sources detected this pass.  Any new source floors `lambda` at
-  `fitter.lambda_init` first as a safety measure, because inserting a faint source
+  `fitter.damping_init` first as a safety measure, because inserting a faint source
   beside a bright one manufactures a near-degenerate flux-exchange direction,
   and step acceptance is global, so a step that resolves it into a large wrong exchange
   can still lower the total cost.
@@ -914,7 +914,7 @@ linearization with no accepted trial ends the pass.
 The fields [`AbstractMultipassFitter`](@ref) requires, plus `stamp` and
 `fill_scratch` for [`source_errors`](@ref).  `stats` holds `n_lin`, `n_trials`
 (damping trials), `n_accepted` (accepted trials), `cost_start`, `cost_end`,
-`lambda_start` and `lambda_end`.
+`damping_start` and `damping_end`.
 
 `stats.fit_timing` breaks the pass's wall time into `setup` (allocation and the
 Krylov workspace), `stamps`, `render` and `solve` (the Krylov solve and the step it
@@ -931,8 +931,8 @@ function fit_pass(fitter::SimultaneousFitter, data::Vector{FT}, w::Vector{FT}, g
     n_par = p * n
     npix = length(data)
     S2 = geom.S2
-    n_new > 0 && (lambda = max(lambda, fitter.lambda_init))
-    lambda_start = lambda
+    n_new > 0 && (lambda = max(lambda, fitter.damping_init))
+    damping_start = lambda
     linearizations = move ? fitter.linearizations : 1
     max_trials = move ? fitter.max_trials : 0
 
@@ -1023,14 +1023,14 @@ function fit_pass(fitter::SimultaneousFitter, data::Vector{FT}, w::Vector{FT}, g
                 theta, theta_cand = theta_cand, theta
                 model, cand = cand, model
                 cost = cost_cand
-                lambda = max(lambda / fitter.lambda_down, fitter.lambda_min)
+                lambda = max(lambda / fitter.damping_down, fitter.damping_min)
                 accepted = true
                 n_accepted += 1
                 break
             end
-            lambda = min(lambda * fitter.lambda_up, fitter.lambda_max)
+            lambda = min(lambda * fitter.damping_up, fitter.damping_max)
             trial == max_trials &&
-                @warn "max_damping_trials reached without an accepted step" pass lin λ = lambda
+                @warn "max_damping_trials reached without an accepted step" pass lin damping = lambda
         end
         accepted || break
     end
@@ -1058,8 +1058,8 @@ function fit_pass(fitter::SimultaneousFitter, data::Vector{FT}, w::Vector{FT}, g
 
     fit = (; theta, model = reshape(model, ny, nx), stamp, model_R, geom, data, w,
              render_buf, render_scratch, fill_scratch)
-    stats = (; n_lin, n_trials, n_accepted, cost_start, cost_end = cost, lambda_start,
-               lambda_end = lambda,
+    stats = (; n_lin, n_trials, n_accepted, cost_start, cost_end = cost, damping_start,
+               damping_end = lambda,
                fit_timing = (; setup = t_setup, stamps = t_stamps, render = t_render,
                                solve = t_solve))
     return (; fit..., catalog = catalog_from_theta(catalog, fit, plan), state = lambda, stats)
@@ -1155,14 +1155,14 @@ $(_MULTIPASS_DOC_FIT_COMMON)
 - `max_step::Real = 1.0`: per-source position step cap in pixels, applied to
   every damping trial.  Too large risks overshooting the minimum in a single
   step; too small slows convergence.
-- `λ_init::Real = 1.0e-3`: initial damping factor. Because λ is floored
+- `damping_init::Real = 1.0e-3`: initial damping factor. Because the damping is floored
   rather than reset here, it is pinned near this value for most of a run instead
   of decaying, so it should be set for the ill-conditioned case rather than as
   a starting guess that adapts away.
 - `max_damping_trials::Integer = 8`: max damping retries per linearization.
-- `λ_up::Real = 10.0`: damping increase factor on a failed trial.
-- `λ_down::Real = 10.0`: damping decrease factor on a successful trial.
-- `λ_min::Real = 1.0e-12`, `λ_max::Real = 1.0e12`: damping bounds.
+- `damping_up::Real = 10.0`: damping increase factor on a failed trial.
+- `damping_down::Real = 10.0`: damping decrease factor on a successful trial.
+- `damping_min::Real = 1.0e-12`, `damping_max::Real = 1.0e12`: damping bounds.
 - `error_neighbors::Integer = 8`: the most overlapping neighbors each source's
   reported errors are marginalized over.  Each source's errors come from a small
   problem made of itself and its `error_neighbors` most strongly coupled
@@ -1179,7 +1179,7 @@ $(_MULTIPASS_DOC_FIT_COMMON)
   covariance, by up to an order of magnitude.
 
 In `pass_history`, `n_lin` counts linearizations, `n_trials` damping trials and
-`n_accepted` accepted trials; `lambda_start` / `lambda_end` bracket the
+`n_accepted` accepted trials; `damping_start` / `damping_end` bracket the
 damping factor.
 
 !!! note
@@ -1216,11 +1216,11 @@ function fit_all_stars_simultaneous_multipass(
         linear_tol::Real = 1.0e-4,
         max_damping_trials::Integer = 8,
         linearizations_per_pass::Integer = 1,
-        λ_init::Real = 1.0e-3,
-        λ_up::Real = 10.0,
-        λ_down::Real = 10.0,
-        λ_min::Real = 1.0e-12,
-        λ_max::Real = 1.0e12,
+        damping_init::Real = 1.0e-3,
+        damping_up::Real = 10.0,
+        damping_down::Real = 10.0,
+        damping_min::Real = 1.0e-12,
+        damping_max::Real = 1.0e12,
         error_neighbors::Integer = 8,
         kws...,
     ) where {T}
@@ -1233,7 +1233,7 @@ function fit_all_stars_simultaneous_multipass(
         throw(ArgumentError("error_neighbors must be between 0 and $MAX_NEIGHBORS_ERR, got $error_neighbors"))
     solver in (:lsqr, :lsmr) || throw(ArgumentError("solver must be :lsqr or :lsmr, got $(repr(solver))"))
     fitter = SimultaneousFitter{FT}(solver, Int(linearizations_per_pass), Int(linear_iterations),
-        linear_tol, Int(max_damping_trials), λ_init, λ_up, λ_down, λ_min, λ_max, Int(error_neighbors))
+        linear_tol, Int(max_damping_trials), damping_init, damping_up, damping_down, damping_min, damping_max, Int(error_neighbors))
     return _fit_all_stars_multipass(fitter, image, psf, sources, fit_rad; kws...)
 end
 

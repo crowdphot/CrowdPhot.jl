@@ -227,7 +227,7 @@ end
     problem = LMProblem([0.0, 0.0], length(xs), accum!)
 
     # With FixedScale(1), the Huber weights change substantially because of
-    # the outlier; the relative weight change exceeds 0.1, so lambda is reset.
+    # the outlier; the relative weight change exceeds 0.1, so the damping is reset.
     result_reset = lm_irls(
         problem;
         max_iter = 1,
@@ -236,14 +236,14 @@ end
         g_tol = 0.0,
         reweight = LossFunctions.HuberLoss(1.0),
         scale_estimator = FixedScale(1.0),
-        λ_init = 1.0e-4,
-        λ_down = 10.0,
+        damping_init = 1.0e-4,
+        damping_down = 10.0,
         weight_reset_tol = 0.1,
     )
-    @test result_reset.λ_final == 1.0e-4
+    @test result_reset.damping_final == 1.0e-4
 
     # Setting the reset tolerance to Inf disables the reset. The accepted step
-    # still decreases lambda by lambda_down, so it should finish at 1e-5.
+    # still decreases the damping by damping_down, so it should finish at 1e-5.
     result_keep = lm_irls(
         problem;
         max_iter = 1,
@@ -252,11 +252,12 @@ end
         g_tol = 0.0,
         reweight = LossFunctions.HuberLoss(1.0),
         scale_estimator = FixedScale(1.0),
-        λ_init = 1.0e-4,
-        λ_down = 10.0,
+        damping_init = 1.0e-4,
+        damping_down = 10.0,
         weight_reset_tol = Inf,
     )
-    @test result_keep.λ_final ≈ 1.0e-5
+    @test result_keep.damping_final ≈ 1.0e-5
+
 end
 
 # ---------------------------------------------------------------------------

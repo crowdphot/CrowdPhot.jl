@@ -28,7 +28,7 @@ function two_image_scene(; gridded = false, model_rad = :auto, os = 4)
     sc = JointScene(imgs, frame)
     rng = StableRNG(5); N = 25
     θ = vcat(rand(rng, 2, N) .* 50 .+ 35, exp.(randn(rng, 2, N) .+ 6))
-    rt = J.RadiusTable(sc, psfs, [im.weight for im in imgs]; model_rad, R_fit = 3, R_cap = 30)
+    rt = J.RadiusTable(sc, psfs, [im.weight for im in imgs]; model_rad, fit_rad = 3, model_rad_max = 30)
     return (; sc, imgs, psfs, θ, rt, frame)
 end
 
@@ -200,12 +200,12 @@ function dense_H(lin)
 end
 
 @testset "linearization matches finite differences" begin
-    # model_rad = R_fit: the Jacobian covers the whole rendered box, so J' J is the exact H.
+    # model_rad = fit_rad: the Jacobian covers the whole rendered box, so J' J is the exact H.
     s = two_image_scene(; gridded = true, model_rad = 3)
     rng = StableRNG(9)
     s.sc.data .= randn(rng, length(s.sc.data)) .* 5
     work = J.LinearizeWork(s.sc)
-    lin = J.linearize(s.sc, s.θ, s.rt, work; R_fit = 3)
+    lin = J.linearize(s.sc, s.θ, s.rt, work; fit_rad = 3)
     sw = sqrt.(s.sc.weight) .* work.mask
     wmodel(θ) = (m = zeros(length(s.sc.data)); J.render!(m, s.sc, θ, lin.fp); sw .* m)
     r0 = wmodel(s.θ) .- sw .* s.sc.data
@@ -231,7 +231,7 @@ end
     # with H̃ = 0, CG solves λ x = -g ./ D in one iteration; the remaining fixed iterations meet p = 0 and must
     # not divide 0 by 0 (a residual that underflowed did on Metal, which flushes subnormals to zero)
     s = two_image_scene()
-    lin = J.linearize(s.sc, s.θ, s.rt, J.LinearizeWork(s.sc); R_fit = 3)
+    lin = J.linearize(s.sc, s.θ, s.rt, J.LinearizeWork(s.sc); fit_rad = 3)
     fill!(lin.Hd, 0); fill!(lin.Ho, 0)
     P, N = size(lin.D)
     x = J.cg!(J.CGWork(s.sc.backend, Float64, P * N, N), lin, 2.0, 10, s.sc.backend)
@@ -255,13 +255,13 @@ end
 end
 
 @testset "grad_support = :model is the cost's gradient and own curvature" begin
-    # automatic model radii reach beyond R_fit: the cost sees each source's light out to its model radius, :fit's
+    # automatic model radii reach beyond fit_rad: the cost sees each source's light out to its model radius, :fit's
     # gradient and own H block only its stamp, :model's the whole box within the cost's mask
     s = two_image_scene(; gridded = true)
     rng = StableRNG(9)
     s.sc.data .= randn(rng, length(s.sc.data)) .* 5
     work = J.LinearizeWork(s.sc)
-    lin = J.linearize(s.sc, s.θ, s.rt, work; R_fit = 3, grad_support = :model)
+    lin = J.linearize(s.sc, s.θ, s.rt, work; fit_rad = 3, grad_support = :model)
     @test maximum(Array(lin.fp.mR)) > 3
     sw = sqrt.(s.sc.weight) .* work.mask
     wmodel(θ) = (m = zeros(length(s.sc.data)); J.render!(m, s.sc, θ, lin.fp); sw .* m)
@@ -273,7 +273,7 @@ end
         Jd[:, k] .= (wmodel(tp) .- wmodel(tm)) ./ 2h
     end
     @test vec(Array(lin.g)) ≈ Jd' * r0 rtol = 1e-7
-    lf = J.linearize(s.sc, s.θ, s.rt, work; R_fit = 3)
+    lf = J.linearize(s.sc, s.θ, s.rt, work; fit_rad = 3)
     @test !isapprox(vec(Array(lf.g)), Jd' * r0; rtol = 1e-3)
     @test lf.cost == lin.cost
     # own blocks: Jᵀ J of the source's own columns (sources whose model box covers their stamp in every image: a stamp
@@ -288,7 +288,7 @@ end
     @test H ≈ Hf rtol = 1e-12
     r = J.fit_pass(s.sc, s.θ, s.rt, J.JointFitOptions(max_trials = 1, grad_support = :model), 1e3; work)
     @test r.stats.gain_first ≈ 1 atol = 1e-3
-    @test_throws "grad_support must be :fit or :model, got :all" J.linearize(s.sc, s.θ, s.rt, work; R_fit = 3, grad_support = :all)
+    @test_throws "grad_support must be :fit or :model, got :all" J.linearize(s.sc, s.θ, s.rt, work; fit_rad = 3, grad_support = :all)
 end
 
 @testset "noiseless convergence" begin
@@ -298,10 +298,10 @@ end
     rt = s.rt
     J.render!(s.sc.data, s.sc, θt, J.footprint(s.sc, θt, rt))
     o = J.JointFitOptions()
-    θ = s.θ; λ = o.λ_init; work = J.LinearizeWork(s.sc); r = nothing
+    θ = s.θ; λ = o.damping_init; work = J.LinearizeWork(s.sc); r = nothing
     for _ in 1:15
         r = J.fit_pass(s.sc, θ, rt, o, λ; work)
-        θ = r.θ; λ = r.λ
+        θ = r.θ; λ = r.damping
     end
     @test maximum(abs, θ[1:2, :] .- θt[1:2, :]) < 1e-8
     obs = Array(r.lin.hdiag)[3:4, :] .> 0            # bands a source has data in
@@ -319,7 +319,7 @@ end
     fitter = CrowdPhot.SimultaneousFitter{Float64}(:lsqr, 1, 10, 1e-12, 8, 1e-3, 10.0, 10.0, 1e-12, 1e12, 8)
     plan = CrowdPhot.FitPlan(psf, (; bkg = 0.0, fwhm = 2.4))
     cat = CrowdPhot.Catalog{Float64}((; y = y0, x = x0, flux = f0), psf)
-    o = (; R_fit = 3, R_cap = 30, model_rad = :auto, model_rad_nsigma = 1.0, max_step = 1.0)
+    o = (; R_fit = 3, R_cap = 30, model_rad = :auto, model_rad_nsigma = 1.0, max_step = 1.0)   # the single-image fitter's internal names
     λ = 1e-3
     for pass in 1:4
         r = CrowdPhot.fit_pass(fitter, vec(img), vec(w), CrowdPhot.stamp_geometry(cat, vec(w), 3, ny, nx), cat, psf, plan, o, λ; ny, nx, pass)
@@ -327,10 +327,10 @@ end
     end
     # identity sky map: frame position (u, v) is pixel (y, x)
     sc = JointScene([JointImage(img, w, psf, (y, x) -> grid_to_world(frame, y, x); band = :F)], frame)
-    θ = permutedims(hcat(y0, x0, f0)); rt = J.RadiusTable(sc, [psf], [w]; R_fit = 3, R_cap = 30)
-    oj = J.JointFitOptions(); λj = oj.λ_init; work = J.LinearizeWork(sc)
+    θ = permutedims(hcat(y0, x0, f0)); rt = J.RadiusTable(sc, [psf], [w]; fit_rad = 3, model_rad_max = 30)
+    oj = J.JointFitOptions(); λj = oj.damping_init; work = J.LinearizeWork(sc)
     for _ in 1:4
-        r = J.fit_pass(sc, θ, rt, oj, λj; work); θ = r.θ; λj = r.λ
+        r = J.fit_pass(sc, θ, rt, oj, λj; work); θ = r.θ; λj = r.damping
     end
     # the single-image catalog is spatially sorted; match by position
     k = [argmin((cat.y .- θ[1, s]) .^ 2 .+ (cat.x .- θ[2, s]) .^ 2) for s in 1:N]
@@ -359,7 +359,7 @@ end
 
 @testset "marginal_covariances and marginal_errors match a dense reference" begin
     s = two_image_scene()
-    h = J.HostH(J.linearize(s.sc, s.θ, s.rt, J.LinearizeWork(s.sc); R_fit = 3))
+    h = J.HostH(J.linearize(s.sc, s.θ, s.rt, J.LinearizeWork(s.sc); fit_rad = 3))
     P, N = size(h.D)
     act(b) = [p for p in 1:P if h.hdiag[p, b] > 0]
     blk(b, c) = (B = J.hblock(h, b, c); B === nothing ? zeros(length(act(b)), length(act(c))) : B[act(b), act(c)])
@@ -385,9 +385,9 @@ end
     # a Float32 H (a GPU run's) is factored in Float64: a near-duplicate pair makes its blocks nearly
     # singular, where a Float32 factorization gave errors off by up to ~1e4
     sc32 = JointScene(s.imgs, s.frame; T = Float32)
-    rt32 = J.RadiusTable(sc32, s.psfs, [im.weight for im in s.imgs]; R_fit = 3, R_cap = 30)
+    rt32 = J.RadiusTable(sc32, s.psfs, [im.weight for im in s.imgs]; fit_rad = 3, model_rad_max = 30)
     θ = Float32.(hcat(s.θ, s.θ[:, 1] .+ [0.03, 0.02, 0, 0]))
-    h32 = J.HostH(J.linearize(sc32, θ, rt32, J.LinearizeWork(sc32); R_fit = 3))
+    h32 = J.HostH(J.linearize(sc32, θ, rt32, J.LinearizeWork(sc32); fit_rad = 3))
     h64 = J.HostH(Float64.(h32.Hd), Float64.(h32.Ho), Float64.(h32.D), Float64.(h32.hdiag), h32.ptr, h32.nbr, h32.cptr, h32.cslot, h32.row)
     σ32 = J.marginal_errors(h32; k = 8); σ64 = J.marginal_errors(h64; k = 8)
     k = isfinite.(σ64)
@@ -406,18 +406,18 @@ end
     J.render!(model, s.sc, θ, fp)
     @test (@allocated J.render!(model, s.sc, θ, fp)) < 200_000
     work = J.LinearizeWork(s.sc)
-    lin = J.linearize(s.sc, θ, s.rt, work; R_fit = 3)
+    lin = J.linearize(s.sc, θ, s.rt, work; fit_rad = 3)
     # KA 0.10's PoCL CPU backend compiles a kernel's unchecked variant on its second launch with a partial workgroup
-    J.linearize(s.sc, θ, s.rt, work; R_fit = 3)
+    J.linearize(s.sc, θ, s.rt, work; fit_rad = 3)
     # dominated by the H blocks it returns
-    @test (@allocated J.linearize(s.sc, θ, s.rt, work; R_fit = 3)) < 3 * (sizeof(lin.Ho) + sizeof(lin.Hd)) + 5_000_000
+    @test (@allocated J.linearize(s.sc, θ, s.rt, work; fit_rad = 3)) < 3 * (sizeof(lin.Ho) + sizeof(lin.Hd)) + 5_000_000
 end
 
 @testset "joint detection" begin
     s = two_image_scene()
     rng = StableRNG(21)
     psfs = [im.psf for im in s.imgs]; offs = [im.psf_offset for im in s.imgs]
-    det = JointDetector(K = 2)
+    det = JointDetector(detection_oversampling = 2)
     jd = J.JointDetection(s.sc, psfs, offs, det)
     # Pure noise with unit inverse variance: ν is N(0, 1) under the null.
     noise = randn(rng, length(s.sc.data))
@@ -442,7 +442,7 @@ end
     # over-subtracted neighbor's wing) keeps its flux with the level, and the seed without it reads the dip
     jd0 = J._without_level(jd)
     @test Array(J.joint_point(jd0, s.sc, data, s.sc.weight, θ1[1:2, :])) ≈
-          Array(J.joint_point(J.JointDetection(s.sc, psfs, offs, JointDetector(K = 2, level = false)), s.sc, data, s.sc.weight, θ1[1:2, :]))
+          Array(J.joint_point(J.JointDetection(s.sc, psfs, offs, JointDetector(detection_oversampling = 2, level = false)), s.sc, data, s.sc.weight, θ1[1:2, :]))
     dip = data .- 0.05 * maximum(data)
     @test Array(J.joint_point(jd, s.sc, dip, s.sc.weight, θ1[1:2, :]))[4:5, 1] ≈ θ1[3:4, 1] rtol = 0.02
     @test all(Array(J.joint_point(jd0, s.sc, dip, s.sc.weight, θ1[1:2, :]))[4:5, 1] .< 0.95 .* θ1[3:4, 1])
@@ -554,7 +554,7 @@ end
     bad = rand(rng, n) .< 0.05; iv[bad] .= 0; data[bad] .= NaN
     for method in (:dolphot, :matched_filter), level in (true, false)
         jd = J.JointDetection(s.sc, psfs, offs, JointDetector(; method, level))
-        bk = jd.banks; chi = J.uses_chi(jd.det); μ = jd.det.μ
+        bk = jd.banks; chi = J.uses_chi(jd.det); μ = jd.det.model_error^2
         for e in 1:2, _ in 1:200
             ny, nx = s.sc.dims[e]
             y = 1 + (ny - 1) * rand(rng); x = 1 + (nx - 1) * rand(rng)
@@ -641,7 +641,7 @@ end
         JointImage(zeros(80, 80), fill(1 / sky, 80, 80), psf, affine_sky(frame, ang, t); band)
     end
     sc = JointScene(imgs, frame)
-    rt = J.RadiusTable(sc, [im.psf for im in imgs], [im.weight for im in imgs]; R_fit = 3, R_cap = 30)
+    rt = J.RadiusTable(sc, [im.psf for im in imgs], [im.weight for im in imgs]; fit_rad = 3, model_rad_max = 30)
     model = zeros(length(sc.data)); J.render!(model, sc, θt, J.footprint(sc, θt, rt))
     imgs = map(enumerate(imgs)) do (e, im)
         d = J.image_view(sc, model, e) .+ sky .+ sqrt(sky) .* randn(rng, 80, 80)
@@ -710,8 +710,8 @@ end
     lins = map((Float64, Float32)) do T
         sc = JointScene(s.imgs, s.frame; T)
         sc.data .= T.(data)
-        rt = J.RadiusTable(sc, s.psfs, [im.weight for im in s.imgs]; R_fit = 3, R_cap = 30)
-        J.linearize(sc, T.(s.θ), rt, J.LinearizeWork(sc); R_fit = 3)
+        rt = J.RadiusTable(sc, s.psfs, [im.weight for im in s.imgs]; fit_rad = 3, model_rad_max = 30)
+        J.linearize(sc, T.(s.θ), rt, J.LinearizeWork(sc); fit_rad = 3)
     end
     rel(a, b) = maximum(abs, Float64.(a) .- b) / maximum(abs, b)
     @test lins[2].cost ≈ lins[1].cost rtol = 1e-5
@@ -840,13 +840,13 @@ end
     @test eltype(p.nu) == Float64 && eltype(p.model[1]) == Float64 && eltype(p.nimg) == Int32
     @test eltype(R.catalog.nimg) == Int32
     @test keys(p) == (names..., :grid)
-    @test p.grid == J.oversample(s.frame, JointDetector().K)
+    @test p.grid == J.oversample(s.frame, JointDetector().detection_oversampling)
     @test all(e -> size(p.model[e]) == size(imgs[e].data), eachindex(imgs))
     @test all(e -> p.residual[e] ≈ imgs[e].data .- p.background[e] .- p.model[e], eachindex(imgs))
     # the model is the returned catalog's
     sc = JointScene(imgs, s.frame); c = R.catalog; f = JointFitOptions()
     psfs = [im.psf for im in imgs]
-    rt = J.RadiusTable(sc, psfs, [im.weight for im in imgs]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.R_fit, f.R_cap)
+    rt = J.RadiusTable(sc, psfs, [im.weight for im in imgs]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
     θ = permutedims(hcat(c.u, c.v, c.flux_A, c.flux_B))
     m = zeros(length(sc.data)); J.render!(m, sc, θ, J.footprint(sc, θ, rt))
     flat(x) = reduce(vcat, vec.(x))
