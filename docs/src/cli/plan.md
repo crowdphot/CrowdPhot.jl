@@ -42,10 +42,10 @@ A *tile* is a cell, or part of one, padded by a ring (`overlap`) so that sources
 | Key | Default | Meaning |
 |:--|:--|:--|
 | `skycells` | `"all"` | the cells to report: skycell names, or `"all"`: every skycell an image reaches |
-| `region` | none | the area to report, as `[query].region` gives it (`{cone = [ra, dec, radius]}` or `{polygon = [...]}`): the skycells it touches, whole |
-| `frame_scale` | the finest image pixel | arcsec per frame pixel (below) |
+| `area` | none | the area to report, as `[query].area` gives it (`{cone = [ra, dec, radius]}` or `{polygon = [...]}`): the skycells it touches, whole |
+| `frame_scale` | the finest pixel of the run's images | arcsec per frame pixel, one for every region (below) |
 
-Set at most one of `skycells` and `region`. A skycell named that no image reaches is reported as uncovered: it has no
+Set at most one of `skycells` and `area`. A skycell named that no image reaches is reported as uncovered: it has no
 tiles, and its merge is empty.
 
 The frame carries positions (`u`, `v`), each image's map onto it, and the tiles' geometry; the fit itself runs in each
@@ -58,19 +58,37 @@ n = 2400). A requested `frame_scale` is rounded to the nearest such scale, with 
 products line up with the skycells' pixels, and so with the archive's Roman mosaics, when their grid's scale
 (`frame_scale / detection_oversampling`) is 0.055″ multiplied or divided by a whole number.
 
-By default the frame's scale is the finest pixel scale among the images (each at its center), rounded as above, so the
-images that resolve finest set it, and detection and the products are at half of it. For Roman alone that is 0.11″
+By default the frame's scale is the finest pixel scale among all the run's images (each at its center), rounded as
+above, so the images that resolve finest set it, and detection and the products are at half of it. It is one scale for
+the whole run, so the frames of every projection region, and so their products, share it. For Roman alone that is 0.11″
 exactly. Images with coarser pixels lose nothing: they are fitted in their own pixels.
 
 ## Tiles and memory
 
 A cell is fitted as one tile unless its estimated peak memory exceeds `max_memory`; then it is split evenly into the
 fewest tiles that fit, none narrower than the ring. The estimate counts the tile's cutout pixels and its sources and
-their pairs, on the backend and in the precision `photometry joint` will use.
+their pairs, in `photometry joint`'s `precision`.
+
+**Every backend a tile may run on.** The jobs don't fix their backend ([Backend and precision](@ref cli_backend)): a
+`backend` list lets any node run any job. So a tile must fit every backend in `photometry joint`'s `backend`, and each
+is estimated against its own budget, since they count different memories: a GPU's estimate is its device memory, the
+CPU's is the host memory, which on the CPU holds everything. `max_memory` gives one budget for all, or one per kind,
+`{gpu = "22GB", cpu = "56GB"}`, for the smallest device of that kind the jobs may land on.
+
+`max_memory` is set by hand. The plan can't measure the devices: on a cluster it is made on a login node, not on the
+nodes that fit, and on a personal computer other programs share the memory. A deep cell can need more than a GPU holds
+(about 15–17 GB on Roman's deepest fields so far), so without `max_memory` a plan can succeed and its fits run out of
+memory. The record lists each cell's estimates, to choose a value from.
+
+**Checked again when a job starts.** Before fitting a tile, `photometry joint` compares its estimate with the free
+memory its device reports, where the device can report it, and warns if the tile may not fit (`tile 12: estimated
+30 GB, the device reports 22 GB free`). It runs anyway: with swap, or a GPU that shares the system's memory, a tile
+over the estimate can still finish, only slower. A tile that does run out of memory fails, and its record keeps each
+pass's estimate, to raise `max_memory` from.
 
 | Key | Default | Meaning |
 |:--|:--|:--|
-| `max_memory` | none | bytes per tile (`"16GB"` is accepted); without it, every cell is one tile |
+| `max_memory` | none | bytes per tile (`"16GB"` is accepted), for every backend, or a table by kind: `{gpu = "22GB", cpu = "56GB"}`; without it, every cell is one tile |
 | `density` | `"catalogs"` | sources per frame px² for the estimate: a number, or `"catalogs"`: from the `photometry image` catalogs |
 | `density_factor` | `1.3` | with `"catalogs"`: the joint fit's sources per source of the richest image |
 | `overlap` | `"auto"` | the ring, frame px: `"auto"` is the reach of a core pixel's inputs (the background mesh, and the PSF stamps read from the images' ePSFs) |
@@ -114,10 +132,13 @@ list (`[images].list`), so a plan does not depend on where the data are mounted.
 
 The plan carries the joint fit's options, so that every tile and cell is fitted with the same ones, and a unit needs
 nothing but the plan. They are configured where they belong, in `photometry joint`'s tables: the fitting options
-(`[loop]`, `[fit]`, `[detector]` and their overrides in `[photometry.joint.loop]`, ...), the products and their
-options, and the backend and precision the estimate assumes. `plan` reads them and writes them into the plan;
-`photometry joint` takes them from the plan, not from the configuration. So changing one of them makes the plan
-stale, and through it every tile.
+(`[loop]`, `[fit]`, `[detector]` and their overrides in `[photometry.joint.loop]`, ...) and the products and their
+options. `plan` reads them and writes them into the plan; `photometry joint` takes them from the plan, not from the
+configuration. So changing one of them makes the plan stale, and through it every tile.
+
+The [backend](@ref cli_backend) is not in the plan: each unit reads it from the configuration on the machine it runs
+on, so the same jobs can run on machines with GPUs and without. `plan` reads `photometry joint`'s `backend` and
+`precision` only for its memory estimate.
 
 ## Outputs
 

@@ -25,9 +25,9 @@ asks the service only for ranges of `source_id`, never for a region: a Gaia `sou
 is exactly the range of `source_id` from ``p \cdot 2^{59 - 2N}`` to ``(p + 1) \cdot 2^{59 - 2N}``, and ranges of the
 table's key are fast to count and fetch.
 
-1. **The region.** By default, each image's footprint (read from its WCS, without loading the pixels), grown by
-   `margin`; the region is their union. Or an explicit cone or polygon.
-2. **The pixels.** The HEALPix pixels at level `level` that cover the region, computed here, without the service.
+1. **The area.** By default, each image's footprint (read from its WCS, without loading the pixels), grown by
+   `margin`; the area is their union. Or an explicit cone or polygon (`area`).
+2. **The pixels.** The HEALPix pixels at level `level` that cover the area, computed here, without the service.
    Nested pixel numbers that follow one another form one `source_id` range, so the cover becomes a short list of
    ranges.
 3. **Count.** The rows in each range, counted by the service. A range over the service's limit of rows per query is
@@ -35,7 +35,7 @@ table's key are fast to count and fetch.
 4. **Fetch.** Each range's columns, one synchronous query per range, read from the service's VOTable response.
 5. **Check.** Each range must return exactly as many rows as it counted, and every `source_id` must be unique (the
    ranges are disjoint, so no source can come twice). Any failure is an error, and nothing is written.
-6. **Filter** to the region: the pixels cover a little more than the region, and the sources outside it are dropped
+6. **Filter** to the area: the pixels cover a little more than the area, and the sources outside it are dropped
    here, by their positions.
 7. **Write** the catalog, in row groups of whole HEALPix pixels ([below](@ref cli_query_rowgroups)), and its record.
 
@@ -59,21 +59,21 @@ margin = 1.0                    # arcmin around the images' footprints
 
 | Key | Default | Meaning |
 |:--|:--|:--|
-| `region` | the footprints | `{cone = [ra, dec, radius]}` (deg, deg, arcmin), or `{polygon = [[ra, dec], ...]}` (deg), instead of the images' footprints |
+| `area` | the footprints | `{cone = [ra, dec, radius]}` (deg, deg, arcmin), or `{polygon = [[ra, dec], ...]}` (deg), instead of the images' footprints |
 | `margin` | `1.0` | arcmin added around each footprint |
-| `level` | `10` | the HEALPix level of the cover (level 10 pixels are about 3.4′ across): a finer level fetches less beyond the region, a coarser one makes fewer ranges |
-| `where` | none | an extra ADQL condition, for very large or dense regions (below) |
+| `level` | `10` | the HEALPix level of the cover (level 10 pixels are about 3.4′ across): a finer level fetches less beyond the area, a coarser one makes fewer ranges |
+| `where` | none | an extra ADQL condition, for very large or dense areas (below) |
 | `concurrency` | `4` | ranges counted or fetched at once |
 
 Of the reference table, this stage uses only its name, so changing the table's cuts leaves a finished query as it is.
 `gaia_dr3` is MAST's Gaia DR3 TAP service (`https://mast.stsci.edu/vo-tap/api/v0.1/gaiadr3`, table
 `dbo.gaia_source`).
 
-**No cuts at query time.** The query keeps every source in the region. Which Gaia stars are used (`g_max`,
+**No cuts at query time.** The query keeps every source in the area. Which Gaia stars are used (`g_max`,
 `ruwe_max`, `isolation`) is decided where they are used, in `[astrometry.reference.gaia_dr3]`. The isolation test needs
 every neighbor, faint and high-RUWE ones included, so a cut at query time would weaken it without saying so. Keeping
 the full catalog also means that changing a cut never needs a new query. `where` (for example
-`"phot_g_mean_mag < 21"`) can shrink the result in a very large or dense region; the record notes it, and the
+`"phot_g_mean_mag < 21"`) can shrink the result in a very large or dense area; the record notes it, and the
 isolation test then sees only the sources it kept.
 
 **Open:** releases beyond `gaia_dr3`. Gaia DR4 will be added as its own table once its schema is known, including whether its
@@ -88,7 +88,7 @@ duplicates removed by identifier).
 | File | Content |
 |:--|:--|
 | `catalog.parquet` | the catalog (below) |
-| `record.toml` | as every stage's ([rules](@ref cli)), plus the service, table, region, HEALPix level, the `source_id` ranges with their counts, the ADQL of each kind of query, the row count and the time of the query |
+| `record.toml` | as every stage's ([rules](@ref cli)), plus the service, table, area, HEALPix level, the `source_id` ranges with their counts, the ADQL of each kind of query, the row count and the time of the query |
 
 `photometry image` and `register` read this file, unless `[astrometry.reference.gaia_dr3].file` names another.
 
@@ -130,7 +130,7 @@ filters=[("source_id", ">=", lo), ("source_id", "<", hi)])`) always give the rig
 only when the file also records its columns' sort orders, without which readers ignore the statistics. Files written
 with Parquet2 0.2.37 or earlier do not record them, so there the filters read every row group.
 
-The file's key-value metadata holds the service, table, region, HEALPix level, row count, time of the query and
+The file's key-value metadata holds the service, table, area, HEALPix level, row count, time of the query and
 format version, and the astropy and pandas keys (`table_meta_yaml`, with each column's unit as the service gives it, and
 `PANDAS_ATTRS`), as the photometry catalogs do.
 

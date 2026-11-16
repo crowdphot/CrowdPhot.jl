@@ -43,7 +43,8 @@ that knows the others.
 
 ```toml
 run_dir = "runs/field1"
-backend = "auto"
+backend = ["gpu", "cpu"]      # where the fits run: the first of these that works
+precision = "float32"
 
 [images]                      # the run's images, read the same way by every stage
 list = "images.txt"
@@ -71,7 +72,8 @@ min_growth = 0.002
 name (`list`), a key of the table that section describes.
 
 - The file is TOML. TOML has no null: the string `"nothing"` stands for `nothing` wherever an option allows it.
-- A missing key takes its default. An unknown key, or a value of the wrong type, is an error naming the key.
+- A missing key takes its default, except the keys marked required. An unknown key, or a value of the wrong type, is an
+  error naming the key.
 - Two keys that make the same choice in different ways (`file` and `model` of `[photometry.image.psf]`, say) are an
   error naming both: which one was meant can't be told.
 - A key that the chosen mode ignores (`kernel_rad` with `[detector].method = "dolphot"`, say) gives a warning naming
@@ -87,7 +89,8 @@ name (`list`), a key of the table that section describes.
 | Key or table | Meaning |
 |:--|:--|
 | `run_dir` | the run folder, the root of every output |
-| `backend` | `"auto"` (the default): the first working GPU in `Float32`, else the CPU in `Float64`; or `"cpu"`. A stage may set its own |
+| `backend` | required: where the fits run ([below](@ref cli_backend)). A stage may set its own |
+| `precision` | required: `"float32"` or `"float64"`, the floating-point type of the fits ([below](@ref cli_backend)). A stage may set its own |
 | `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `instrument`, the loader (`"roman"`, the default, or `"generic"`) ([Images and loaders](@ref cli_images)) |
 | `[images.roman]`, `[images.generic]` | the loader's options ([Roman](@ref cli_roman_loader), [generic](@ref cli_generic_loader)) |
 | `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
@@ -106,6 +109,32 @@ the options a stage used are always stated in one place.
 A table exists at the top level only when more than one stage uses it. For example, PSF refinement is configured in
 `photometry image` alone (`[photometry.image.psf_refine]`): `photometry joint` fits with the ePSFs that stage
 refined but does not refine further.
+
+### [Backend and precision](@id cli_backend)
+
+Both are required, since they decide how fast a run is and how much memory it needs, and are best chosen, not
+defaulted. Both are run-wide, and a stage may set its own (`[photometry.image].backend`, say).
+
+`backend` is a name or an ordered list of names; a unit uses the first that works on the machine it runs on:
+
+| Name | Runs on |
+|:--|:--|
+| `"cpu"` | the CPU, with Julia's threads |
+| `"gpu"` | the first GPU found, of any vendor |
+| `"cuda"`, `"amdgpu"`, `"metal"` | that vendor's GPU |
+
+A single name is strict: `backend = "gpu"` on a machine without a GPU is an error, so a run never drops to the much
+slower CPU path unasked. A list states the fallback: with `backend = ["gpu", "cpu"]`, a unit on a machine without a
+GPU runs on the CPU, with a warning. Each unit's record states the backend it ran on.
+
+`precision` is `"float32"` or `"float64"`, whichever backend runs. The fits are mostly limited by memory, and `"float32"`
+halves it; `"float64"` serves validation. Positions on the plan's frame stay in `Float64` either way. Metal has no
+`Float64`, so a `backend` naming `"metal"` with `precision = "float64"` is an error. Unlike `backend`, `precision`
+changes the results, so changing it makes finished units stale.
+
+Results on different backends agree to rounding, which the multipass fit can grow into small catalog differences
+([Reproducibility](@ref reproducibility)): a run that mixed backends is not bit-for-bit reproducible on one, and its records say which unit
+ran where.
 
 ## The run folder
 
@@ -138,9 +167,28 @@ The run's images, how they are named, and the loaders that read them for every s
 
 ## Rules every output follows
 
-- **Atomic and resumable.** A unit writes into a temporary folder beside its output folder and renames it into
-  place when finished, so a complete folder means the unit finished. Rerunning skips finished units.
-- **Recorded.** Each output folder has a `record.toml`: the format version, the CrowdPhot version, the options used
+- **Finished by content, and resumable.** A unit's output is finished when its `record.toml` exists, was written
+  last, and lists every output file's size and content hash, and they match the files. The test depends on no
+  filesystem feature: a unit that crashed at any point leaves no record, or one that doesn't match, so it counts as
+  unfinished and is redone. Rerunning skips finished units, comparing sizes, which is cheap; a stage reading an output
+  checks its hashes (below). A unit writes into a temporary folder of its own beside its output folder and moves it
+  into place when finished, so a run that is still writing never appears at the final name: where the filesystem
+  renames in one step the move is instant, and where it copies instead, an interrupted copy fails the test above.
+- **Claimed while running.** In the stages whose units run in parallel (`photometry image`, `photometry joint`,
+  `merge`), a unit claims each output before working on it, so that two units don't do the same work: it creates a
+  `.running` file beside the output folder (`photometry/joint/tiles/<hash>.running`). The file holds the unit's host,
+  process ID and start time, and a counter the unit increments at a fixed interval while it works. A unit that finds
+  the file reads the counter, waits one interval, and reads it again: if it changed, another unit is working and this
+  one skips the output; if not, the other unit died, and this one takes over the claim, deletes the dead unit's
+  temporary folder, and does the work. This compares no clocks and reads no file metadata. A unit that finishes, fails,
+  or is interrupted or cancelled removes its file; one that crashes leaves it, which is what the counter is for.
+  Claims are best effort. Where the filesystem can create a file only if it doesn't exist (local disks, NFS), two
+  units never hold one claim; where it can't (some S3 mounts), two can, and then both do the work, each in its own
+  temporary folder: the first to finish moves its folder into place, and the second finds a finished output and
+  discards its copy. Results are right either way, since being finished is judged by content (above); only time is
+  lost. `crowdphot report` lists the claims, live and dead.
+- **Recorded.** Each output folder has a `record.toml`: the format version, the CrowdPhot version, the outputs with
+  their sizes and content hashes, the options used
   (every one, defaults included), the inputs with their content hashes, timings and status, and every warning the
   unit gave, so that `crowdphot report` can list them after the logs are gone.
 - **Checked.** A content hash covers each output; a stage refuses inputs whose hash doesn't match, or whose format
@@ -159,7 +207,8 @@ skipping a finished unit, a command compares its record with the present:
   whether it changes the fit or only what is written. Only the stage's own options are compared, so a change to
   another stage's table makes nothing stale here. An option given as a file of values (an `exclude` file) is recorded
   as the values it holds, compared as a set, so editing the file makes the unit stale, and reordering or commenting
-  it does not.
+  it does not. The one exception is `backend`, which says where a unit runs: the record states the backend that ran,
+  but a different one now does not make the unit stale, so that one run can mix machines with GPUs and without.
 - **Inputs.** The content hashes recorded for its inputs against those of the inputs now. A unit made from an
   upstream output that has since been redone is stale, so redoing an image in `photometry image` makes the
   `register` output that read it stale in turn.

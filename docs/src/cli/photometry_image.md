@@ -35,7 +35,7 @@ applied to the catalog's sky positions.
 ## Configuration
 
 This stage reads the run-wide settings ([Configuration](@ref cli)): the images and their loader (`[images]`), the
-astrometry ([`[astrometry]`](@ref cli_astrometry)), the backend, and the fitting options. Its own settings are the `[photometry.image]` table:
+astrometry ([`[astrometry]`](@ref cli_astrometry)), the backend and precision, and the fitting options. Its own settings are the `[photometry.image]` table:
 
 ```toml
 [photometry.image]
@@ -54,7 +54,7 @@ max_order = 3
 | Key or table | Default | Meaning |
 |:--|:--|:--|
 | `products` | none | per-image arrays to write: `residual`, `model`, `background`, `rms` |
-| `backend` | the run's | overrides the run-wide `backend` |
+| `backend`, `precision` | the run's | override the run-wide ones ([Backend and precision](@ref cli_backend)) |
 | `[photometry.image.psf]` | Roman: the CRDS ePSF | the PSF the fit starts from ([below](@ref cli_starting_psf)) |
 | `[photometry.image.loop]` | | overrides `[loop]` (`JointLoopOptions`, including its `background` table) |
 | `[photometry.image.fit]` | | overrides `[fit]` (`JointFitOptions`) |

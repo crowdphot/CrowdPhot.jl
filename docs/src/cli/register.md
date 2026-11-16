@@ -15,7 +15,7 @@ star the images share constrains how they sit against each other, and the refere
 common.
 
 The stage's unit is the whole image set, so it takes no unit flag. It runs in one process on the CPU, with Julia's
-threads; `backend` does not apply.
+threads, in `Float64`; `backend` and `precision` do not apply (set in `[register]`, they warn).
 
 The later stages use this stage's maps when it has run, and otherwise each image's `astrometry.toml` from
 `photometry image`. With a reference configured, an image with neither is an error. With no reference, they use each
