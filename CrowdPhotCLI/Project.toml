@@ -1,0 +1,35 @@
+name = "CrowdPhotCLI"
+uuid = "e83c31b6-e9da-4ebc-ba13-172bc07e4594"
+version = "0.1.0"
+authors = ["Chris Garling <chris.t.garling@gmail.com> and contributors"]
+
+[deps]
+AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+CrowdPhot = "ad925fdb-984f-459a-854d-8ffe66f81286"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+
+[sources]
+CrowdPhot = {path = ".."}
+
+[compat]
+AMDGPU = "2"
+CUDA = "6"
+CrowdPhot = "0.1"
+KernelAbstractions = "0.10"
+Metal = "1"
+PrecompileTools = "1.4"
+TOML = "1"
+Test = "1"
+julia = "1.12"
+
+[apps.crowdphot]
+
+[extras]
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["TOML", "Test"]
