@@ -73,7 +73,11 @@ their pairs, in `photometry joint`'s `precision`.
 `backend` list lets any node run any job. So a tile must fit every backend in `photometry joint`'s `backend`, and each
 is estimated against its own budget, since they count different memories: a GPU's estimate is its device memory, the
 CPU's is the host memory, which on the CPU holds everything. `max_memory` gives one budget for all, or one per kind,
-`{gpu = "22GB", cpu = "56GB"}`, for the smallest device of that kind the jobs may land on.
+`{gpu = "22GB", cpu = "56GB"}`, for the smallest device of that kind the jobs may land on. A table that leaves out the
+kind of a listed backend is an error naming the kind.
+
+A budget is a number of bytes, or a string with a unit: `"22GB"` is 22 × 10⁹ bytes and `"22GiB"` 22 × 2³⁰, the 7 %
+between them mattering near a GPU's limit; `MB`, `MiB`, `TB` and `TiB` likewise.
 
 `max_memory` is set by hand. The plan can't measure the devices: on a cluster it is made on a login node, not on the
 nodes that fit, and on a personal computer other programs share the memory. A deep cell can need more than a GPU holds
@@ -88,7 +92,7 @@ pass's estimate, to raise `max_memory` from.
 
 | Key | Default | Meaning |
 |:--|:--|:--|
-| `max_memory` | none | bytes per tile (`"16GB"` is accepted), for every backend, or a table by kind: `{gpu = "22GB", cpu = "56GB"}`; without it, every cell is one tile |
+| `max_memory` | none | the most memory a tile may need (bytes, or `"16GB"`, `"16GiB"`), for every backend, or a table by kind: `{gpu = "22GB", cpu = "56GB"}`; without it, every cell is one tile |
 | `density` | `"catalogs"` | sources per frame px² for the estimate: a number, or `"catalogs"`: from the `photometry image` catalogs |
 | `density_factor` | `1.3` | with `"catalogs"`: the joint fit's sources per source of the richest image |
 | `overlap` | `"auto"` | the ring, frame px: `"auto"` is the reach of a core pixel's inputs (the background mesh, and the PSF stamps read from the images' ePSFs) |
@@ -166,6 +170,13 @@ depends on: the options and precision, its geometry, and its cutouts with each i
 calibration (above).
 A re-plan keeps the hash of every tile it does not change, so their finished results (`photometry/joint/tiles/<hash>/`)
 are reused.
+
+**Re-planning while jobs run is not supported.** A re-plan replaces the plan folder and can renumber the jobs, and a
+job from the old plan that is still queued or running is not tied to the new one. Nothing is corrupted: a job reads
+the plan current when it starts and skips finished tiles, a job that reads parts of two plans stops with an error,
+since every plan file carries its plan's hash, and results belong to tiles, not to job numbers. But which tiles such a
+job runs is not defined. In practice, to re-plan: cancel the run's queued and running `photometry joint` jobs,
+re-plan, then submit the jobs again; tiles already finished are kept (those the re-plan did not change) and skipped.
 
 **Pixel indices.** The plan's pixel positions are 1-based indices, not the [output convention](@ref cli) of catalogs: a
 cutout's `rows` and `cols` index the image's pixel array, and a tile's `core`, `padded` and `offset` the region's
