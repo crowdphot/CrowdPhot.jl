@@ -132,13 +132,16 @@ list (`[images].list`), so a plan does not depend on where the data are mounted.
 
 The plan carries the joint fit's options, so that every tile and cell is fitted with the same ones, and a unit needs
 nothing but the plan. They are configured where they belong, in `photometry joint`'s tables: the fitting options
-(`[loop]`, `[fit]`, `[detector]` and their overrides in `[photometry.joint.loop]`, ...) and the products and their
-options. `plan` reads them and writes them into the plan; `photometry joint` takes them from the plan, not from the
+(`[loop]`, `[fit]`, `[detector]` and their overrides in `[photometry.joint.loop]`, ...), the products and their
+options, and the fit's `precision`. `plan` reads them and writes them into the plan; `photometry joint` takes them from the plan, not from the
 configuration. So changing one of them makes the plan stale, and through it every tile.
 
-The [backend](@ref cli_backend) is not in the plan: each unit reads it from the configuration on the machine it runs
-on, so the same jobs can run on machines with GPUs and without. `plan` reads `photometry joint`'s `backend` and
-`precision` only for its memory estimate.
+The plan says what is computed; the configuration and the machine say where. So `precision` is in the plan and the
+[backend](@ref cli_backend) is not: each unit reads the backend from the configuration on the machine it runs on, so
+the same jobs can run on machines with GPUs and without. `plan` reads `photometry joint`'s `backend` only for its
+memory estimate, but changing it makes the plan stale, since it can change the tiling; a re-plan keeps every tile whose
+split did not change, and its result with it. Changing `precision` changes every tile's identity hash, so every tile is
+fitted again, into new folders.
 
 ## Outputs
 
@@ -154,12 +157,13 @@ A region's plan folder:
 
 | File | Content |
 |:--|:--|
-| `plan.toml` | the index: the region and its frame, the options, the products, the bands, the overlap, the image table, the excluded images, the cells (and the uncovered ones), and one row per tile with its core, padded and offset ranges, cell, memory estimate, shard and identity hash. No cutouts |
+| `plan.toml` | the index: the region and its frame, the options, the precision, the products, the bands, the overlap, the image table, the excluded images, the cells (and the uncovered ones), and one row per tile with its core, padded and offset ranges, cell, memory estimate, shard and identity hash. No cutouts |
 | `tiles/shard_<k>.toml` | up to 256 tiles each, with their cutouts and everything their fits need: a unit reads only its shard |
 | `jobs.toml` | the region's jobs: one per cell, with its tiles and their shards |
 
 Each file carries a hash of its content, checked when it is read. Each tile carries an identity hash of what its fit
-depends on: the options, its geometry, and its cutouts with each image's name, size, band and calibration (above).
+depends on: the options and precision, its geometry, and its cutouts with each image's name, size, band and
+calibration (above).
 A re-plan keeps the hash of every tile it does not change, so their finished results (`photometry/joint/tiles/<hash>/`)
 are reused.
 

@@ -129,8 +129,13 @@ GPU runs on the CPU, with a warning. Each unit's record states the backend it ra
 
 `precision` is `"float32"` or `"float64"`, whichever backend runs. The fits are mostly limited by memory, and `"float32"`
 halves it; `"float64"` serves validation. Positions on the plan's frame stay in `Float64` either way. Metal has no
-`Float64`, so a `backend` naming `"metal"` with `precision = "float64"` is an error. Unlike `backend`, `precision`
-changes the results, so changing it makes finished units stale.
+`Float64`, so a `backend` naming `"metal"` with `precision = "float64"` is an error.
+
+Unlike `backend`, `precision` changes the results: it is part of what is computed, not where. So the joint fit's
+precision is written into the plan and into each tile's identity hash, like the fit's options: a plan has one
+precision, so a cell's tiles are never fitted at different ones, and changing it gives every tile a new hash, so the
+new results are written beside the old, which are kept ([orphaned](@ref cli_orphans)) and used again if the precision
+is changed back. In the other stages that fit (`photometry image`), changing it makes finished units stale.
 
 Results on different backends agree to rounding, which the multipass fit can grow into small catalog differences
 ([Reproducibility](@ref reproducibility)): a run that mixed backends is not bit-for-bit reproducible on one, and its records say which unit
@@ -208,7 +213,8 @@ skipping a finished unit, a command compares its record with the present:
   another stage's table makes nothing stale here. An option given as a file of values (an `exclude` file) is recorded
   as the values it holds, compared as a set, so editing the file makes the unit stale, and reordering or commenting
   it does not. The one exception is `backend`, which says where a unit runs: the record states the backend that ran,
-  but a different one now does not make the unit stale, so that one run can mix machines with GPUs and without.
+  but a different one now does not make the unit stale, so that one run can mix machines with GPUs and without. In
+  `plan` it is an ordinary option, since there the backends listed set the memory estimates, and so the tiling.
 - **Inputs.** The content hashes recorded for its inputs against those of the inputs now. A unit made from an
   upstream output that has since been redone is stale, so redoing an image in `photometry image` makes the
   `register` output that read it stale in turn.
@@ -218,12 +224,24 @@ What happens to stale units:
 | | stale units | units without outputs |
 |:--|:--|:--|
 | default | an error naming each stale unit and what changed (`[loop].max_iter: 20 → 30`), before any work | not run |
-| `--rerun-stale` | redone | run |
+| `--rerun-stale` | redone; the old output is replaced only once the new one is finished | run |
 | `--keep-stale` | kept as they are, with a warning naming each and what changed | run |
 
 `--keep-stale` serves a run that is mostly done when a few units need different settings: the finished units keep
 their results, and only the units without outputs run with the current configuration. Each unit's record still
 states the options it was made with, so a run mixing settings says so.
+
+A redone unit is built in its own temporary folder, like any other, so a redo that fails or is interrupted leaves the
+old output in place.
+
+### [Orphaned outputs](@id cli_orphans)
+
+An output that nothing in the current run refers to is *orphaned*, not stale: a tile's result after a re-plan changed
+that tile (its identity hash changed, so the new tile has a new folder and the old one is no longer used), a
+`photometry/image/<name>/` for an image since removed from the list, a `merge/cells/<cell>/` for a cell since dropped
+from the target. Orphans are never removed automatically. They cost only disk, they become current again if the
+change is undone (the old hashes return), and some took hours of fitting. `crowdphot report` lists them with their
+total size; removing them is a separate command, run on request (planned).
 
 ## Pixel coordinates in outputs
 
