@@ -116,6 +116,24 @@ end
     nd(a, t) = Roman.ASDF.NDArray(Roman.ASDF.LazyBlockHeaders(), nothing, a,
                                   reverse(collect(size(a))), t, nothing)
 
+    # # The joint fit on the CPU: two images in two bands (each band its own PSF, as PSF refinement requires) with 40
+    # # stars, enough for refinement to fit both PSFs, and the products a `photometry joint` job writes. A fresh
+    # # process otherwise spends about 30 s compiling before its first fit. Float32 only, the default precision:
+    # # Float64 serves reference checks and would add about 20 s here. A run with another number of bands still
+    # # compiles a few seconds more.
+    # jframe = Joint.TanGrid(80.0, -69.0, 0.11, 90, 90)
+    # jimages = map(enumerate((3.0f0, 3.4f0))) do (b, fw)
+    #     nodes = [ImagePSF(Matrix{Float32}(PSF.render!(Matrix{Float32}(undef, 25, 25),
+    #                                                   CircularGaussianPSF(13.0f0, 13.0f0, fw, 1.0f0, 0.0f0), 1:25, 1:25)))
+    #              for _ in 1:4]
+    #     psf = GriddedPSFModel(nodes, Float32[1, 1, 80, 80], Float32[1, 80, 1, 80])
+    #     img, _ = simulate_image((80, 80), psf, 40; background = 50.0f0, rng = Random.Xoshiro(1))
+    #     Joint.JointImage(img, fill(1 / 50.0f0, 80, 80), psf, (y, x) -> Joint.grid_to_world(jframe, y + 4.0 + b, x + 5.0);
+    #                      band = Symbol(:F, b))
+    # end
+    # joptions = Joint.JointLoopOptions(max_iter = 2, psf_refine = Joint.PSFRefineOptions(window = 3))
+    # jproducts = (:background, :rms, :model, :residual, :nu, :snm, :nimg, :coadd)
+
     @compile_workload begin
         mktempdir() do dir
             l2 = joinpath(dir, "l2.asdf")
@@ -142,5 +160,7 @@ end
         res = fit_all_stars_simultaneous_multipass(Float32.(img), gpsf, 3.0f0;
             max_iter = 2, show_trace = false)
         to_table(res)
+
+        # Joint.fit_joint_multipass(jimages, jframe; T = Float32, options = joptions, products = jproducts)
     end
 end
