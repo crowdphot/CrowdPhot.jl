@@ -1,8 +1,8 @@
 # [Command-Line Interface](@id cli)
 
-!!! warning "Design, not yet implemented"
-    This section is the contract the command-line interface is being built to. No command exists yet. Items marked
-    **Open** are not decided.
+!!! warning "Design, partly implemented"
+    This section is the contract the command-line interface is being built to. The rules on this page and the
+    commands `check` and `backends` are implemented; no stage is yet. Items marked **Open** are not decided.
 
 CrowdPhot runs as a sequence of *stages*, each of which can be run from the command line. A stage reads its inputs
 from disk and writes everything the next stage needs, so a run can be driven from any language: a shell script,
@@ -34,7 +34,37 @@ Without a unit, a command runs every unit of its stage and skips those already f
 that unit, as a job-array task does. `--rerun-stale` and `--keep-stale` choose what happens to finished units that
 no longer match the configuration ([stale units](@ref cli_stale)). `--image` takes either the image's 1-based
 index in the run's image list (a value of digits only, as a SLURM `--array=1-100` gives) or its name (anything
-else).
+else). The index counts the whole list, so `--image 7` is the list's seventh image even when a stage leaves some
+images out.
+
+Two commands are not stages:
+
+| Command | What it does |
+|:--|:--|
+| `crowdphot check <config.toml>` | reads the configuration and reports every problem it finds in it: unknown keys, wrong types, conflicting keys, a missing required key, fitting options the fitter would refuse. It also shows the fitting options that differ from the defaults, for each stage, and what each backend resolves to on this machine (shown, not checked: a cluster's login node may lack the GPUs its compute nodes have) |
+| `crowdphot backends [<config.toml>]` | what this machine offers: the CPU, each GPU vendor's device and its memory, and what `"gpu"` resolves to; with a configuration, what its backends resolve to here, by the same code every stage uses |
+
+`crowdphot --help` lists the commands, and `crowdphot --version` gives the versions of the command line, CrowdPhot and
+Julia. A mistake in what the user gave (the configuration, an input) is one line, `crowdphot: error: ...`, and exit
+code 1; a mistake in the command line itself shows the usage, with exit code 2. An error of CrowdPhot's own is shown
+with its stack trace, as an error that stops a command is with `CROWDPHOT_DEBUG=1`. A command whose units ran, some of
+them failing, reports each failure (an error of CrowdPhot's own with its trace) and exits with code 1.
+
+### [Installing](@id cli_install)
+
+The command line is the package CrowdPhotCLI, an app of Julia's package manager (Julia 1.12 or later), kept in the
+same repository as CrowdPhot. It installs the command `crowdphot` into `~/.julia/bin`, which must be on the `PATH`:
+
+```
+pkg> app add CrowdPhotCLI
+pkg> app update CrowdPhotCLI
+```
+
+The app has an environment of its own, with CrowdPhot and the GPU packages (CUDA.jl, AMDGPU.jl and Metal.jl), so it
+does not depend on, or change, any project's. `app update` brings in a newer CrowdPhot within CrowdPhotCLI's compat
+without a new release of the command line. A working copy installs with `pkg> app develop path/to/CrowdPhot.jl/CrowdPhotCLI`.
+Using CrowdPhot from Julia is an ordinary `Pkg.add("CrowdPhot")`, which installs neither the command line nor the GPU
+packages.
 
 ## Configuration
 
@@ -72,23 +102,32 @@ min_growth = 0.002
 name (`list`), a key of the table that section describes.
 
 - The file is TOML. TOML has no null: the string `"nothing"` stands for `nothing` wherever an option allows it.
-- A missing key takes its default, except the keys marked required. An unknown key, or a value of the wrong type, is an
-  error naming the key.
+- A relative path in the file is relative to the folder the file is in, wherever the command is run from, unless the
+  key says otherwise (`[plan].psf`'s template is relative to `run_dir`).
+- A missing key takes its default, except the keys marked required (`run_dir`, `backend`, `precision` and
+  `[images].list`). An unknown key, or a value of the wrong type, is an error naming the key, in each table the
+  command reads. Every command also checks the top level, so a misspelled table name is caught whatever is run, and
+  `crowdphot check` reads every table it knows (a stage not yet built: only its backend, precision and fitting
+  options).
 - Two keys that make the same choice in different ways (`file` and `model` of `[photometry.image.psf]`, say) are an
   error naming both: which one was meant can't be told.
 - A key that the chosen mode ignores (`kernel_rad` with `[detector].method = "dolphot"`, say) gives a warning naming
   the key, the table it was set in and why it has no effect, and the run goes on. Only keys written in the file are
-  checked, so a default never warns. An ignored key is left out of the options the stage records, so changing it does
-  not make a finished unit [stale](@ref cli_stale).
+  checked, so a default never warns. An ignored key is left out of the options the stage records, written or not, so
+  changing it does not make a finished unit [stale](@ref cli_stale). So far these are `kernel_rad` unless
+  `[detector].method` is `"matched_filter"`, and with the matched filter, whose aperture is its box and which
+  computes no χ², `aperture_rad_fwhm`, `chi2_rad_fwhm` and `model_error`.
 - Option tables mirror the Julia option types (`JointLoopOptions`, `JointFitOptions`, `JointDetector`,
   `PSFRefineOptions`), and are read by the same code that reads a plan file's options, so the two can't differ.
-  The reference of every key, type and default will be generated from those types.
+  The reference of every key, type and default will be generated from those types. The fitter's own checks of its
+  options (an `accept` or a PSF refinement `gauge` it doesn't know, say) run when the configuration is read, so a
+  mistake shows before any work.
 
 **Run-wide settings**, at the top level:
 
 | Key or table | Meaning |
 |:--|:--|
-| `run_dir` | the run folder, the root of every output |
+| `run_dir` | required: the run folder, the root of every output ([below](@ref cli_run_folder)) |
 | `backend` | required: where the fits run ([below](@ref cli_backend)). A stage may set its own |
 | `precision` | required: `"float32"` or `"float64"`, the floating-point type of the fits ([below](@ref cli_backend)). A stage may set its own |
 | `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `instrument`, the loader (`"roman"`, the default, or `"generic"`) ([Images and loaders](@ref cli_images)) |
@@ -106,6 +145,12 @@ on). A stage's options start from the defaults of its Julia function, which are 
 then the top-level tables apply; then its own tables. Each stage writes its fully merged options into its record, so
 the options a stage used are always stated in one place.
 
+Tables merge key by key, including the tables of options inside them (`[loop.background]` and its `bkg_kws`): a
+stage's `[photometry.image.loop.background]` that sets `bkg_box_size` keeps the run-wide `bkg_estimator`. An option
+whose value is itself a table, such as `band_weights` or an estimator given with its parameters (`{type =
+"MMMBackground", median_factor = 3.0}`), is one value, and a stage's table replaces it whole: the parameters of two
+estimators are never mixed.
+
 A table exists at the top level only when more than one stage uses it. For example, PSF refinement is configured in
 `photometry image` alone (`[photometry.image.psf_refine]`): `photometry joint` fits with the ePSFs that stage
 refined but does not refine further.
@@ -120,12 +165,26 @@ defaulted. Both are run-wide, and a stage may set its own (`[photometry.image].b
 | Name | Runs on |
 |:--|:--|
 | `"cpu"` | the CPU, with Julia's threads |
-| `"gpu"` | the first GPU found, of any vendor |
+| `"gpu"` | a GPU of any vendor: among the vendors present whose package works, the one whose device has the most memory |
 | `"cuda"`, `"amdgpu"`, `"metal"` | that vendor's GPU |
 
-A single name is strict: `backend = "gpu"` on a machine without a GPU is an error, so a run never drops to the much
-slower CPU path unasked. A list states the fallback: with `backend = ["gpu", "cpu"]`, a unit on a machine without a
-GPU runs on the CPU, with a warning. Each unit's record states the backend it ran on.
+A single name, or a list of one, is strict: `backend = "gpu"` on a machine without a GPU is an error, so a run never
+drops to the much slower CPU path unasked. A list states the fallback: with `backend = ["gpu", "cpu"]`, a unit on a
+machine without a GPU runs on the CPU, with a warning. Each unit's record states the backend it ran on.
+
+`"gpu"` takes the device with the most memory because a machine with GPUs of two vendors most often pairs integrated
+graphics with a dedicated GPU, and the larger memory picks the dedicated one. Where that picks the wrong one (Metal's
+memory, shared with the system, can be the larger), name the vendor instead. Each vendor's device is its package's
+default device (the first, for CUDA). Which vendors' GPUs are present is read from the operating system, without
+loading any package, and only the packages of the vendors found are loaded (for a vendor's name, that vendor's
+alone); where the operating system can't tell (Windows), the vendors' packages are loaded to find out.
+
+The backend is resolved when the first unit that has work starts, so a command with nothing left to do needs no GPU
+and loads no GPU package. A backend that is not available stops the command with one error, before any unit runs.
+
+On the CPU, the kernels are compiled by PoCL at run time, and PoCL keeps the compiled kernels in a cache on disk that
+it never prunes. The command line puts that cache inside the run, in `<run_dir>/.cache/pocl/`, so the run's units
+share it and it goes away with the run, unless `POCL_CACHE_DIR` is already set in the environment.
 
 `precision` is `"float32"` or `"float64"`, whichever backend runs. The fits are mostly limited by memory, and `"float32"`
 halves it; `"float64"` serves validation. Positions on the plan's frame stay in `Float64` either way. Metal has no
@@ -141,10 +200,11 @@ Results on different backends agree to rounding, which the multipass fit can gro
 ([Reproducibility](@ref reproducibility)): a run that mixed backends is not bit-for-bit reproducible on one, and its records say which unit
 ran where.
 
-## The run folder
+## [The run folder](@id cli_run_folder)
 
-Every stage writes into its own subfolder of `run_dir`, with a fixed name, so each command finds the previous
-stage's outputs without being told. An explicit path in the configuration overrides it.
+`run_dir` is the run's output folder, required (a relative path is relative to the configuration's folder). Every
+stage writes into its own subfolder of it, with a fixed name, so each command finds the previous stage's outputs
+without being told. An explicit path in the configuration overrides it.
 
 ```
 <run_dir>/
@@ -154,6 +214,7 @@ stage's outputs without being told. An explicit path in the configuration overri
   plan/                         the plan folder
   photometry/joint/tiles/<hash>/   one folder per tile, named by its identity hash
   merge/cells/<cell>/           one folder per cell
+  .cache/pocl/                  the CPU backend's compiled kernels (above), unless POCL_CACHE_DIR is set
 ```
 
 A stage's folder follows its configuration table: `[photometry.image]` writes into `photometry/image/`.
@@ -179,23 +240,32 @@ The run's images, how they are named, and the loaders that read them for every s
   checks its hashes (below). A unit writes into a temporary folder of its own beside its output folder and moves it
   into place when finished, so a run that is still writing never appears at the final name: where the filesystem
   renames in one step the move is instant, and where it copies instead, an interrupted copy fails the test above.
+  The record carries a hash of its own content (all of it but that hash), so a record cut short, or edited, fails
+  the test too. A redo moves the old output aside only once the new one is finished, and moves the new one in; a
+  crash between the two leaves the old one beside its folder, and the next run puts it back before doing anything
+  else.
 - **Claimed while running.** In the stages whose units run in parallel (`photometry image`, `photometry joint`,
   `merge`), a unit claims each output before working on it, so that two units don't do the same work: it creates a
   `.running` file beside the output folder (`photometry/joint/tiles/<hash>.running`). The file holds the unit's host,
-  process ID and start time, and a counter the unit increments at a fixed interval while it works. A unit that finds
-  the file reads the counter, waits one interval, and reads it again: if it changed, another unit is working and this
-  one skips the output; if not, the other unit died, and this one takes over the claim, deletes the dead unit's
-  temporary folder, and does the work. This compares no clocks and reads no file metadata. A unit that finishes, fails,
-  or is interrupted or cancelled removes its file; one that crashes leaves it, which is what the counter is for.
+  process ID and start time, and a counter the unit increments while it works. A unit that finds the file reads it,
+  waits one interval (60 seconds; the holder increments its counter every 15), and reads it again: if it changed,
+  another unit is working and this one skips the output; if not, the other unit died, and this one takes over the
+  claim, deletes the dead unit's temporary folder, and does the work. A file that a crash left empty or cut short is
+  judged the same way. Claims found are waited on together, one interval for all of them. This compares no clocks and
+  reads no file metadata. A unit that finishes, fails, or is interrupted or cancelled (including Slurm's SIGTERM)
+  removes its file; one that crashes leaves it, which is what the counter is for. The counter is kept on Julia's
+  interactive thread, which Julia 1.12 starts by default, so that a unit busy computing on the others still counts;
+  a process started without one (`--threads=N,0`) can be taken for dead while it computes.
   Claims are best effort. Where the filesystem can create a file only if it doesn't exist (local disks, NFS), two
   units never hold one claim; where it can't (some S3 mounts), two can, and then both do the work, each in its own
   temporary folder: the first to finish moves its folder into place, and the second finds a finished output and
   discards its copy. Results are right either way, since being finished is judged by content (above); only time is
   lost. `crowdphot report` lists the claims, live and dead.
-- **Recorded.** Each output folder has a `record.toml`: the format version, the CrowdPhot version, the outputs with
-  their sizes and content hashes, the options used
-  (every one, defaults included), the inputs with their content hashes, timings and status, and every warning the
-  unit gave, so that `crowdphot report` can list them after the logs are gone.
+- **Recorded.** Each output folder has a `record.toml`: the format version, the versions of CrowdPhot, the command
+  line and Julia, the host, the backend the unit ran on, the outputs with their sizes and content hashes, the options
+  used (every one, defaults included), the inputs with their content hashes, timings and status, and every warning
+  the unit gave (those given before the units started, such as a backend's fallback, included), so that `crowdphot
+  report` can list them after the logs are gone.
 - **Checked.** A content hash covers each output; a stage refuses inputs whose hash doesn't match, or whose format
   version it doesn't know.
 - **Formats.** Records are TOML. Catalogs are Parquet: flat columns of numbers and strings, with units and other values
@@ -234,6 +304,12 @@ states the options it was made with, so a run mixing settings says so.
 A redone unit is built in its own temporary folder, like any other, so a redo that fails or is interrupted leaves the
 old output in place.
 
+The same rule applies to an output another unit finished while this one waited for its claim or computed (with
+other settings, say): a current one is kept and this unit's copy discarded; a stale one is replaced with
+`--rerun-stale`, kept with a warning with `--keep-stale`, and otherwise this unit fails: naming what changed when it
+found the output on taking its claim, and naming the output, with other settings, when the output appeared while it
+computed.
+
 ### [Orphaned outputs](@id cli_orphans)
 
 An output that nothing in the current run refers to is *orphaned*, not stale: a tile's result after a re-plan changed
@@ -241,7 +317,9 @@ that tile (its identity hash changed, so the new tile has a new folder and the o
 `photometry/image/<name>/` for an image since removed from the list, a `merge/cells/<cell>/` for a cell since dropped
 from the target. Orphans are never removed automatically. They cost only disk, they become current again if the
 change is undone (the old hashes return), and some took hours of fitting. `crowdphot report` lists them with their
-total size; removing them is a separate command, run on request (planned).
+total size; removing them is a separate command, run on request (planned). Until `report` exists, a stage run for
+all its units (no unit flag) gives the number of its orphaned outputs and their size in its summary line, when it
+has any.
 
 ## Pixel coordinates in outputs
 
