@@ -7,7 +7,7 @@ The `crowdphot` command line: one command per stage of a CrowdPhot run, all conf
 module CrowdPhotCLI
 
 using CrowdPhot
-using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions, read_options, options_table
+using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions, read_options, options_table, check_options
 import Dates
 import KernelAbstractions
 using Logging: Logging, AbstractLogger, ConsoleLogger, current_logger, with_logger, @warn, @info, @error, @debug

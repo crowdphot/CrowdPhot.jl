@@ -479,6 +479,10 @@ end
         @test read_options(JointLoopOptions, Dict{String, Any}("device_background" => false)).device_background === false
         @test_throws "option background.bkg_kws.sigma: Bool[1, 0] is not a" read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_kws" => Dict{String, Any}("sigma" => [true, false]))))
         @test_throws "option background.bkg_box_size: Bool[1, 0] is not a" read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_box_size" => [true, false])))
+        @test_throws "is not a" J._options_from(J._BACKGROUND_OPTIONS, (; bkg_box_size = (true, false)), "b."; strict = false)    # in memory, as from a file
+        @test check_options(JointLoopOptions()) === nothing
+        @test_throws "accept must be :nu or :snm" check_options(JointLoopOptions(accept = :typo))
+        @test_throws "gauge must be :moment or :derivative" check_options(JointLoopOptions(psf_refine = PSFRefineOptions(gauge = :typo)))
         @test_throws "unknown option bogus" read_options(JointDetector, Dict{String, Any}("bogus" => 1))
         @test options_table(read_options(JointLoopOptions, d2)) == options_table(J._options_from(JointLoopOptions, d2, ""; strict = false))
         # background keywords and estimator fields read by their schema: `nothing` and tuples survive, estimator

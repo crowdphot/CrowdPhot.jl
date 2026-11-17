@@ -69,7 +69,7 @@ function _option_value(FT, v, path; strict)
     v isa AbstractString && Symbol <: FT && return Symbol(v)
     v isa FT && return v
     # a Bool is an Integer, but `true` for a count or a threshold is a mistake, not 1 (no option takes Bools in an array)
-    (v isa Bool || v isa AbstractVector && any(x -> x isa Bool, v)) && throw(ArgumentError("option $path: $(repr(v)) is not a $FT"))
+    (v isa Bool || v isa Union{AbstractVector, Tuple} && any(x -> x isa Bool, v)) && throw(ArgumentError("option $path: $(repr(v)) is not a $FT"))
     if FT === UnitRange{Int}
         v isa AbstractVector && length(v) == 2 && all(x -> x isa Integer && !(x isa Bool), v) && return Int(v[1]):Int(v[2])
         throw(ArgumentError("option $path: $(repr(v)) is not a range [first, last]"))
@@ -122,6 +122,18 @@ the reader plan files use, so options read from a configuration and from a plan 
 """
 read_options(::Type{T}, table::AbstractDict; strict::Bool = false) where {T <: Union{JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions}} =
     _options_from(T, table, ""; strict)
+
+"""
+    check_options(o::JointLoopOptions)
+
+The checks of [`fit_joint_multipass`](@ref)'s options that need no data, and of its PSF refinement's when that is
+on: an `ArgumentError` saying what is wrong.  For a configuration, so that a mistake shows before any fit starts.
+"""
+function check_options(o::JointLoopOptions)
+    _check_run_args(o, (), (;))
+    o.psf_refine === nothing || _check_refine_options(o.psf_refine)
+    return nothing
+end
 
 """
     options_table(x) -> Dict{String, Any}

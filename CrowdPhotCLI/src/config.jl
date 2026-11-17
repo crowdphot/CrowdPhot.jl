@@ -254,6 +254,13 @@ function fitting_options(cfg::Config, stage_table::AbstractString; psf_refine::B
         full["psf_refine"] = pr === nothing ? "nothing" : pr
     end
     options = _read_options(JointLoopOptions, full, join(("loop", "fit", "detector"), "], ["))
+    # the fitter's own checks of its options (an `accept` or a PSF refinement `gauge` it doesn't know), before any work
+    try
+        check_options(options)
+    catch err
+        err isa ArgumentError || rethrow()
+        cli_error("the fitting options$(isempty(stage_table) ? "" : " of [$stage_table]"): $(err.msg)")
+    end
     rec = options_table(options)
     record = Dict{String, Any}("loop" => Dict{String, Any}(k => v for (k, v) in rec if k ∉ ("fit", "detector", "psf_refine")),
                                "fit" => rec["fit"], "detector" => rec["detector"])

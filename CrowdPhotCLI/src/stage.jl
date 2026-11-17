@@ -132,9 +132,9 @@ function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :de
     todo = Unit[]
     stale = Tuple{Unit, Vector{String}}[]
     nfresh = 0
+    # a crash during a replacement: put the finished output back first, so it is classified like any other
+    _recover_all!(stage, units, claim_interval)
     for u in units
-        # a crash during a replacement: put the finished output back first, so it is classified like any other
-        _recover!(stage, u)
         rec = finished_record(u.output)
         if rec === nothing
             push!(todo, u)
@@ -210,19 +210,40 @@ function orphans(dir::AbstractString, units::AbstractVector{Unit})
     return found
 end
 
-# Recover a replacement a crash interrupted (a finished output moved aside, nothing finished in its place), for a
-# parallel stage under the unit's claim; an output another unit has claimed is left to it.
-function _recover!(stage::Stage, u::Unit)
+# Whether a crash interrupted a replacement of `u`'s output: a finished output moved aside, none in its place.
+function _needs_recovery(u::Unit)
     o = _strip(u.output)
-    finished_record(o) === nothing || return
-    isdir(dirname(o)) && any(n -> startswith(n, "." * basename(o) * ".old-"), readdir(dirname(o))) || return
-    stage.parallel || return (recover_swap!(o); nothing)
-    c = try_claim(o, temp_dir(o))
-    c isa Claim || return
+    finished_record(o) === nothing || return false
+    return isdir(dirname(o)) && any(n -> startswith(n, "." * basename(o) * ".old-"), readdir(dirname(o)))
+end
+
+function _recover_claimed!(u::Unit, claim_interval)
+    c = try_claim(u.output, temp_dir(u.output); interval = claim_interval)
+    c isa Claim || return c
     try
-        recover_swap!(o)
+        recover_swap!(u.output)
     finally
         release!(c)
+    end
+    return nothing
+end
+
+# Recover the replacements a crash interrupted, before any unit is classified, so that a stale output it hid is an
+# error before any work.  A parallel stage's are recovered under each unit's claim; a claim found is waited on one
+# interval (all at once): a dead unit's is taken over, a live one's left to it (it recovers the output itself).
+function _recover_all!(stage::Stage, units, claim_interval)
+    pending = filter(_needs_recovery, units)
+    isempty(pending) && return
+    stage.parallel || return foreach(u -> recover_swap!(u.output), pending)
+    seen = Tuple{Unit, ClaimSeen}[]
+    for u in pending
+        c = _recover_claimed!(u, claim_interval)
+        c isa ClaimSeen && push!(seen, (u, c))
+    end
+    isempty(seen) && return
+    sleep(maximum(seen_interval(c, claim_interval) for (_, c) in seen))
+    for (u, c) in seen
+        judge_claim(c) === :alive || _recover_claimed!(u, claim_interval)
     end
     return
 end

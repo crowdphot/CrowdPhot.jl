@@ -134,7 +134,9 @@ end
                         ("[loop]\npsf_refine = {window = 3}\n", "[loop].psf_refine: set these options in the stage's psf_refine table"),
                         ("[detector]\nmethod = \"psf\"\n", "[detector]: method must be :dolphot or :matched_filter"),
                         ("[loop.background]\nbkg_box_size = \"x\"\n", "[loop]: option background.bkg_box_size"),
-                        ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"))
+                        ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"),
+                        ("[loop]\naccept = \"typo\"\n", "the fitting options of [photometry.image]: accept must be :nu or :snm"),
+                        ("[photometry.image.psf_refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment or :derivative"))
         _, f = scratch_run(BASE * toml)
         @test_throws msg fitting_options(load_config(f), "photometry.image"; psf_refine = true)
     end
@@ -461,6 +463,15 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
     RUNS[] = 0
     code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file4]))
     @test code == 1 && RUNS[] == 0 && occursin("put back the finished output", text) && occursin("1 finished unit is stale", text) && isdir(outs4[2])
+
+    # ... also when the crashed unit's claim is still there: preflight waits one interval, and takes the dead claim over
+    mv(outs4[2], joinpath(dirname(outs4[2]), ".r02_cal.old-ijklmnop")); rm(outs4[1]; recursive = true, force = true)
+    write(claim_file(outs4[2]), sprint(io -> TOML.print(io, Dict("host" => "node7", "pid" => 1, "counter" => 3, "interval" => 0.3, "token" => "dead", "temp" => ""))))
+    write(file4, BASE * "[placeholder]\nvalue = 4\n")
+    err, text = capture(() -> try run_stage(CrowdPhotCLI.STAGES["placeholder image"], load_config(file4); claim_interval = 0.3) catch e; e end)
+    @test err isa CLIError && occursin("1 finished unit is stale", err.msg) && RUNS[] == 0 && occursin("put back the finished output", text)
+    @test isdir(outs4[2]) && !isfile(claim_file(outs4[2]))
+    write(file4, BASE * "[placeholder]\nvalue = 3\n")
 
     # the backend is resolved only when a unit computes: a run with nothing to compute needs none, and one that has
     # stops with one error before any unit runs
