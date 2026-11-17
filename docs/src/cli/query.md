@@ -24,7 +24,162 @@ delete `query/gaia_dr3/`.
 The work is done by CrowdPhot's [`CrowdPhot.Sky.query_gaia_dr3`](@ref) on a [`SkyArea`](@ref CrowdPhot.Sky.SkyArea),
 so a script can fetch the same catalog without the command line ([Sky areas and Gaia](@ref sky)).
 
-## What it does
+## Overview
+
+`query` fetches every Gaia source within `margin` arcminutes of the images' footprints, or inside an explicit `area`.
+It reads each footprint from the image's WCS, without loading the pixels, and covers the footprints, grown by the
+margin, with [HEALPix](@ref sky) pixels at `level`. The sources of a pixel are a range of Gaia's `source_id`, which the
+service counts and returns quickly, so the query counts the sources in each range, fetches them, `concurrency` queries
+at a time, and checks that each query returned every source it counted. A finer `level` fits the pixels more closely
+to the area, so less is fetched beyond it, at the cost of more queries. The sources farther than the margin from
+every footprint are then dropped, and the catalog is written sorted by `source_id`, in row groups of whole HEALPix
+pixels that a later stage can read on their own. `where`, an ADQL condition, limits what is counted and fetched, for
+very large or dense areas. Additional details on the steps, with what the service does and how long it takes, are under
+[How it works](@ref cli_query_steps).
+
+## Configuration
+
+The `[query]` table, with every key at its default and the optional ones commented out:
+
+```toml
+[query]            # optional: every key has a default, and the table can be left out
+margin = 1.0       # arcmin around each image's footprint
+level = 10         # HEALPix level of the pixels that cover the area, 0 to 12
+concurrency = 4    # queries run at once
+# where = "phot_g_mean_mag < 21"      # only for very large or dense areas: limits what is fetched
+# with area, the footprints are not used, and margin has no effect
+# area = {cone = [268.6, -28.6, 10.0]}                                   # ra, dec (deg), radius (arcmin)
+# area = {polygon = [[268.5, -28.7], [268.7, -28.7], [268.7, -28.5]]}    # vertices (deg)
+```
+
+| Key | Type and unit | Default | Meaning |
+|:--|:--|:--|:--|
+| `area` | inline table: `{cone = [ra, dec, radius]}` or `{polygon = [[ra, dec], ...]}` | the images' footprints | the area to query instead of the footprints. A cone's `ra` and `dec` (its center) are in degrees and its `radius` in arcminutes. A polygon's vertices are `[ra, dec]` pairs in degrees, at least 3, in order (either way round); its edges are great-circle arcs, and it must be smaller than a hemisphere. Positions are ICRS. The area is not grown by `margin` |
+| `margin` | number, arcmin, 0 or more | `1.0` | the distance around each footprint within which every Gaia source is fetched and kept ([steps 1, 2 and 6](@ref cli_query_steps)); with `area`, it has no effect, and setting it warns |
+| `level` | integer, 0 to 12 | `10` | the HEALPix level of the pixels that cover the area. At level ``N`` the sky is split into ``12 \cdot 4^N`` pixels of equal area, about ``58.6° / 2^N`` across: level 8 pixels are about 14′, level 10 about 3.4′, level 12 about 0.86′ (HEALPix's nested scheme [Gorski2005](@cite); [Sky areas and Gaia](@ref sky)). A finer level fetches less beyond the area, a coarser one makes fewer queries. 12 is the finest, as Gaia's `source_id` encodes level-12 pixels |
+| `where` | string, an ADQL condition | none | added to every count and fetch with `AND`, on the columns of the service's table (`"phot_g_mean_mag < 21"`), for very large or dense areas ([below](@ref cli_query_cuts)) |
+| `concurrency` | integer, 1 or more | `4` | the number of queries run at once |
+
+Of the reference table ([`[astrometry.reference.gaia_dr3]`](@ref cli_reference_gaia), the only one it fetches),
+this stage reads only its name and whether it sets `file`, and checks its keys, so changing the table's cuts leaves a
+finished query as it is. `gaia_dr3` is MAST's Gaia DR3 TAP service
+(`https://mast.stsci.edu/vo-tap/api/v0.1/gaiadr3`, table `dbo.gaia_source`).
+
+### [No cuts at query time](@id cli_query_cuts)
+
+The query keeps every source in the area. Which Gaia stars are used (`g_max`, `ruwe_max`, `isolation`) is decided
+where they are used, in `[astrometry.reference.gaia_dr3]`. The isolation test needs every neighbor, faint and
+high-RUWE ones included, so a cut at query time would weaken it without saying so. Keeping the full catalog also means
+that changing a cut never needs a new query. `where` (for example `"phot_g_mean_mag < 21"`) can shrink the result in a
+very large or dense area; it applies to the counts and the fetches alike, the record and the file note it, and the
+isolation test then sees only the sources it kept.
+
+### [When a finished query is stale](@id cli_query_stale)
+
+The options recorded and compared are `level`, `where` (when set), and `margin` or `area`. `concurrency` is not
+among them: it changes how fast the catalog comes, not the catalog. With the images' footprints as the area, the
+inputs compared are the images' names (as a set; a name is an image's identity in the run,
+[Images and loaders](@ref cli_images)) with `[images].instrument` and `[images.generic].science`, the settings that
+decide which footprints are read. The images' contents are not read, since that would read every image's WCS on every
+invocation, a finished one included (about 0.24 s a Roman file). So the same names in another `data_dir`, or an image
+rewritten in place with another WCS, leave the query finished; to fetch again, delete `query/gaia_dr3/`.
+
+## Outputs
+
+`<run_dir>/query/<catalog>/`, where `<catalog>` is the reference table's name (`gaia_dr3`; a later release, its own
+table, writes beside it):
+
+| File | Content |
+|:--|:--|
+| `catalog.parquet` | the catalog (below) |
+| `record.toml` | as every stage's ([rules](@ref cli)), with no backend, plus a `[query]` table (below) |
+
+The record's `[query]` table:
+
+| Key | Type | Meaning |
+|:--|:--|:--|
+| `catalog` | string | the reference's name, `"gaia_dr3"` |
+| `format_version` | integer | the catalog format's version (1) |
+| `service` | string | the TAP service's base URL |
+| `table` | string | the table queried there (`dbo.gaia_source`) |
+| `healpix_level` | integer | `level` |
+| `where` | string | the extra ADQL condition, only when set |
+| `area` | table | the configured `cone` or `polygon`; or `margin` (arcmin) and `footprints`, an array of tables each holding `image` (its name) and `ra` and `dec` (its outline's vertices, deg) |
+| `ranges` | array of `[integer, integer, integer]` | each range fetched: its first `source_id`, the `source_id` after its last, and the rows counted (before [step 6](@ref cli_query_steps)) |
+| `adql` | table | `count` and `fetch`: the ADQL of each, with `{first}`, `{stop}` and `{shift}` standing for the numbers |
+| `rows` | integer | the catalog's rows |
+| `row_groups` | integer | the number of row groups ([below](@ref cli_query_rowgroups)) |
+| `queried` | string | when the query started (ISO 8601, UTC) |
+
+`photometry image` and `register` read this file, unless `[astrometry.reference.gaia_dr3].file` names another.
+
+### [`catalog.parquet` for `gaia_dr3`](@id cli_query_columns)
+
+| Column | Type | Unit | |
+|:--|:--|:--|:--|
+| `source_id` | `Int64` | | Gaia DR3 source identifier |
+| `ra`, `dec` | `Float64` | deg | at the catalog's epoch, 2016.0 |
+| `parallax` | `Float64` | mas | |
+| `pmra`, `pmdec` | `Float64` | mas/yr | `pmra` is ``\mu_\alpha \cos\delta`` |
+| `ra_error`, `dec_error`, `parallax_error`, `pmra_error`, `pmdec_error` | `Float32` | mas, mas/yr | `ra_error` is ``\sigma_\alpha \cos\delta`` |
+| `ra_dec_corr`, `ra_parallax_corr`, `ra_pmra_corr`, `ra_pmdec_corr`, `dec_parallax_corr`, `dec_pmra_corr`, `dec_pmdec_corr`, `parallax_pmra_corr`, `parallax_pmdec_corr`, `pmra_pmdec_corr` | `Float32` | | the astrometric correlations |
+| `phot_g_mean_mag`, `phot_bp_mean_mag`, `phot_rp_mean_mag` | `Float32` | mag | |
+| `ruwe` | `Float32` | | the renormalized unit weight error |
+
+The types are the service's (`double` and `float` in its VOTable), and so are the units. A value the catalog lacks (a
+two-parameter source's parallax and proper motion, say) is `NaN`. The rows are sorted by `source_id`, which is
+HEALPix nested order.
+
+### [Reading part of the catalog](@id cli_query_rowgroups)
+
+A catalog of several degrees serves jobs that each need a few arcminutes of it: a `photometry image` job needs only
+the Gaia sources in its image's footprint. So the file is split into Parquet row groups, each of whole HEALPix pixels,
+which a reader can read alone without the rest of the file (the file's footer locates each one, so this holds on a
+shared filesystem or object storage too):
+
+- A row group is one level-8 pixel (about 14′ across) with sources, or, where that pixel holds more than 100,000
+  sources, each of its children with sources, split the same way again where one still holds more, down to level 12.
+  A 7.5′ image overlaps about four level-8 pixels.
+- The file's key-value metadata holds `row_groups`, an index of the groups in order, as JSON: for each, its HEALPix
+  `level` and `pixel`, its `source_id` range (`source_id_first`, and `source_id_stop`, the first identifier after
+  it) and its `rows`.
+- Each row group also carries Parquet statistics (the minimum and maximum) for `source_id`, and for no other column.
+- A stage that needs only part of the catalog computes the HEALPix cover of its footprint grown by the same 1′ the
+  query adds (the groups follow the pixels the identifiers encode, which can differ from the pixels the DR3 positions
+  lie in, [How it works](@ref cli_query_steps)), reads the row groups whose `source_id` ranges meet the cover's, and
+  keeps the rows by position. `register` reads the whole file.
+
+From Python, pyarrow reads one row group with `pyarrow.parquet.ParquetFile(path).read_row_group(i)`, with `i`
+(0-based) from the `row_groups` index. pyarrow's `filters` on `source_id` (`pyarrow.parquet.read_table(path,
+filters=[("source_id", ">=", lo), ("source_id", "<", hi)])`) always give the right rows. They skip the other row
+groups only when the file also records its columns' sort orders, without which pyarrow ignores the minimum and
+maximum altogether. Files written with Parquet2 0.2.37 (the newest release) or earlier do not record them, so there
+the filters read every row group, and the index is the way to read part of the file.
+
+The file's key-value metadata, whose values are all strings, as Parquet's are:
+
+| Key | Meaning |
+|:--|:--|
+| `catalog` | the reference's name, `gaia_dr3` |
+| `format_version` | the catalog format's version, `1` |
+| `service` | the TAP service's base URL |
+| `table` | the table queried there |
+| `area` | the area, in words (`the footprints of 4 images, grown by 1.0 arcmin`) |
+| `healpix_level` | `level` |
+| `where` | the extra ADQL condition, only when set |
+| `rows` | the catalog's rows |
+| `queried` | when the query started (ISO 8601, UTC) |
+| `row_groups` | the index of the row groups, as JSON (above) |
+| `table_meta_yaml` | astropy's: each column's name, unit (as the service gives it) and datatype, then the values above as the table's `meta` |
+| `PANDAS_ATTRS` | pandas': the values above as a JSON object, read as `DataFrame.attrs` |
+
+The astropy and pandas keys are written as the photometry catalogs' are.
+
+A Gaia file made another way (a query of ESA's archive, say) can be given as
+`[astrometry.reference.gaia_dr3].file`: a Parquet file with these columns and units. Without a `row_groups` index,
+every job reads it whole.
+
+## [How it works](@id cli_query_steps)
 
 The query works for areas from one image to several degrees across. It splits the area into HEALPix pixels, and
 asks the service only for ranges of `source_id`, never for a region. A Gaia `source_id` is
@@ -83,141 +238,9 @@ sky is 9 points along each edge of the image's pixels (their outer edges, half a
 centers), joined by great-circle arcs. Reading a Roman file's footprint takes about 0.24 s. On Roman files the
 outline's corners agree with the files' own `s_region` to 0.08″.
 
-## Configuration
-
-The `[query]` table:
-
-```toml
-[query]
-margin = 1.0                    # arcmin around the images' footprints
-```
-
-| Key | Default | Meaning |
-|:--|:--|:--|
-| `area` | the footprints | `{cone = [ra, dec, radius]}` (deg, deg, arcmin), or `{polygon = [[ra, dec], ...]}` (deg; at least 3 vertices, edges are great-circle arcs, smaller than a hemisphere), instead of the images' footprints |
-| `margin` | `1.0` | arcmin added around each footprint, both to what is fetched and to what is kept (steps 1, 2 and 6); with `area`, it has no effect, and setting it warns |
-| `level` | `10` | the HEALPix level of the cover, 0 to 12 (level 10 pixels are about 3.4′ across): a finer level fetches less beyond the area, a coarser one makes fewer queries |
-| `where` | none | an extra ADQL condition, for very large or dense areas (below) |
-| `concurrency` | `4` | queries run at once |
-
-Of the reference table ([`[astrometry.reference.gaia_dr3]`](@ref cli_reference_gaia), the only one it fetches),
-this stage reads only its name and whether it sets `file`, and checks its keys, so changing the table's cuts leaves a
-finished query as it is. `gaia_dr3` is MAST's Gaia DR3 TAP service
-(`https://mast.stsci.edu/vo-tap/api/v0.1/gaiadr3`, table `dbo.gaia_source`).
-
-**No cuts at query time.** The query keeps every source in the area. Which Gaia stars are used (`g_max`,
-`ruwe_max`, `isolation`) is decided where they are used, in `[astrometry.reference.gaia_dr3]`. The isolation test needs
-every neighbor, faint and high-RUWE ones included, so a cut at query time would weaken it without saying so. Keeping
-the full catalog also means that changing a cut never needs a new query. `where` (for example
-`"phot_g_mean_mag < 21"`) can shrink the result in a very large or dense area; it applies to the counts and the
-fetches alike, the record and the file note it, and the isolation test then sees only the sources it kept.
-
-### [When a finished query is stale](@id cli_query_stale)
-
-The options recorded and compared are `level`, `where` (when set), and `margin` or `area`. `concurrency` is not
-among them: it changes how fast the catalog comes, not the catalog. With the images' footprints as the area, the
-inputs compared are the images' names (as a set; a name is an image's identity in the run,
-[Images and loaders](@ref cli_images)) with `[images].instrument` and `[images.generic].science`, the settings that
-decide which footprints are read. The images' contents are not read, since that would read every image's WCS on every
-invocation, a finished one included (about 0.24 s a Roman file). So the same names in another `data_dir`, or an image
-rewritten in place with another WCS, leave the query finished; to fetch again, delete `query/gaia_dr3/`.
+## Other catalogs
 
 **Open:** releases beyond `gaia_dr3`. Gaia DR4 will be added as its own table once its schema is known, including
 whether its `source_id` still encodes the HEALPix index (the query above depends on it) and which services host it.
 A catalog whose identifiers do not encode HEALPix would need region queries instead (cones of at most 1° at MAST,
 with duplicates removed by identifier).
-
-## Outputs
-
-`<run_dir>/query/<catalog>/`, where `<catalog>` is the reference table's name (`gaia_dr3`; a later release, its own
-table, writes beside it):
-
-| File | Content |
-|:--|:--|
-| `catalog.parquet` | the catalog (below) |
-| `record.toml` | as every stage's ([rules](@ref cli)), with no backend, plus a `[query]` table (below) |
-
-The record's `[query]` table:
-
-| Key | Type | Meaning |
-|:--|:--|:--|
-| `catalog` | string | the reference's name, `"gaia_dr3"` |
-| `format_version` | integer | the catalog format's version (1) |
-| `service` | string | the TAP service's base URL |
-| `table` | string | the table queried there (`dbo.gaia_source`) |
-| `healpix_level` | integer | `level` |
-| `where` | string | the extra ADQL condition, only when set |
-| `area` | table | the configured `cone` or `polygon`; or `margin` (arcmin) and `footprints`, an array of tables each holding `image` (its name) and `ra` and `dec` (its outline's vertices, deg) |
-| `ranges` | array of `[integer, integer, integer]` | each range fetched: its first `source_id`, the `source_id` after its last, and the rows counted (before step 6) |
-| `adql` | table | `count` and `fetch`: the ADQL of each, with `{first}`, `{stop}` and `{shift}` standing for the numbers |
-| `rows` | integer | the catalog's rows |
-| `row_groups` | integer | the number of row groups ([below](@ref cli_query_rowgroups)) |
-| `queried` | string | when the query started (ISO 8601, UTC) |
-
-`photometry image` and `register` read this file, unless `[astrometry.reference.gaia_dr3].file` names another.
-
-### [`catalog.parquet` for `gaia_dr3`](@id cli_query_columns)
-
-| Column | Type | Unit | |
-|:--|:--|:--|:--|
-| `source_id` | `Int64` | | Gaia DR3 source identifier |
-| `ra`, `dec` | `Float64` | deg | at the catalog's epoch, 2016.0 |
-| `parallax` | `Float64` | mas | |
-| `pmra`, `pmdec` | `Float64` | mas/yr | `pmra` is ``\mu_\alpha \cos\delta`` |
-| `ra_error`, `dec_error`, `parallax_error`, `pmra_error`, `pmdec_error` | `Float32` | mas, mas/yr | `ra_error` is ``\sigma_\alpha \cos\delta`` |
-| `ra_dec_corr`, `ra_parallax_corr`, `ra_pmra_corr`, `ra_pmdec_corr`, `dec_parallax_corr`, `dec_pmra_corr`, `dec_pmdec_corr`, `parallax_pmra_corr`, `parallax_pmdec_corr`, `pmra_pmdec_corr` | `Float32` | | the astrometric correlations |
-| `phot_g_mean_mag`, `phot_bp_mean_mag`, `phot_rp_mean_mag` | `Float32` | mag | |
-| `ruwe` | `Float32` | | |
-
-The types are the service's (`double` and `float` in its VOTable), and so are the units. A value the catalog lacks (a
-two-parameter source's parallax and proper motion, say) is `NaN`. The rows are sorted by `source_id`, which is
-HEALPix nested order.
-
-### [Reading part of the catalog](@id cli_query_rowgroups)
-
-A catalog of several degrees serves jobs that each need a few arcminutes of it: a `photometry image` job needs only
-the Gaia sources in its image's footprint. So the file is split into Parquet row groups, each of whole HEALPix pixels,
-which a reader can read alone without the rest of the file (the file's footer locates each one, so this holds on a
-shared filesystem or object storage too):
-
-- A row group is one level-8 pixel (about 14′ across) with sources, or, where that pixel holds more than 100,000
-  sources, each of its children with sources, split the same way again where one still holds more, down to level 12.
-  A 7.5′ image overlaps about four level-8 pixels.
-- The file's key-value metadata holds `row_groups`, an index of the groups in order, as JSON: for each, its HEALPix
-  `level` and `pixel`, its `source_id` range (`source_id_first`, and `source_id_stop`, the first identifier after
-  it) and its `rows`.
-- Each row group also carries Parquet statistics (the minimum and maximum) for `source_id`, and for no other column.
-- A stage that needs only part of the catalog computes the HEALPix cover of its footprint grown by the same 1′ the
-  query adds (the groups follow the pixels the identifiers encode, which can differ from the pixels the DR3 positions
-  lie in, [above](@ref cli_query)), reads the row groups whose `source_id` ranges meet the cover's, and keeps the
-  rows by position. `register` reads the whole file.
-
-From Python, pyarrow reads one row group with `pyarrow.parquet.ParquetFile(path).read_row_group(i)`, with `i`
-(0-based) from the `row_groups` index. pyarrow's `filters` on `source_id` (`pyarrow.parquet.read_table(path,
-filters=[("source_id", ">=", lo), ("source_id", "<", hi)])`) always give the right rows. They skip the other row
-groups only when the file also records its columns' sort orders, without which pyarrow ignores the minimum and
-maximum altogether. Files written with Parquet2 0.2.37 (the newest release) or earlier do not record them, so there
-the filters read every row group, and the index is the way to read part of the file.
-
-The file's key-value metadata, whose values are all strings, as Parquet's are:
-
-| Key | Meaning |
-|:--|:--|
-| `catalog` | the reference's name, `gaia_dr3` |
-| `format_version` | the catalog format's version, `1` |
-| `service` | the TAP service's base URL |
-| `table` | the table queried there |
-| `area` | the area, in words (`the footprints of 4 images, grown by 1.0 arcmin`) |
-| `healpix_level` | `level` |
-| `where` | the extra ADQL condition, only when set |
-| `rows` | the catalog's rows |
-| `queried` | when the query started (ISO 8601, UTC) |
-| `row_groups` | the index of the row groups, as JSON (above) |
-| `table_meta_yaml` | astropy's: each column's name, unit (as the service gives it) and datatype, then the values above as the table's `meta` |
-| `PANDAS_ATTRS` | pandas': the values above as a JSON object, read as `DataFrame.attrs` |
-
-The astropy and pandas keys are written as the photometry catalogs' are.
-
-A Gaia file made another way (a query of ESA's archive, say) can be given as
-`[astrometry.reference.gaia_dr3].file`: a Parquet file with these columns and units. Without a `row_groups` index,
-every job reads it whole.
