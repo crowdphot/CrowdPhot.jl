@@ -15,7 +15,9 @@ loader of multi-extension files; until then names are file names, and adding ext
 
 Each line of the image list (`[images].list`) is a path, relative to `[images].data_dir` when it is set: with
 `data_dir = "/data"`, `r0102/image.asdf` and `/r0102/image.asdf` both mean `/data/r0102/image.asdf`. Without a
-`data_dir`, paths are full paths.
+`data_dir`, paths are full paths. Blank lines are skipped, and so is a line whose first character other than a space
+is `#`, which makes it a comment; a `#` later in a line is part of the path, since a path may contain one. (In an
+[`exclude` file](@ref cli_register), which holds names, `#` starts a comment anywhere on a line.)
 
 An image's *name* is its file name without folders or final extension: `/data/r0102/image.asdf` is `image`. Every
 output, record and plan refers to an image by its name, and `--image` takes it. Names must be unique within a run,
