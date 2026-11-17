@@ -109,11 +109,12 @@ fetches alike, the record and the file note it, and the isolation test then sees
 
 The options recorded and compared are `level`, `where` (when set), and `margin` or `area`. `concurrency` is not
 among them: it changes how fast the catalog comes, not the catalog. With the images' footprints as the area, the
-inputs compared are the images' paths (as a set) with `[images].instrument` and `[images.generic].science`, the
-settings that decide which footprints are read. The images' contents are not read: that would read every image's WCS
-on every invocation, a finished one included (about 0.24 s a Roman file). So an image rewritten in place with
-another WCS leaves the query finished; to fetch again, delete `query/gaia_dr3/`. A reprocessing that refines a WCS
-moves a footprint by far less than the margin.
+inputs compared are the images' names (as a set; a name is an image's identity in the run,
+[Images and loaders](@ref cli_images)) with `[images].instrument` and `[images.generic].science`, the settings that
+decide which footprints are read. The images' contents are not read: that would read every image's WCS on every
+invocation, a finished one included (about 0.24 s a Roman file). So the same names in another `data_dir`, or an image
+rewritten in place with another WCS, leave the query finished; to fetch again, delete `query/gaia_dr3/`. A
+reprocessing that refines a WCS moves a footprint by far less than the margin.
 
 **Open:** releases beyond `gaia_dr3`. Gaia DR4 will be added as its own table once its schema is known, including whether its
 `source_id` still encodes the HEALPix index (the query above depends on it) and which services host it. A catalog

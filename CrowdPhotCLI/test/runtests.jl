@@ -644,11 +644,12 @@ end
         @test code == 1 && occursin("input images: changed", text)
         code, text = runq("--rerun-stale")
         @test code == 0 && occursin("query: 1 finished", text) && length(finished_record(out)["query"]["area"]["footprints"]) == 1
-        # other files of the same names (another data_dir) are other images
+        # an image is its name: the same names in another data_dir are the same images
         cp(joinpath(dir, "data"), joinpath(dir, "data2"))
         write(file, replace(QBASE, "data_dir = \"data\"" => "data_dir = \"data2\"") * "[query]\nmargin = 0.5\n")
+        n = length(queries)
         code, text = runq()
-        @test code == 1 && occursin("input images: changed", text)
+        @test code == 0 && occursin("1 already finished", text) && length(queries) == n
         write(file, QBASE * "[query]\nmargin = 0.5\n")
         # an area with no sources: an empty catalog, with its columns
         write(file, QBASE * "[query]\narea = {cone = [10.0, 10.0, 0.5]}\n")

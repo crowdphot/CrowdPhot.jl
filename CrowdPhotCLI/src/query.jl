@@ -90,14 +90,14 @@ function query_used(cfg::Config)
     return r !== nothing && !haskey(r, "file")
 end
 
-# What the area is made from, when it is the images' footprints: the images' files (their paths, as a set) and the
-# loader's settings that decide the footprints.  Not the files' contents: reading every image's WCS would cost each
-# invocation, a finished one included, a fraction of a second per image.
+# What the area is made from, when it is the images' footprints: the images, by name (an image's identity in a run,
+# docs/src/cli/images.md), as a set, and the loader's settings that decide the footprints.  Not the files' contents:
+# reading every image's WCS would cost each invocation, a finished one included, a fraction of a second per image.
 function query_inputs(ctx, u)
     ctx.settings.shape === nothing || return Dict{String, Any}()
-    paths = sort!([im.path for im in read_images(ctx.cfg)])
+    names = sort!([im.name for im in read_images(ctx.cfg)])
     l = ctx.settings.loader
-    return Dict{String, Any}("images" => toml_hash(Dict{String, Any}("paths" => paths, "instrument" => l.instrument, "science" => something(l.science, ""))))
+    return Dict{String, Any}("images" => toml_hash(Dict{String, Any}("names" => names, "instrument" => l.instrument, "science" => something(l.science, ""))))
 end
 
 function image_footprint(loader, im::ImageEntry)
