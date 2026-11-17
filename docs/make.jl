@@ -18,7 +18,7 @@ bib = CitationBibliography(joinpath(@__DIR__, "src", "refs.bib"); style=:numeric
 
 makedocs(;
     sitename = "CrowdPhot.jl",
-    modules = [CrowdPhot, CrowdPhot.PSF, CrowdPhot.Background],
+    modules = [CrowdPhot, CrowdPhot.PSF, CrowdPhot.Background, CrowdPhot.Sky],
     format = Documenter.HTML(;
         prettyurls = CI,
         assets = String[],
@@ -68,6 +68,7 @@ makedocs(;
         ],
         "Levenberg-Marquardt Fitter" => "lm_fitter.md",
         "Simulation" => "simulation.md",
+        "Sky Areas and Gaia" => "sky.md",
         "Utilities" => "utilities.md",
         "Index" => "doc_index.md",
         "References" => "refs.md",

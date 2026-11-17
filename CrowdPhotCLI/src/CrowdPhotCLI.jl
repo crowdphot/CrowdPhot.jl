@@ -8,6 +8,8 @@ module CrowdPhotCLI
 
 using CrowdPhot
 using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions, read_options, options_table, check_options, option_subtables
+using CrowdPhot.Sky: SkyArea, SkyCone, SkyPolygon, footprint_polygon, load_fits_footprint, query_gaia_dr3, gaia_pixel, gaia_source_range, tap_request
+import FITSIO          # loads CrowdPhot's FITS methods (a generic image's footprint)
 import Dates
 import KernelAbstractions
 using Logging: Logging, AbstractLogger, ConsoleLogger, current_logger, with_logger, @warn, @info, @error, @debug
@@ -27,6 +29,7 @@ include("claims.jl")
 include("stale.jl")
 include("catalog.jl")
 include("stage.jl")
+include("query.jl")
 include("commands.jl")
 include("main.jl")
 

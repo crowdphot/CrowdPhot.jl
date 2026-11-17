@@ -129,6 +129,20 @@ function uniform_delta(data, dumo, dq_raw, err; jumps::Symbol = :clip, nsigma::R
 end
 
 """
+    load_footprint(fname) -> (; ny, nx, to_sky)
+
+The footprint of a Roman WFI Level 2 file: its image's size and the map of its GWCS, `to_sky(y, x) -> (ra, dec)`
+(1-based pixels, degrees), without reading its pixels.  The GWCS is used past its bounding box, so that the image's
+outer edges (half a pixel beyond the edge pixels' centers) map too.
+"""
+function load_footprint(fname::AbstractString)
+    afr = _roman_tree(_load_asdf(fname), fname)
+    ny, nx = afr["data"].shape          # in Python's order: rows, then columns
+    to_sky = sky_map(GWCS.parse_wcs(afr["meta"]["wcs"]), fname)
+    return (; ny = Int(ny), nx = Int(nx), to_sky)
+end
+
+"""
     load_area(fname) -> NamedTuple
 
 Read a Roman WFI pixel area map (PAM) reference file.

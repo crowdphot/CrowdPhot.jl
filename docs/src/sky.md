@@ -1,0 +1,71 @@
+```@meta
+CurrentModule = CrowdPhot.Sky
+```
+
+# [Sky areas and Gaia](@id sky)
+
+The `CrowdPhot.Sky` submodule holds what [`crowdphot query`](@ref cli_query) is made of, for scripts that fetch a
+reference catalog themselves: areas of the sky, the nested HEALPix pixels that cover them, the footprints of images,
+and Gaia DR3 from a TAP service by ranges of `source_id`.
+
+```julia
+using CrowdPhot
+using CrowdPhot.Sky
+
+fp = CrowdPhot.Roman.load_footprint("r0105402002001002001_0001_wfi02_f146_cal.asdf")
+area = SkyArea([footprint_polygon(fp)]; margin = 1 / 60)      # degrees
+gaia = query_gaia_dr3(area)
+gaia.columns.source_id, gaia.columns.ra, gaia.units["ra"]
+```
+
+## Areas
+
+Positions are degrees (ICRS). A polygon's edges are great-circle arcs, and distances are angles on the sphere, so
+an area can be of any size and lie anywhere, across `ra = 0` or over a pole.
+
+```@docs
+SkyPolygon
+SkyCone
+SkyArea
+Base.in(::Tuple{Real, Real}, ::SkyArea)
+sky_distance
+sky_vector
+```
+
+## Footprints
+
+An image's footprint is its size and its map from pixels to the sky, `(; ny, nx, to_sky)`, with
+`to_sky(y, x) -> (ra, dec)` on 1-based pixels. [`CrowdPhot.Roman.load_footprint`](@ref) reads a Roman L2 file's,
+and [`load_fits_footprint`](@ref) a FITS image's (with FITSIO.jl loaded).
+
+```@docs
+footprint_polygon
+load_fits_footprint
+sky_map
+```
+
+## HEALPix
+
+Nested pixels, written from the scheme's definition [Gorski2005](@cite), and checked against Healpix.jl.
+
+```@docs
+healpix_cover
+healpix_center
+healpix_pixel
+healpix_max_radius
+healpix_npix
+healpix_ranges
+```
+
+## Gaia DR3 and TAP
+
+```@docs
+query_gaia_dr3
+GAIA_DR3_MAST
+GAIA_DR3_COLUMNS
+gaia_source_range
+gaia_pixel
+tap_request
+read_votable
+TAPError
+```

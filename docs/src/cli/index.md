@@ -1,8 +1,9 @@
 # [Command-Line Interface](@id cli)
 
 !!! warning "Design, partly implemented"
-    This section is the contract the command-line interface is being built to. The rules on this page and the
-    commands `check` and `backends` are implemented; no stage is yet. Items marked **Open** are not decided.
+    This section is the contract the command-line interface is being built to. The rules on this page, the
+    commands `check` and `backends`, and the stage [`query`](@ref cli_query) are implemented; the other stages are not
+    yet. Items marked **Open** are not decided.
 
 CrowdPhot runs as a sequence of *stages*, each of which can be run from the command line. A stage reads its inputs
 from disk and writes everything the next stage needs, so a run can be driven from any language: a shell script,

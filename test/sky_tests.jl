@@ -1,0 +1,291 @@
+using CrowdPhot
+using CrowdPhot.Sky
+using CrowdPhot.Sky: healpix_center, healpix_pixel, healpix_max_radius, healpix_npix, healpix_ranges, sky_vector, sky_distance,
+                     TAPError, read_votable, GAIA_DR3_COLUMNS, gaia_source_range, gaia_pixel
+import ASDF
+import FITSIO
+import GWCS
+import Healpix
+using OrderedCollections: OrderedDict
+using StableRNGs: StableRNG
+using Test
+
+_pixel(level, ra, dec) = (x = sky_vector(ra, dec); healpix_pixel(level, x[3], atan(x[2], x[1])))
+
+@testset "HEALPix, against Healpix.jl" begin
+    rng = StableRNG(1)
+    for level in (0, 1, 3, 8, 10, 12, 29)
+        res = Healpix.Resolution(1 << level)
+        @test healpix_npix(level) == Healpix.nside2npix(1 << level)
+        @test healpix_max_radius(level) ≈ Healpix.max_pixrad(res) rtol = 1e-12
+        for _ in 1:2000
+            z, phi = 2rand(rng) - 1, 2π * rand(rng)
+            @test healpix_pixel(level, z, phi) == Healpix.ang2pixNest(res, acos(z), phi) - 1
+            p = rand(rng, 0:(healpix_npix(level) - 1))
+            zc, pc = healpix_center(level, p)
+            θ, ϕ = Healpix.pix2angNest(res, p + 1)
+            @test zc ≈ cos(θ) atol = 1e-12
+            @test cos(pc - ϕ) ≈ 1 atol = 1e-12
+            # a pixel's center is in it, and its children's centers are in their own pixels
+            @test healpix_pixel(level, zc, pc) == p
+        end
+    end
+    @test healpix_ranges([7, 3, 4, 5, 9, 4]) == [3:5, 7:7, 9:9]
+    @test isempty(healpix_ranges(Int[]))
+    @test_throws "HEALPix level is 0 to 29" healpix_center(30, 0)
+    @test_throws "not a level-1 HEALPix pixel" healpix_center(1, 48)
+    @test_throws "not the sine of a declination" healpix_pixel(2, 1.5, 0.0)
+    # Gaia's source_id: 2^35 times the level-12 pixel, so a level-N pixel is a range of identifiers
+    @test gaia_source_range(12, 5) == (5 * 2^35, 6 * 2^35)
+    @test gaia_source_range(10, 5) == (5 * 2^39, 6 * 2^39)
+    @test gaia_pixel(5 * 2^35 + 17, 12) == 5 && gaia_pixel(5 * 2^35 + 17, 11) == 1
+end
+
+@testset "areas" begin
+    c = SkyCone(10.0, 20.0, 1.0)
+    @test sky_distance(c, sky_vector(10.0, 20.5)) == 0
+    @test rad2deg(sky_distance(c, sky_vector(10.0, 22.0))) ≈ 1.0
+    sq = SkyPolygon([0.0, 1.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0])
+    @test sky_distance(sq, sky_vector(0.5, 0.5)) == 0
+    @test rad2deg(sky_distance(sq, sky_vector(0.5, -0.25))) ≈ 0.25 rtol = 1e-6       # below an edge
+    @test rad2deg(sky_distance(sq, sky_vector(-0.3, -0.4))) ≈ 0.5 rtol = 1e-3        # beyond a corner
+    @test rad2deg(sky_distance(sq, sky_vector(180.0, 0.0))) ≈ acosd(cosd(1) * cosd(179)) rtol = 1e-9   # the far side: corner (1, 1) is nearest
+    # the vertices' order either way round; an area across ra = 0; a margin
+    @test sky_distance(SkyPolygon(reverse(sq.ra), reverse(sq.dec)), sky_vector(0.5, 0.5)) == 0
+    a = SkyArea(SkyPolygon([359.5, 0.5, 0.5, 359.5], [-1.0, -1.0, 1.0, 1.0]); margin = 0.1)
+    @test (0.0, 0.0) in a && (359.6, 0.9) in a && (0.55, 0.0) in a && !((0.65, 0.0) in a) && !((180.0, 0.0) in a)
+    # a non-convex polygon: an L
+    L = SkyPolygon([0.0, 2.0, 2.0, 1.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0, 2.0, 2.0])
+    @test (0.5, 1.5) in SkyArea(L) && (1.5, 0.5) in SkyArea(L) && !((1.5, 1.5) in SkyArea(L))
+    @test_throws "at least 3 vertices" SkyPolygon([0.0, 1.0], [0.0, 1.0])
+    @test_throws "smaller than a hemisphere" SkyPolygon([0.0, 90.0, 180.0], [0.0, 0.0, 0.0])
+    @test SkyPolygon([0.0, 120.0, 240.0], [-10.0, -10.0, -10.0]).radius < π / 2     # a cap around the pole
+    @test_throws "declination is -90 to 90" SkyPolygon([0.0, 1.0, 1.0], [0.0, 91.0, 1.0])
+    @test_throws "radius must be above 0" SkyCone(0.0, 0.0, 0.0)
+    @test_throws "at least one shape" SkyArea(SkyPolygon[])
+end
+
+@testset "HEALPix cover" begin
+    rng = StableRNG(2)
+    areas = [("tilted detectors", SkyArea([SkyPolygon(268.5 + i * 0.13 .+ [0, 0.12, 0.13, 0.01], -28.5 - j * 0.12 .+ [0, 0.01, -0.11, -0.12])
+                                           for i in 0:1 for j in 0:1]; margin = 1 / 60), 10, (268.6, -28.6), 0.6),
+             ("a cone at the pole", SkyArea(SkyCone(10.0, 89.9, 0.3)), 9, (10.0, 89.9), 0.5),
+             ("a polygon across ra = 0", SkyArea(SkyPolygon([359.5, 0.5, 0.5, 359.5], [-1.0, -1.0, 1.0, 1.0])), 8, (0.0, 0.0), 1.5)]
+    for (what, area, level, (ra0, dec0), half) in areas
+        cover = healpix_cover(area, level)
+        n_in = missed = 0
+        for _ in 1:20_000
+            dec = clamp(dec0 + (2rand(rng) - 1) * half, -90, 90)
+            ra = ra0 + (2rand(rng) - 1) * half / max(cosd(dec), 0.01)
+            (ra, dec) in area || continue
+            n_in += 1
+            haskey(cover, _pixel(level, ra, dec)) || (missed += 1)
+        end
+        @test n_in > 500
+        @test missed == 0
+        # each pixel's shapes are the ones near it; every pixel touches the area
+        @test all(!isempty, values(cover))
+        @test all(p -> healpix_max_radius(level) + deg2rad(area.margin) >= minimum(sky_distance(area.shapes[i], CrowdPhot.Sky._zphi_vector(healpix_center(level, p)...)) for i in cover[p]),
+                  collect(keys(cover)))
+    end
+end
+
+# A FITS header with a TAN WCS, ny x nx, centered on (ra, dec).
+tan_header(ny, nx, ra, dec; scale = 3e-5) = Dict{String, Any}("NAXIS" => 2, "NAXIS1" => nx, "NAXIS2" => ny, "CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN",
+                                                             "CRPIX1" => (nx + 1) / 2, "CRPIX2" => (ny + 1) / 2, "CRVAL1" => ra, "CRVAL2" => dec,
+                                                             "CD1_1" => -scale, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => scale)
+
+@testset "footprints" begin
+    h = tan_header(30, 40, 268.5, -28.6)
+    mktempdir() do dir
+        # FITS: the science HDU by default (the first with an image), by number, by name
+        path = joinpath(dir, "image.fits")
+        FITSIO.FITS(path, "w") do f
+            write(f, zeros(Float32, 3))          # the primary HDU: not a 2-dimensional image
+            write(f, zeros(Float32, 40, 30); header = FITSIO.FITSHeader(collect(keys(h)), collect(values(h)), fill("", length(h))), name = "SCI")
+        end
+        for science in (nothing, 2, "SCI")
+            fp = load_fits_footprint(path; science)
+            @test (fp.ny, fp.nx) == (30, 40)
+            @test all(fp.to_sky(15.5, 20.5) .≈ (268.5, -28.6))     # CRPIX, 1-based (y, x), is CRVAL
+        end
+        @test_throws "no HDU named" load_fits_footprint(path; science = "ERR")
+        @test_throws "holds no 2-dimensional image" load_fits_footprint(path; science = 1)
+        # the axes in either order; only ICRS (or FK5 at J2000) right ascension and declination
+        swapped = merge(h, Dict("CTYPE1" => "DEC--TAN", "CTYPE2" => "RA---TAN", "CRVAL1" => -28.6, "CRVAL2" => 268.5, "CD1_1" => 0.0, "CD1_2" => 3e-5, "CD2_1" => -3e-5, "CD2_2" => 0.0))
+        for (name, hdr, ok) in (("swapped", swapped, true), ("fk5", merge(h, Dict("RADESYS" => "FK5", "EQUINOX" => 2000.0)), true),
+                                ("fk5_default_equinox", merge(h, Dict("RADESYS" => "FK5")), true), ("equinox_only", merge(h, Dict("EQUINOX" => 2000.0)), true),
+                                ("radecsys", merge(h, Dict("RADECSYS" => "FK5", "EQUINOX" => 2000.0)), true), ("fk5_1975", merge(h, Dict("RADESYS" => "FK5", "EQUINOX" => 1975.0)), false),
+                                ("fk4", merge(h, Dict("RADESYS" => "FK4", "EQUINOX" => 1950.0)), false),
+                                ("galactic", merge(h, Dict("CTYPE1" => "GLON-TAN", "CTYPE2" => "GLAT-TAN")), false))
+            q = joinpath(dir, "$name.fits")
+            FITSIO.FITS(q, "w") do f
+                write(f, zeros(Float32, 40, 30); header = FITSIO.FITSHeader(collect(keys(hdr)), collect(values(hdr)), fill("", length(hdr))))
+            end
+            if ok
+                @test all(load_fits_footprint(q).to_sky(15.5, 20.5) .≈ (268.5, -28.6))
+            else
+                @test_throws (name == "galactic" ? "not right ascension and declination" : "neither ICRS nor FK5") load_fits_footprint(q)
+            end
+        end
+        # Roman: the GWCS in the file's tree, here the same TAN written by GWCS.jl
+        GWCS.write_asdf(joinpath(dir, "wcs.asdf"), GWCS.parse_fits_wcs(h))
+        node = ASDF.load(joinpath(dir, "wcs.asdf"); extensions = true)["wcs"]
+        nd(x, T) = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, x, reverse(collect(size(x))), T, nothing)
+        ASDF.save(joinpath(dir, "l2.asdf"), OrderedDict("roman" => OrderedDict("meta" => OrderedDict("wcs" => node), "data" => nd(zeros(Float32, 40, 30), "float32"))))
+        fr = CrowdPhot.Roman.load_footprint(joinpath(dir, "l2.asdf"))
+        ff = load_fits_footprint(path)
+        @test (fr.ny, fr.nx) == (30, 40)
+        @test all(fr.to_sky(1.0, 1.0) .≈ ff.to_sky(1.0, 1.0)) && all(fr.to_sky(30.5, 40.5) .≈ ff.to_sky(30.5, 40.5))
+        # the outline: n points per edge, the corners at the pixels' outer edges
+        poly = footprint_polygon(ff; n = 3)
+        @test length(poly.ra) == 8
+        @test (poly.ra[1], poly.dec[1]) == ff.to_sky(0.5, 0.5)
+        @test all((poly.ra[5], poly.dec[5]) .≈ ff.to_sky(30.5, 40.5))
+        a = SkyArea(poly)
+        @test ff.to_sky(1.0, 1.0) in a && ff.to_sky(30.0, 40.0) in a && !(ff.to_sky(-5.0, 20.0) in a)
+    end
+end
+
+# A VOTable as MAST writes one.
+function votable(names, types, columns; units = Dict{String, String}())
+    io = IOBuffer()
+    print(io, """<?xml version="1.0" encoding="utf-8"?>\n<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">\n<RESOURCE type="results">\n""",
+          """<INFO name="QUERY_STATUS" value="OK"/>\n<TABLE>\n""")
+    for (n, t) in zip(names, types)
+        u = get(units, n, "")
+        println(io, """<FIELD name="$n" datatype="$t"$(isempty(u) ? "" : " unit=\"$u\"")>\n<DESCRIPTION>$n</DESCRIPTION></FIELD>""")
+    end
+    print(io, "<DATA>\n<TABLEDATA>\n")
+    for i in eachindex(columns[1])
+        print(io, "<TR>", join(("<TD>" * (x isa AbstractFloat && isnan(x) ? "" : string(x)) * "</TD>" for x in getindex.(columns, i))), "</TR>\n")
+    end
+    print(io, "</TABLEDATA>\n</DATA>\n</TABLE>\n<INFO name=\"QUERY_STATUS\" value=\"OVERFLOW\"/>\n</RESOURCE>\n</VOTABLE>\n")
+    return String(take!(io))
+end
+votable_error(msg) = """<?xml version="1.0" encoding="UTF-8"?>\n<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">\n<RESOURCE type="results">\n""" *
+                     """<INFO name="QUERY_STATUS" value="ERROR">\n  $msg\n</INFO>\n</RESOURCE>\n</VOTABLE>\n"""
+
+@testset "VOTables" begin
+    t = read_votable(votable(["source_id", "ra", "ruwe", "n"], ["long", "double", "float", "int"], Any[[7, 8], [1.5, NaN], [1.25, NaN], [3, 4]]; units = Dict("ra" => "deg")))
+    @test t.names == ["source_id", "ra", "ruwe", "n"] && t.units == ["", "deg", "", ""]
+    @test t.columns[1] == [7, 8] && t.columns[1] isa Vector{Int64}
+    @test t.columns[2][1] == 1.5 && isnan(t.columns[2][2]) && t.columns[3] isa Vector{Float32}
+    @test isempty(read_votable(votable(["a"], ["double"], [Float64[]])).columns[1])
+    @test_throws "Unknown column" read_votable(votable_error("Exception translating ADQL: Unknown column \"bogus\" !"))
+    @test_throws "a null in an integer column" read_votable(votable(["n"], ["long"], Any[[NaN]]))
+    @test_throws "not a VOTable" read_votable("<html><body>Gateway Timeout</body></html>")
+    @test_throws "not well-formed XML" read_votable("Gateway Timeout")
+    # a response cut short is not read as fewer rows, and is worth trying again; so is a service's own timeout
+    full = votable(["a"], ["double"], [[1.0, 2.0]])
+    for cut in (findfirst("<DATA>", full)[1] - 1, findfirst("</TR>", full)[end], length(full) - 12)
+        e = try read_votable(full[1:cut]) catch err; err end
+        @test e isa TAPError && e.transient && occursin("not well-formed", e.msg)
+    end
+    e = try read_votable(votable_error("Execution Timeout Expired.  The timeout period elapsed")) catch err; err end
+    @test e isa TAPError && e.transient
+    e = try read_votable(votable_error("x")) catch err; err end
+    @test e isa TAPError && !e.transient
+end
+
+# A synthetic Gaia catalog and a TAP service answering the queries `query_gaia_dr3` makes, from it.
+function synthetic_gaia(rng; n = 3000, ra0 = 268.6, dec0 = -28.6, half = 0.4)
+    ra = ra0 .+ (2 .* rand(rng, n) .- 1) .* half ./ cosd(dec0)
+    dec = dec0 .+ (2 .* rand(rng, n) .- 1) .* half
+    # a dense clump, so that small row limits split pixels
+    append!(ra, ra0 .+ 0.03 .* randn(rng, 400)); append!(dec, dec0 .+ 0.03 .* randn(rng, 400))
+    ids = [Int64(_pixel(12, r, d)) << 35 + k for (k, (r, d)) in enumerate(zip(ra, dec))]
+    cols = Dict{String, Vector}("source_id" => ids, "ra" => ra, "dec" => dec)
+    for c in GAIA_DR3_COLUMNS[4:end]
+        cols[c] = c in ("parallax", "pmra", "pmdec") ? [rand(rng) < 0.2 ? NaN : randn(rng) for _ in ids] : Float32.(15 .+ 5rand(rng, length(ids)))
+    end
+    return cols
+end
+const GAIA_TYPES = Dict(c => c == "source_id" ? "long" : c in ("ra", "dec", "parallax", "pmra", "pmdec") ? "double" : "float" for c in GAIA_DR3_COLUMNS)
+
+"""A fake TAP service: `request(url, adql)`, with `faults` to inject (`:drop` a row of a fetch, `:stray` a row from
+outside the range, `n` transient failures first) and every query asked kept in `log`."""
+function fake_tap(cat; drop = false, stray = false, transient = 0, log = String[])
+    failures = Ref(transient)
+    function request(url, adql)
+        push!(log, adql)
+        failures[] > 0 && (failures[] -= 1; throw(TAPError("HTTP 504", true)))
+        ids = cat["source_id"]
+        sel = trues(length(ids))
+        m = match(r"source_id >= (\d+) AND source_id < (\d+)", adql)
+        m === nothing || (sel .&= parse(Int64, m[1]) .<= ids .< parse(Int64, m[2]))
+        w = match(r"AND \(phot_g_mean_mag < ([\d.]+)\)", adql)
+        w === nothing || (sel .&= cat["phot_g_mean_mag"] .< parse(Float64, w[1]))
+        startswith(adql, "SELECT TOP 0") && (sel .= false)
+        g = match(r"^SELECT FLOOR\(source_id / (\d+)\) AS pixel, COUNT\(\*\) AS n", adql)
+        if g !== nothing
+            pix = ids[sel] .÷ parse(Int64, g[1])
+            u = unique(pix)
+            return votable(["pixel", "n"], ["double", "int"], Any[Float64.(u), [count(==(p), pix) for p in u]])
+        end
+        idx = findall(sel)
+        drop && !isempty(idx) && pop!(idx)
+        stray && !isempty(idx) && (idx[end] = findfirst(!, sel))     # as many rows as counted, one from elsewhere
+        return votable(GAIA_DR3_COLUMNS, [GAIA_TYPES[c] for c in GAIA_DR3_COLUMNS], [cat[c][idx] for c in GAIA_DR3_COLUMNS];
+                       units = Dict("ra" => "deg", "dec" => "deg", "parallax" => "mas", "pmra" => "mas/yr"))
+    end
+    return request
+end
+
+@testset "Gaia DR3 by source_id ranges" begin
+    cat = synthetic_gaia(StableRNG(3))
+    area = SkyArea([SkyPolygon(268.55 .+ [0, 0.12, 0.12, 0], -28.65 .+ [0, 0, 0.12, 0.12]), SkyCone(268.75, -28.5, 0.05)]; margin = 1 / 60)
+    inside = [(r, d) in area for (r, d) in zip(cat["ra"], cat["dec"])]
+    expected = sort(cat["source_id"][inside])
+    log = String[]
+    r = query_gaia_dr3(area; request = fake_tap(cat; log), concurrency = 2)
+    @test r.columns.source_id == expected && r.rows == length(expected)
+    @test keys(r.columns) == Tuple(Symbol.(GAIA_DR3_COLUMNS))
+    i = findfirst(==(expected[1]), cat["source_id"])
+    @test r.columns.ra[1] == cat["ra"][i] && isequal(r.columns.parallax[1], cat["parallax"][i]) && r.columns.ruwe isa Vector{Float32}
+    @test r.units["ra"] == "deg" && r.units["pmra"] == "mas/yr" && !haskey(r.units, "ruwe")
+    @test all(x -> x[1] < x[2], r.ranges) && issorted(r.ranges) && all(i -> r.ranges[i][2] <= r.ranges[i + 1][1], 1:(length(r.ranges) - 1))
+    @test occursin("{first}", r.adql.count) && occursin("{shift}", r.adql.count) && occursin("{stop}", r.adql.fetch)
+    @test count(startswith("SELECT FLOOR"), log) == length(healpix_ranges(collect(keys(healpix_cover(area, 10; pad = 1 / 60)))))
+    # a small row limit: dense pixels counted at finer levels, more ranges, the same result
+    log = String[]
+    r50 = query_gaia_dr3(area; request = fake_tap(cat; log), limit = 40)
+    @test r50.columns.source_id == expected
+    @test all(x -> x[3] <= 40, r50.ranges) && length(r50.ranges) > length(r.ranges)
+    @test any(q -> occursin("FLOOR(source_id / $(2^35))", q), log)          # counted down to level 12
+    # where: applied to the counts and the fetches
+    rg = query_gaia_dr3(area; request = fake_tap(cat), where = "phot_g_mean_mag < 17")
+    @test rg.columns.source_id == sort(cat["source_id"][inside .& (cat["phot_g_mean_mag"] .< 17)])
+    @test occursin("AND (phot_g_mean_mag < 17)", rg.adql.count) && occursin("AND (phot_g_mean_mag < 17)", rg.adql.fetch)
+    # transient failures are tried again; the result is the same
+    r2 = @test_logs (:warn, r"trying again") (:warn, r"trying again") match_mode = :any query_gaia_dr3(area; request = fake_tap(cat; transient = 2), wait = 0.0, concurrency = 1)
+    @test r2.columns.source_id == expected
+    @test_throws "HTTP 504" query_gaia_dr3(area; request = fake_tap(cat; transient = 10), wait = 0.0, attempts = 2)
+    # the checks: a fetch short of its count, a source from outside its range
+    @test_throws "the result is incomplete" query_gaia_dr3(area; request = fake_tap(cat; drop = true))
+    @test_throws "outside the range" query_gaia_dr3(area; request = fake_tap(cat; stray = true))
+    # a count cut short is tried again, and nothing is lost
+    cut = Ref(true)
+    fake = fake_tap(cat)
+    flaky(u, q) = (s = fake(u, q); startswith(q, "SELECT FLOOR") && cut[] ? (cut[] = false; s[1:(findfirst("<DATA>", s)[1] - 1)]) : s)
+    r3 = @test_logs (:warn, r"not well-formed") match_mode = :any query_gaia_dr3(area; request = flaky, wait = 0.0)
+    @test r3.columns.source_id == expected
+    # an error of the query itself is not tried again
+    calls = Ref(0)
+    @test_throws "Unknown column" query_gaia_dr3(area; request = (u, q) -> (calls[] += 1; votable_error("Unknown column")), wait = 0.0, concurrency = 1)
+    @test calls[] == 1       # and no query starts after one failed
+    # nowhere near a source: no rows, with the service's types
+    r0 = query_gaia_dr3(SkyArea(SkyCone(10.0, 10.0, 0.01)); request = fake_tap(cat))
+    @test r0.rows == 0 && r0.columns.source_id isa Vector{Int64} && r0.columns.ruwe isa Vector{Float32} && isempty(r0.ranges)
+    @test_throws "level must be 0 to 12" query_gaia_dr3(area; level = 13, request = fake_tap(cat))
+end
+
+if get(ENV, "CROWDPHOT_TEST_MAST", "") in ("1", "true")
+    @testset "Gaia DR3 from MAST (live)" begin
+        # 3' around a bright, sparse field, at a fine level so that little more is fetched
+        r = query_gaia_dr3(SkyArea(SkyCone(150.0, 2.2, 0.05)); level = 12)
+        @test r.rows > 10 && issorted(r.columns.source_id) && r.units["ra"] == "deg" && r.units["pmra"] == "mas/yr"
+        @test all(((ra, dec),) -> (ra, dec) in SkyArea(SkyCone(150.0, 2.2, 0.05)), zip(r.columns.ra, r.columns.dec))
+        @test all(i -> gaia_source_range(12, gaia_pixel(r.columns.source_id[i], 12))[1] <= r.columns.source_id[i], eachindex(r.columns.source_id))
+    end
+end

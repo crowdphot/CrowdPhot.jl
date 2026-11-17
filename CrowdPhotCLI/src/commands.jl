@@ -67,6 +67,7 @@ function check(path::AbstractString; io::IO = stdout)
         kind = get(STAGE_KINDS, t, stage === nothing ? (fits = false, psf_refine = false) : (fits = stage.fits, psf_refine = false))
         # a fitting stage needs its backend and precision whether or not it has a table
         (subtable(cfg, t) === nothing && stage === nothing && !kind.fits) && continue
+        (stage !== nothing && !stage.used(cfg)) && continue
         println(io, "[$t]:" * (stage === nothing ? " (stage not built yet: only its backend, precision and fitting options are checked)" : ""))
         if kind.fits
             attempt(() -> _show_backend(io, stage_setting(cfg, t, "backend", Union{String, Vector{String}}), stage_setting(cfg, t, "precision", String)))

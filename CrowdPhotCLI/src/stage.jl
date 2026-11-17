@@ -23,7 +23,8 @@ A stage, as its command runs it.
 - `fits`: it resolves a backend and has a precision, which is one of its options; `backend_is_option`: the backends
   listed are an option too, so that changing them makes a unit stale (`plan`, whose tiling they set).
 - `settings(cfg) -> (settings, options)`: what its units use, checked, and its options as recorded (a table of tables:
-  `"loop" => ...`, its own table's name `=> ...`).
+  `"loop" => ...`, its own table's name `=> ...`); `used(cfg)`: whether the configuration uses the stage at all, so
+  that `check` reads its settings (a run without an astrometric reference has no `query`).
 - `units(ctx) -> Vector{Unit}`, in order; `unit_dir(ctx)`: the folder their outputs are in (where orphans are
   looked for; the stage's folder by default); `inputs(ctx, unit)`: the content hashes of what the unit reads, by
   name; `run(ctx, unit, dir)`: write the unit's outputs into `dir` and return what its record adds.  It is called
@@ -37,6 +38,7 @@ Base.@kwdef struct Stage
     fits::Bool = false
     backend_is_option::Bool = false
     settings::Function
+    used::Function = cfg -> true
     units::Function
     unit_dir::Function = ctx -> stage_dir(ctx.run_dir, ctx.stage)
     inputs::Function = (ctx, u) -> Dict{String, Any}()

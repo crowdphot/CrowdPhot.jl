@@ -42,6 +42,8 @@ uniform value only where it is within a cosmic ray's worth of the optimal one
 of them).
 
 [`load_area`](@ref) reads a pixel area map (PAM) reference file the same way.
+[`load_footprint`](@ref) reads only an L2 file's image size and GWCS, its footprint on the sky
+([Sky areas and Gaia](@ref sky)), without the pixels.
 
 ## Calibrating fluxes to AB magnitudes
 
@@ -198,6 +200,7 @@ model = GriddedPSFModel(stamps, afr["meta"]["pixel_y"], afr["meta"]["pixel_x"])
 load_l2
 uniform_delta
 load_area
+load_footprint
 jansky_per_flux_unit
 DQ_FLAGS
 dq_mask_value

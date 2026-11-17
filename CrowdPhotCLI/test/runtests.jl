@@ -5,7 +5,11 @@ using CrowdPhotCLI: CLIError, UsageError, Config, load_config, resolve_path, sub
                     read_output, input_hash, install!, recover_swap!, file_hash, option_changes, input_changes, try_claim, release!, judge_claim,
                     claim_file, read_claim, Claim, ClaimSeen, write_catalog, read_catalog, Stage, Unit, register_stage!, stage_dir,
                     run_stage, check, backends, precision_type, RECORD_VERSION
+import CrowdPhot
 using CrowdPhot.Joint: JointLoopOptions
+using CrowdPhot.Sky: SkyArea, SkyPolygon, SkyCone, footprint_polygon, load_fits_footprint, healpix_pixel, sky_vector, TAPError, GAIA_DR3_COLUMNS
+import FITSIO
+import Parquet2
 using Logging
 using Test
 import TOML
@@ -357,6 +361,16 @@ end
     @test_throws "columns of different lengths" write_catalog(joinpath(dir, "b.parquet"), ["x" => [1.0], "y" => [1.0, 2.0]])
     @test_throws "can't hold" write_catalog(joinpath(dir, "b.parquet"), ["x" => [1 + 2im]])
     @test_throws "is written from the other metadata" write_catalog(joinpath(dir, "b.parquet"), ["x" => [1.0]]; meta = Dict("PANDAS_ATTRS" => "{}"))
+    # row groups, with statistics for one column
+    p = joinpath(dir, "groups.parquet")
+    write_catalog(p, ["id" => collect(1:10), "v" => collect(10.0:-1:1)]; row_groups = [1:3, 4:9, 10:10], statistics = ["id"])
+    ds = Parquet2.Dataset(p)
+    @test Parquet2.nrowgroups(ds) == 3 && [Parquet2.nrow(rg) for rg in Parquet2.rowgroups(ds)] == [3, 6, 1]
+    @test read_catalog(p)[1].id == 1:10
+    @test_throws "consecutive ranges covering rows 1 to 10" write_catalog(p, ["id" => collect(1:10)]; row_groups = [1:3, 5:10])
+    @test_throws "statistics for \"w\"" write_catalog(p, ["id" => collect(1:10)]; statistics = ["w"])
+    write_catalog(p, ["id" => Int[]]; row_groups = UnitRange{Int}[])
+    @test isempty(read_catalog(p)[1].id)
 end
 
 # A stage for the tests alone, exercising the driver: one unit per image, claimed, fitted (a backend and precision),
@@ -531,4 +545,168 @@ end
     @test code == 2 && occursin("check takes one configuration file", text)
     code, text = capture(() -> CrowdPhotCLI.main(["check", joinpath(dir, "missing.toml")]))
     @test code == 1 && occursin("crowdphot: error: configuration", text) && !occursin("Stacktrace", text)
+end
+
+# ---- query, against a fake TAP service ----
+
+# A VOTable as MAST writes one.
+function votable(names, types, columns; units = Dict{String, String}())
+    io = IOBuffer()
+    print(io, """<?xml version="1.0" encoding="utf-8"?>\n<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">\n<RESOURCE type="results">\n<TABLE>\n""")
+    for (n, t) in zip(names, types)
+        println(io, """<FIELD name="$n" datatype="$t"$(haskey(units, n) ? " unit=\"$(units[n])\"" : "")/>""")
+    end
+    print(io, "<DATA>\n<TABLEDATA>\n")
+    for i in eachindex(columns[1])
+        print(io, "<TR>", join(("<TD>" * (x isa AbstractFloat && isnan(x) ? "" : string(x)) * "</TD>" for x in getindex.(columns, i))), "</TR>\n")
+    end
+    print(io, "</TABLEDATA>\n</DATA>\n</TABLE>\n</RESOURCE>\n</VOTABLE>\n")
+    return String(take!(io))
+end
+
+# A synthetic Gaia catalog around (ra0, dec0), and a service answering the counts and fetches from it.
+function fake_gaia(; n = 2000, ra0 = 268.6, dec0 = -28.6, half = 0.2)
+    ra = ra0 .+ range(-half, half; length = n) ./ cosd(dec0) .* sin.(1:n)
+    dec = dec0 .+ range(-half, half; length = n) .* cos.(3 .* (1:n))
+    pix(r, d) = (x = sky_vector(r, d); healpix_pixel(12, x[3], atan(x[2], x[1])))
+    cat = Dict{String, Vector}("source_id" => [Int64(pix(r, d)) << 35 + k for (k, (r, d)) in enumerate(zip(ra, dec))], "ra" => ra, "dec" => dec)
+    for c in GAIA_DR3_COLUMNS[4:end]
+        cat[c] = c in ("parallax", "pmra", "pmdec") ? [isodd(k) ? 0.1k : NaN for k in 1:n] : Float32.(15 .+ mod.(1:n, 7))
+    end
+    types = [c == "source_id" ? "long" : c in ("ra", "dec", "parallax", "pmra", "pmdec") ? "double" : "float" for c in GAIA_DR3_COLUMNS]
+    queries = String[]
+    function request(url, adql)
+        push!(queries, adql)
+        ids = cat["source_id"]
+        m = match(r"source_id >= (\d+) AND source_id < (\d+)", adql)
+        sel = m === nothing ? falses(length(ids)) : parse(Int64, m[1]) .<= ids .< parse(Int64, m[2])
+        g = match(r"^SELECT FLOOR\(source_id / (\d+)\)", adql)
+        if g !== nothing
+            pixels = ids[sel] .÷ parse(Int64, g[1])
+            u = unique(pixels)
+            return votable(["pixel", "n"], ["double", "int"], Any[Float64.(u), [count(==(p), pixels) for p in u]])
+        end
+        return votable(GAIA_DR3_COLUMNS, types, [cat[c][sel] for c in GAIA_DR3_COLUMNS]; units = Dict("ra" => "deg", "dec" => "deg", "pmra" => "mas/yr"))
+    end
+    return cat, request, queries
+end
+
+# A FITS image with a TAN WCS centered on (ra, dec), 0.11"/pixel.
+function tan_image(path, ra, dec; ny = 300, nx = 400)
+    h = ["CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN", "CRPIX1" => (nx + 1) / 2, "CRPIX2" => (ny + 1) / 2, "CRVAL1" => ra, "CRVAL2" => dec,
+         "CD1_1" => -0.11 / 3600, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 0.11 / 3600]
+    FITSIO.FITS(path, "w") do f
+        write(f, zeros(Float32, nx, ny); header = FITSIO.FITSHeader(first.(h), Any[last.(h)...], fill("", length(h))))
+    end
+end
+
+@testset "query" begin
+    cat, request, queries = fake_gaia()
+    CrowdPhotCLI.TAP_REQUEST[] = request
+    QBASE = replace(BASE, "data_dir = \"data\"\n" => "data_dir = \"data\"\ninstrument = \"generic\"\n") * "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n"
+    dir, file = scratch_run(QBASE * "[query]\nmargin = 0.5\n"; images = ["a.fits", "b.fits"])
+    tan_image(joinpath(dir, "data", "a.fits"), 268.6, -28.6)
+    tan_image(joinpath(dir, "data", "b.fits"), 268.62, -28.58)
+    runq(args...) = capture(() -> CrowdPhotCLI.main(["query", file, args...]))
+    out = joinpath(dir, "run", "query", "gaia_dr3")
+    try
+        code, text = runq()
+        @test code == 0 && occursin("query: 1 finished", text)
+        # the catalog: every source within the margin of a footprint, sorted, in row groups of level-8 pixels
+        polys = [footprint_polygon(load_fits_footprint(joinpath(dir, "data", f))) for f in ("a.fits", "b.fits")]
+        area = SkyArea(polys; margin = 0.5 / 60)
+        expected = sort(cat["source_id"][[(r, d) in area for (r, d) in zip(cat["ra"], cat["dec"])]])
+        cols, meta = read_catalog(joinpath(out, "catalog.parquet"))
+        @test !isempty(expected) && cols.source_id == expected && keys(cols) == Tuple(Symbol.(GAIA_DR3_COLUMNS))
+        @test eltype(cols.ra) == Float64 && eltype(cols.ruwe) == Float32
+        @test meta["catalog"] == "gaia_dr3" && meta["healpix_level"] == "10" && meta["rows"] == string(length(expected)) && meta["format_version"] == "1"
+        @test occursin("the footprints of 2 images, grown by 0.5 arcmin", meta["area"]) && occursin("\"level\": 8", meta["row_groups"])
+        @test occursin("- {name: 'ra', unit: 'deg', datatype: float64}", meta["table_meta_yaml"])
+        ngroups = count("\"level\"", meta["row_groups"])
+        @test Parquet2.nrowgroups(Parquet2.Dataset(joinpath(out, "catalog.parquet"))) == ngroups
+        rec = finished_record(out; hashes = true)
+        @test rec["unit"] == "gaia_dr3" && rec["options"]["query"] == Dict("level" => 10, "margin" => 0.5) && haskey(rec["inputs"], "images")
+        q = rec["query"]
+        @test q["rows"] == length(expected) && q["row_groups"] == ngroups && q["service"] == CrowdPhot.Sky.GAIA_DR3_MAST.url && q["area"]["margin"] == 0.5
+        @test [f["image"] for f in q["area"]["footprints"]] == ["a", "b"] && length(q["area"]["footprints"][1]["ra"]) == 32
+        @test all(r -> length(r) == 3 && r[1] < r[2], q["ranges"]) && occursin("{first}", q["adql"]["fetch"])
+        @test !haskey(rec, "backend")
+        # finished: skipped without a query; stale on a change of options or images
+        n = length(queries)
+        code, text = runq()
+        @test code == 0 && occursin("1 already finished", text) && length(queries) == n
+        write(file, QBASE * "[query]\nmargin = 0.5\nlevel = 11\n")
+        code, text = runq()
+        @test code == 1 && occursin("[query].level: 10 → 11", text)
+        write(file, QBASE * "[query]\nmargin = 0.5\n")
+        write(joinpath(dir, "images.txt"), "a.fits\n")
+        code, text = runq()
+        @test code == 1 && occursin("input images: changed", text)
+        code, text = runq("--rerun-stale")
+        @test code == 0 && occursin("query: 1 finished", text) && length(finished_record(out)["query"]["area"]["footprints"]) == 1
+        # other files of the same names (another data_dir) are other images
+        cp(joinpath(dir, "data"), joinpath(dir, "data2"))
+        write(file, replace(QBASE, "data_dir = \"data\"" => "data_dir = \"data2\"") * "[query]\nmargin = 0.5\n")
+        code, text = runq()
+        @test code == 1 && occursin("input images: changed", text)
+        write(file, QBASE * "[query]\nmargin = 0.5\n")
+        # an area with no sources: an empty catalog, with its columns
+        write(file, QBASE * "[query]\narea = {cone = [10.0, 10.0, 0.5]}\n")
+        code, text = runq("--rerun-stale")
+        @test code == 0 && finished_record(out)["query"]["rows"] == 0
+        cols, _ = read_catalog(joinpath(out, "catalog.parquet"))
+        @test isempty(cols.source_id) && keys(cols) == Tuple(Symbol.(GAIA_DR3_COLUMNS))
+        # an explicit area: its margin warns and is not recorded; where is passed on
+        write(file, QBASE * "[query]\nmargin = 2.0\nwhere = \"phot_g_mean_mag < 18\"\narea = {cone = [268.6, -28.6, 1.5]}\n")
+        code, text = runq("--rerun-stale")
+        @test code == 0 && occursin("[query].margin has no effect", text)
+        rec = finished_record(out)
+        @test rec["options"]["query"] == Dict("level" => 10, "where" => "phot_g_mean_mag < 18", "area" => Dict("cone" => [268.6, -28.6, 1.5]))
+        @test isempty(rec["inputs"]) && occursin("AND (phot_g_mean_mag < 18)", queries[end]) && rec["warnings"] == ["[query].margin has no effect: [query].area is set, and the margin is around the images' footprints"]
+        @test read_catalog(joinpath(out, "catalog.parquet"))[2]["where"] == "phot_g_mean_mag < 18"
+        write(file, QBASE * "[query]\narea = {polygon = [[268.5, -28.7], [268.7, -28.7], [268.7, -28.5]]}\n")
+        code, text = runq("--rerun-stale")
+        @test code == 0 && finished_record(out)["options"]["query"]["area"]["polygon"] == [[268.5, -28.7], [268.7, -28.7], [268.7, -28.5]]
+        # what query refuses
+        for (toml, msg) in ((replace(QBASE, "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n" => ""), "the run has no reference"),
+                            (replace(QBASE, "g_max = 20.0" => "file = \"gaia.parquet\""), "that file is the catalog"),
+                            (replace(QBASE, "gaia_dr3]\ng_max = 20.0" => "catalog]\nfile = \"c.parquet\""), "[astrometry.reference.catalog] has nothing to fetch"),
+                            (replace(QBASE, "g_max" => "gmax"), "unknown key [astrometry.reference.gaia_dr3].gmax"),
+                            (QBASE * "[query]\nlevel = 13\n", "[query].level must be 0 to 12"),
+                            (QBASE * "[query]\narea = {cone = [1, 2]}\n", "[query.area].cone must be [ra, dec, radius]"),
+                            (QBASE * "[query]\narea = {cone = [1, 2, 3], polygon = [[1, 2]]}\n", "[query.area].cone and [query.area].polygon make the same choice"),
+                            (QBASE * "[query]\narea = {polygon = [[1, 2], [3, 4]]}\n", "[query].area: a polygon needs at least 3 vertices"),
+                            (QBASE * "[query]\nwhere = \" \"\n", "[query].where is empty"),
+                            (QBASE * "[images.generic]\nscience = true\n", "[images.generic].science must be"),
+                            (QBASE * "[images.generic]\nscienc = 1\n", "unknown key [images.generic].scienc"))
+            write(file, toml)
+            code, text = runq()
+            @test code == 1 && occursin(msg, text)
+        end
+        # an image whose footprint can't be read fails the unit, naming it
+        write(file, QBASE)
+        write(joinpath(dir, "data", "a.fits"), "not a FITS file")
+        code, text = runq("--rerun-stale")
+        @test code == 1 && occursin("query gaia_dr3 failed: image a ", text) && occursin("its footprint can't be read", text)
+        # check reads query's settings when the run uses it, and not otherwise
+        code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
+        @test occursin("[query]:\n  its settings: ok", text)
+        write(file, replace(QBASE, "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n" => ""))
+        code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
+        @test code == 0 && !occursin("[query]", text)
+    finally
+        CrowdPhotCLI.TAP_REQUEST[] = CrowdPhot.Sky.tap_request
+    end
+end
+
+@testset "row groups" begin
+    ids = sort([Int64(p) << 43 + k for p in (5, 6) for k in 1:7])       # level-8 pixels 5 and 6, 7 sources each
+    g = CrowdPhotCLI.gaia_row_groups(ids)
+    @test [(x.level, x.pixel, x.rows) for x in g] == [(8, 5, 1:7), (8, 6, 8:14)] && g[1].first == 5 << 43 && g[1].stop == 6 << 43
+    # a pixel over the limit is split into its children, recursively, keeping only those with sources
+    g = CrowdPhotCLI.gaia_row_groups(ids; max_rows = 3)
+    @test all(x -> length(x.rows) <= 3 || x.level == 12, g) && reduce(vcat, collect.(x.rows for x in g)) == 1:14
+    @test all(x -> all(i -> x.first <= ids[i] < x.stop, x.rows), g) && issorted([x.first for x in g])
+    @test isempty(CrowdPhotCLI.gaia_row_groups(Int64[]))
+    @test_throws "sorted by source_id" CrowdPhotCLI.gaia_row_groups(reverse(ids))
 end

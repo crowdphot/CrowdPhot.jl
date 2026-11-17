@@ -52,14 +52,17 @@ end
 pandas_attrs(meta::AbstractDict) = "{" * join(("$(_json(k)): $(_json(meta[k]))" for k in sort!(collect(keys(meta)))), ", ") * "}"
 
 """
-    write_catalog(path, columns; units = Dict(), meta = Dict())
+    write_catalog(path, columns; units = Dict(), meta = Dict(), row_groups = nothing, statistics = String[])
 
 Write the catalog `columns` (pairs `name => vector`, in order, or a NamedTuple) to the Parquet file `path`.
 `units` gives columns' units (astropy's names, such as `"pix"`, `"deg"`, `"nJy"`); `meta` the catalog's values, as
 strings.  The file's key-value metadata holds `meta`, `table_meta_yaml` and `PANDAS_ATTRS`, and astropy's
-`table::len::<column>` (each string column's width).
+`table::len::<column>` (each string column's width).  `row_groups` splits the rows into Parquet row groups, as
+consecutive ranges covering them all, in order (one group without it); `statistics` names the columns whose
+minimum and maximum each row group records.
 """
-function write_catalog(path::AbstractString, columns; units::AbstractDict = Dict{String, String}(), meta::AbstractDict = Dict{String, String}())
+function write_catalog(path::AbstractString, columns; units::AbstractDict = Dict{String, String}(), meta::AbstractDict = Dict{String, String}(),
+                       row_groups::Union{Nothing, AbstractVector{<:UnitRange}} = nothing, statistics::AbstractVector{<:AbstractString} = String[])
     cols = columns isa NamedTuple ? [String(k) => v for (k, v) in pairs(columns)] : [String(first(p)) => last(p) for p in columns]
     names = first.(cols)
     allunique(names) || cli_error("catalog $path: column names repeat")
@@ -80,8 +83,18 @@ function write_catalog(path::AbstractString, columns; units::AbstractDict = Dict
     for (n, T, c) in zip(names, types, last.(cols))
         T <: AbstractString && (kv["table::len::$n"] = string(max(1, maximum(length, c; init = 0))))
     end
+    for c in statistics
+        c in names || cli_error("catalog $path: statistics for $(repr(c)), which is not a column")
+    end
     table = NamedTuple{Tuple(Symbol.(names))}(Tuple(last.(cols)))
-    Parquet2.writefile(path, table; metadata = kv)
+    data = table
+    if row_groups !== nothing && !isempty(row_groups)
+        (first(first(row_groups)) == 1 && last(last(row_groups)) == n && all(i -> last(row_groups[i]) + 1 == first(row_groups[i + 1]), 1:(length(row_groups) - 1)) &&
+         all(!isempty, row_groups)) || cli_error("catalog $path: the row groups must be consecutive ranges covering rows 1 to $n")
+        data = Tables.partitioner(r -> map(c -> view(c, r), table), row_groups)
+    end
+    # an empty column has no minimum or maximum (Parquet2 would fail computing them)
+    Parquet2.writefile(path, data; metadata = kv, (isempty(statistics) || n == 0 ? (;) : (; compute_statistics = collect(String, statistics)))...)
     return path
 end
 

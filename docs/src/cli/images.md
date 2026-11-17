@@ -28,6 +28,11 @@ A name made only of digits is also an error, since `--image` reads digits as an 
 
 The loader is `[images].instrument`: `"roman"` (the default) or `"generic"`.
 
+A stage that needs only where the images are on the sky (`query`, and `plan`) reads each image's *footprint*: its
+size and its WCS, without its pixels. Of the loader's options, only the generic loader's `science` decides it (the
+HDU whose header holds the WCS). The footprints are implemented, for both loaders
+([`query`'s footprints](@ref cli_query_footprints)); the rest of each loader is not yet.
+
 ## [The Roman loader](@id cli_roman_loader)
 
 `instrument = "roman"` reads an L2 `_cal.asdf` file: data and errors times the pixel area map, weights `1 / err²`,
