@@ -1,0 +1,294 @@
+# The configuration: one TOML file with every option of a run (docs/src/cli/index.md, "Configuration").  Each
+# command reads the tables it uses; the top level is checked by every command, so a misspelled table is caught
+# whatever is run.
+
+"A run's configuration: the file, the folder its relative paths are taken from, and its parsed tables."
+struct Config
+    file::String
+    root::String
+    data::Dict{String, Any}
+end
+
+const RUN_KEYS = ("run_dir", "backend", "precision")
+const RUN_TABLES = ("images", "astrometry", "loop", "fit", "detector")
+# every stage's table, built or not, so that every command knows them all
+const STAGE_TABLES = ["query", "photometry.image", "register", "plan", "photometry.joint", "merge"]
+
+"""
+    load_config(path) -> Config
+
+Parse the configuration file `path` and check its top level: each key is a run-wide setting or table, or a
+stage's table.  Relative paths in the file are relative to the file's folder.
+"""
+function load_config(path::AbstractString)
+    isfile(path) || cli_error("configuration $(repr(path)) not found")
+    file = abspath(path)
+    data = try
+        TOML.parsefile(file)
+    catch err
+        err isa TOML.ParserError || rethrow()
+        cli_error("$file is not valid TOML: $(sprint(showerror, err))")
+    end
+    cfg = Config(file, dirname(file), data)
+    check_top_level(cfg)
+    return cfg
+end
+
+"`p` from the configuration as an absolute path: relative paths are relative to the configuration's folder."
+resolve_path(cfg::Config, p::AbstractString) = (q = expanduser(p); normpath(isabspath(q) ? q : joinpath(cfg.root, q)))
+
+"A key as the docs write it: `run_dir` at the top level, `[images].list` in a table."
+keyname(table::AbstractString, key::AbstractString) = isempty(table) ? String(key) : "[$table].$key"
+
+function check_top_level(cfg::Config)
+    stages = union(STAGE_TABLES, (s.table for s in values(STAGES)))
+    roots = unique(first.(split.(stages, '.')))
+    valid = join(sort!(collect(union(RUN_KEYS, RUN_TABLES, roots))), ", ")
+    for (k, v) in cfg.data
+        if k in RUN_KEYS
+            v isa AbstractDict && cli_error("$k is a setting, not a table")
+        elseif k in RUN_TABLES || k in roots
+            v isa AbstractDict || cli_error("[$k] must be a table, not $(repr(v))")
+            (k in RUN_TABLES || k in stages) && continue
+            # a folder of stages (`photometry`): only its stages' tables
+            subs = unique(split(s, '.')[2] for s in stages if startswith(s, k * "."))
+            for j in keys(v)
+                j in subs || cli_error("unknown table [$k.$j]; valid: $(join("[$k." .* sort(subs) .* "]", ", "))")
+            end
+        else
+            cli_error("unknown key $(repr(k)) at the top level of $(cfg.file); valid: $valid")
+        end
+    end
+    return nothing
+end
+
+"The table at the dotted `path` (`\"photometry.image.loop\"`), or `nothing` if the file has none."
+function subtable(cfg::Config, path::AbstractString)
+    t = cfg.data
+    parts = split(path, '.')
+    for i in eachindex(parts)
+        haskey(t, parts[i]) || return nothing
+        t = t[parts[i]]
+        t isa AbstractDict || cli_error("[$(join(parts[1:i], '.'))] must be a table, not $(repr(t))")
+    end
+    return t
+end
+
+"Unknown keys of table `t` (at `table`) are an error naming them."
+function check_keys(t, table::AbstractString, valid)
+    t === nothing && return nothing
+    bad = sort!([k for k in keys(t) if k ∉ valid])
+    isempty(bad) || cli_error("unknown key$(length(bad) > 1 ? "s" : "") $(join(keyname.(table, bad), ", ")); valid: $(join(sort(collect(valid)), ", "))")
+    return nothing
+end
+
+_kind(::Type{String}) = "a string"
+_kind(::Type{Bool}) = "true or false"
+_kind(::Type{Int}) = "an integer"
+_kind(::Type{Float64}) = "a number"
+_kind(::Type{Vector{String}}) = "an array of strings"
+_kind(::Type{Union{String, Vector{String}}}) = "a string or an array of strings"
+
+_as(::Type{String}, v) = v isa String ? v : nothing
+_as(::Type{Bool}, v) = v isa Bool ? v : nothing
+_as(::Type{Int}, v) = v isa Integer && !(v isa Bool) ? Int(v) : nothing
+_as(::Type{Float64}, v) = v isa Real && !(v isa Bool) ? Float64(v) : nothing
+_as(::Type{Vector{String}}, v) = v isa AbstractVector && all(x -> x isa String, v) ? String.(v) : nothing
+_as(::Type{Union{String, Vector{String}}}, v) = v isa String ? v : _as(Vector{String}, v)
+
+"""
+    setting(t, table, key, T; default = nothing, required = false)
+
+The value of `key` in table `t` (named `table` in messages; `t` may be `nothing`) as a `T`: `default` when it is
+missing, unless `required`, which makes a missing key an error.  A value of the wrong type is an error naming the key.
+"""
+function setting(t, table::AbstractString, key::AbstractString, ::Type{T}; default = nothing, required::Bool = false) where {T}
+    if t === nothing || !haskey(t, key)
+        required && cli_error("$(keyname(table, key)) is required")
+        return default
+    end
+    v = _as(T, t[key])
+    v === nothing && cli_error("$(keyname(table, key)) must be $(_kind(T)), not $(repr(t[key]))")
+    return v
+end
+
+"The run folder, `run_dir` (required by every stage)."
+run_dir(cfg::Config) = resolve_path(cfg, setting(cfg.data, "", "run_dir", String; required = true))
+
+"""
+    stage_setting(cfg, stage_table, key, T)
+
+A run-wide setting a stage may set its own (`backend`, `precision`): the stage table's value, else the top
+level's.  It is required one way or the other.
+"""
+function stage_setting(cfg::Config, stage_table::AbstractString, key::AbstractString, ::Type{T}) where {T}
+    v = setting(subtable(cfg, stage_table), stage_table, key, T)
+    v === nothing || return v
+    haskey(cfg.data, key) || cli_error("$key is required (at the top level, or for this stage as $(keyname(stage_table, key)))")
+    return setting(cfg.data, "", key, T)
+end
+
+"""
+    check_conflicts(t, table, groups)
+
+Each group in `groups` lists keys of table `t` that make the same choice in different ways: setting more than one of
+them is an error naming them, since which was meant can't be told.
+"""
+function check_conflicts(t, table::AbstractString, groups)
+    t === nothing && return nothing
+    for g in groups
+        set = [k for k in g if haskey(t, k)]
+        length(set) > 1 && cli_error("$(join(keyname.(table, set), " and ")) make the same choice: set one of them")
+    end
+    return nothing
+end
+
+"""
+    name_list(cfg, value, where) -> Vector{String}
+
+A list of names given as an array, or as the path of a text file with one name per line (blank lines and
+everything after a `#` ignored): the names sorted and without repeats, as a record holds them, so that reordering
+or commenting the file changes nothing.
+"""
+function name_list(cfg::Config, value, where::AbstractString)
+    names = if value isa AbstractVector
+        String[strip(x) for x in value]
+    else
+        file = resolve_path(cfg, value)
+        isfile(file) || cli_error("$where: the file $(repr(file)) is not found")
+        String[strip(first(split(l, '#'; limit = 2))) for l in eachline(file)]
+    end
+    return sort!(unique!(filter!(!isempty, names)))
+end
+
+# ---- the fitting options ----
+
+# The tables of fitting options every fitting stage starts from, and the option type each mirrors.  `[loop]` is
+# `JointLoopOptions` without its `fit`, `detector` and `psf_refine`, which have tables of their own.
+const FIT_TABLES = ("loop" => JointLoopOptions, "fit" => JointFitOptions, "detector" => JointDetector)
+const LOOP_ELSEWHERE = ("fit" => "[fit]", "detector" => "[detector]", "psf_refine" => "the stage's psf_refine table")
+
+# The keys of `[loop]` that are tables of options (each merged key by key across tables), as opposed to options
+# whose value is a table (`band_weights`, an estimator with parameters), which a stage's table replaces whole.
+# Mirrors the nested schemas of CrowdPhot.Joint's options reader.
+const NESTED_OPTIONS = Dict("loop" => ["background", "background.bkg_kws"])
+
+"""
+A key that has no effect in some mode: written in `table` (or a stage's override of it), it gives a warning
+naming why, and it is left out of the recorded options whenever `ignored(options)`, so that changing it never
+makes a unit stale.
+"""
+struct IgnoredKey
+    table::String
+    key::String
+    ignored::Function
+    why::String
+end
+# From JointDetector's docstring and its banks (`_bank` in detect.jl): `kernel_rad` sets the matched filter's box and
+# nothing else; the matched filter's aperture is that box (not `aperture_rad_fwhm`), and it computes no χ², which is
+# all `chi2_rad_fwhm` and `model_error` enter.
+const _MF = "[detector].method is \"matched_filter\""
+const IGNORED_KEYS = [
+    IgnoredKey("detector", "kernel_rad", o -> o.detector.method !== :matched_filter, "it is the matched filter's, and [detector].method is not \"matched_filter\""),
+    IgnoredKey("detector", "aperture_rad_fwhm", o -> o.detector.method === :matched_filter, "$_MF, whose aperture is its box (kernel_rad)"),
+    IgnoredKey("detector", "chi2_rad_fwhm", o -> o.detector.method === :matched_filter, "$_MF, which computes no χ²"),
+    IgnoredKey("detector", "model_error", o -> o.detector.method === :matched_filter, "$_MF, which computes no χ²"),
+]
+
+# t2's keys over t1's, recursing into the nested option tables `nested` (dotted paths relative to here).
+function _merge_options(t1, t2, nested, prefix = "")
+    out = Dict{String, Any}(t1 === nothing ? () : t1)
+    t2 === nothing && return out
+    for (k, v) in t2
+        p = isempty(prefix) ? k : "$prefix.$k"
+        out[k] = p in nested && v isa AbstractDict && get(out, k, nothing) isa AbstractDict ? _merge_options(out[k], v, nested, p) : v
+    end
+    return out
+end
+
+# Read table `t` (named `table`) as option type T, so that a bad key or value is reported in the table that has it.
+function _read_options(::Type{T}, t, table::AbstractString) where {T}
+    try
+        return read_options(T, t)
+    catch err
+        err isa ArgumentError || rethrow()
+        cli_error("[$table]: $(err.msg)")
+    end
+end
+
+"""
+    fitting_options(cfg, stage_table; psf_refine = false) -> (options, record)
+
+The fitting options of the stage whose table is `stage_table` (`""`: the run-wide ones alone): the `JointLoopOptions` from the option types'
+defaults, then the top-level `[loop]`, `[fit]` and `[detector]`, then the stage's own `[<stage>.loop]`, ... over
+single keys.  With `psf_refine`, the stage's `[<stage>.psf_refine]` table turns PSF refinement on.  `record` is the
+options as the stage records them: every one, defaults included, by table (`loop`, `fit`, `detector`, and
+`<stage>.psf_refine`, `"nothing"` when off), without the keys the chosen mode ignores (each of which, if written in
+the file, gives a warning).
+"""
+function fitting_options(cfg::Config, stage_table::AbstractString; psf_refine::Bool = false)
+    merged = Dict{String, Any}()
+    written = Dict{String, Vector{String}}()      # table name => the tables of the file that set it
+    for (name, T) in FIT_TABLES
+        top = subtable(cfg, name)
+        over = isempty(stage_table) ? nothing : subtable(cfg, "$stage_table.$name")
+        for (t, tname) in ((top, name), (over, "$stage_table.$name"))
+            t === nothing && continue
+            if name == "loop"
+                for (k, where) in LOOP_ELSEWHERE
+                    haskey(t, k) && cli_error("$(keyname(tname, k)): set these options in $where")
+                end
+            end
+            check_keys(t, tname, [string(f) for f in fieldnames(T) if !(name == "loop" && string(f) in first.(LOOP_ELSEWHERE))])
+            _read_options(T, t, tname)
+            push!(get!(written, name, String[]), tname)
+        end
+        merged[name] = _merge_options(top, over, get(NESTED_OPTIONS, name, String[]))
+    end
+    full = merged["loop"]
+    full["fit"] = merged["fit"]
+    full["detector"] = merged["detector"]
+    if psf_refine
+        pr = subtable(cfg, "$stage_table.psf_refine")
+        pr === nothing || (check_keys(pr, "$stage_table.psf_refine", string.(fieldnames(PSFRefineOptions))); _read_options(PSFRefineOptions, pr, "$stage_table.psf_refine"))
+        full["psf_refine"] = pr === nothing ? "nothing" : pr
+    end
+    options = _read_options(JointLoopOptions, full, join(("loop", "fit", "detector"), "], ["))
+    rec = options_table(options)
+    record = Dict{String, Any}("loop" => Dict{String, Any}(k => v for (k, v) in rec if k ∉ ("fit", "detector", "psf_refine")),
+                               "fit" => rec["fit"], "detector" => rec["detector"])
+    psf_refine && (record["$stage_table.psf_refine"] = rec["psf_refine"])
+    for r in IGNORED_KEYS
+        r.ignored(options) || continue
+        delete!(record[r.table], r.key)
+        for tname in get(written, r.table, String[])
+            haskey(subtable(cfg, tname), r.key) && @warn "$(keyname(tname, r.key)) has no effect: $(r.why)"
+        end
+    end
+    return options, record
+end
+
+# ---- the astrometric reference ----
+
+const REFERENCE_KINDS = ("gaia_dr3", "catalog", "mean", "image")
+
+"""
+    astrometry_reference(cfg) -> Union{Nothing, Tuple{String, Dict}}
+
+The run's astrometric reference, `(kind, table)` from `[astrometry.reference.<kind>]`, or `nothing` without one
+(every image's file WCS is then used as it is).  More than one reference is an error.  The table's keys are the
+reference's to check.
+"""
+function astrometry_reference(cfg::Config)
+    r = subtable(cfg, "astrometry.reference")
+    r === nothing && return nothing
+    bad = sort!([k for k in keys(r) if k ∉ REFERENCE_KINDS])
+    isempty(bad) || cli_error("unknown reference $(join("[astrometry.reference." .* bad .* "]", ", ")); valid: $(join(REFERENCE_KINDS, ", "))")
+    for k in keys(r)
+        r[k] isa AbstractDict || cli_error("[astrometry.reference.$k] must be a table, not $(repr(r[k]))")
+    end
+    length(r) > 1 && cli_error("$(join("[astrometry.reference." .* sort!(collect(keys(r))) .* "]", " and ")) are each a reference: set one of them")
+    isempty(r) && return nothing
+    k = only(keys(r))
+    return (k, r[k])
+end

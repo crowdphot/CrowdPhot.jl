@@ -1,60 +1,68 @@
+"""
+    CrowdPhotCLI
+
+The `crowdphot` command line: one command per stage of a CrowdPhot run, all configured by one TOML file
+(the contract: CrowdPhot's docs, "Command-Line Interface").  [`main`](@ref) is what the app runs and the tests call.
+"""
 module CrowdPhotCLI
 
 using CrowdPhot
+using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions, read_options, options_table
+import Dates
 import KernelAbstractions
-using PrecompileTools: @compile_workload
-const KA = KernelAbstractions
+using Logging: Logging, AbstractLogger, ConsoleLogger, current_logger, with_logger, @warn, @info, @error, @debug
+import Parquet2
+using PrecompileTools: @setup_workload, @compile_workload
+using Random: randstring
+using SHA: sha256
+import Tables
+import TOML
 
+include("messages.jl")
+include("config.jl")
+include("images.jl")
 include("backend.jl")
-
-KA.@kernel function axpy_kernel!(y, a, @Const(x))
-    i = KA.@index(Global)
-    @inbounds y[i] += a * x[i]
-end
-
-# Probe: resolve the backend, then run one kernel on it, timing each step.
-function probe_backend(args)
-    precision = "float32"
-    names = String[]
-    for a in args
-        startswith(a, "--precision=") ? (precision = String(split(a, "="; limit = 2)[2])) : push!(names, a)
-    end
-    isempty(names) && (names = ["gpu", "cpu"])
-    t = @elapsed d = resolve_backend(length(names) == 1 ? only(names) : names, precision)
-    println("backend: $(d.kind) ($(d.name)), $(Base.format_bytes(d.total_memory)) total, $(Base.format_bytes(d.free_memory)) free; resolved in $(round(t; digits = 2)) s")
-    T = PRECISIONS[precision]
-    t = @elapsed s = Base.invokelatest(run_axpy, d.backend, T, 2^20)
-    println("axpy of 2^20 $(T) on $(d.kind): sum $(s), $(round(t; digits = 2)) s with compilation")
-    return 0
-end
-
-function run_axpy(be, T, n)
-    x = KA.allocate(be, T, n); y = KA.allocate(be, T, n)
-    fill!(x, one(T)); fill!(y, one(T))
-    axpy_kernel!(be)(y, T(2), x; ndrange = n); KA.synchronize(be)
-    return sum(Array(y))
-end
-
-const USAGE = """
-usage: crowdphot <command> [args]
-
-commands:
-  probe-backend [names...] [--precision=float32|float64]   resolve a backend and run one kernel on it
-"""
-
-"The dispatcher: `crowdphot`'s arguments in, an exit code out. The tests call it directly."
-function main(args::Vector{String})
-    (isempty(args) || args[1] in ("-h", "--help")) && (print(USAGE); return 0)
-    cmd, rest = args[1], args[2:end]
-    cmd == "probe-backend" && return probe_backend(rest)
-    println(stderr, "crowdphot: unknown command $(repr(cmd))\n", USAGE)
-    return 2
-end
+include("outputs.jl")
+include("claims.jl")
+include("stale.jl")
+include("catalog.jl")
+include("stage.jl")
+include("commands.jl")
+include("main.jl")
 
 (@main)(args) = main(args)
 
-@compile_workload begin
-    run_axpy(KA.CPU(), Float32, 16); run_axpy(KA.CPU(), Float64, 16)
+# Claims are released on every exit: errors and interrupts by `main`'s `finally`, SIGTERM (Slurm's cancel) and
+# SIGINT by this hook, which Julia runs where it runs no `finally` blocks.
+__init__() = atexit(release_all)
+
+@setup_workload begin
+    @compile_workload begin
+        mktempdir() do dir
+            write(joinpath(dir, "images.txt"), "a.fits\nb.fits\n")
+            write(joinpath(dir, "run.toml"), """
+                run_dir = "run"
+                backend = ["cpu"]
+                precision = "float32"
+                [images]
+                list = "images.txt"
+                [loop]
+                max_iter = 3
+                [loop.background]
+                bkg_box_size = 30
+                [detector]
+                kernel_rad = 4
+                [photometry.image.fit]
+                fit_rad = 4
+                """)
+            redirect_stdout(devnull) do
+                redirect_stderr(devnull) do
+                    main(["check", joinpath(dir, "run.toml")])
+                    main(["--help"])
+                end
+            end
+        end
+    end
 end
 
 end

@@ -13,9 +13,10 @@ _toml(::Nothing) = "nothing"
 _toml(x::Symbol) = string(x)
 _toml(x::Union{Bool, Integer, AbstractFloat, AbstractString}) = x
 _toml(x::Union{Tuple, AbstractVector}) = Any[_toml(y) for y in x]
+_toml(x::UnitRange{Int}) = [first(x), last(x)]     # `PSFRefineOptions.passes`, as its first and last
 _toml(x::AbstractDict) = Dict{String, Any}(string(k) => _toml(v) for (k, v) in x)
 _toml(x::NamedTuple) = Dict{String, Any}(string(k) => _toml(v) for (k, v) in pairs(x))
-_toml(x::Union{JointLoopOptions, JointDetector, JointFitOptions}) = Dict{String, Any}(string(f) => _toml(getfield(x, f)) for f in fieldnames(typeof(x)))
+_toml(x::Union{JointLoopOptions, JointDetector, JointFitOptions, PSFRefineOptions}) = Dict{String, Any}(string(f) => _toml(getfield(x, f)) for f in fieldnames(typeof(x)))
 function _toml(x::Union{CrowdPhot.Background.AbstractBackgroundEstimator, CrowdPhot.Background.AbstractBackgroundRMSEstimator})
     E = typeof(x)
     parentmodule(E) === CrowdPhot.Background || throw(ArgumentError("a plan can name only CrowdPhot.Background's estimators, not $E"))
@@ -67,6 +68,12 @@ function _option_value(FT, v, path; strict)
     end
     v isa AbstractString && Symbol <: FT && return Symbol(v)
     v isa FT && return v
+    # a Bool is an Integer, but `true` for a count or a threshold is a mistake, not 1 (no option takes Bools in an array)
+    (v isa Bool || v isa AbstractVector && any(x -> x isa Bool, v)) && throw(ArgumentError("option $path: $(repr(v)) is not a $FT"))
+    if FT === UnitRange{Int}
+        v isa AbstractVector && length(v) == 2 && all(x -> x isa Integer && !(x isa Bool), v) && return Int(v[1]):Int(v[2])
+        throw(ArgumentError("option $path: $(repr(v)) is not a range [first, last]"))
+    end
     # to the member of FT of v's shape (TOML arrays are tuples): `convert` to a Union of more than `nothing`
     # and one type has no method, e.g. `sigma = 3` to Union{Nothing, Float64, NTuple{2, Float64}}
     w = v isa AbstractVector ? Tuple(v) : v
@@ -101,6 +108,28 @@ function _estimator(A, v, path; strict)
     schema = map(FT -> FT === Any ? Float64 : FT, _schema(E))
     return E(; _options_from(schema, Dict(k => x for (k, x) in v if k != "type"), path * "."; strict, required = strict)...)
 end
+
+"""
+    read_options(T, table; strict = false) -> T
+
+The options struct `T` (`JointLoopOptions`, `JointFitOptions`, `JointDetector` or `PSFRefineOptions`) from a
+TOML table: each key converted by its field's declared type, `"nothing"` as `nothing` where the type allows it,
+nested option structs from nested tables, Symbols from strings, a `UnitRange` from `[first, last]`, and
+background estimators by name.  An unknown key, or a value of the wrong type, throws an `ArgumentError` naming
+the key; a missing key takes `T`'s default, or with `strict` (a file that records every field) throws.  This is
+the reader plan files use, so options read from a configuration and from a plan can't differ.
+[`options_table`](@ref) writes the table back.
+"""
+read_options(::Type{T}, table::AbstractDict; strict::Bool = false) where {T <: Union{JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions}} =
+    _options_from(T, table, ""; strict)
+
+"""
+    options_table(x) -> Dict{String, Any}
+
+The options struct `x` as a TOML table that [`read_options`](@ref) reads back: every field, `nothing` as
+`"nothing"`, Symbols as strings, a `UnitRange` as `[first, last]`, background estimators by name.
+"""
+options_table(x::Union{JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions}) = _toml(x)
 
 # ---- the plan's tables ----
 

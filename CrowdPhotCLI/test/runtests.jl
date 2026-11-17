@@ -1,19 +1,523 @@
-using CrowdPhotCLI: resolve_backend, has_hardware, main
+using CrowdPhotCLI
+using CrowdPhotCLI: CLIError, UsageError, Config, load_config, resolve_path, subtable, setting, stage_setting, check_keys, check_conflicts,
+                    name_list, fitting_options, astrometry_reference, images_settings, read_images, find_image, ImageEntry,
+                    check_backend, resolve_backend, has_hardware, use_run_cache!, temp_dir, is_temp_dir, write_record, finished_record,
+                    read_output, input_hash, install!, recover_swap!, file_hash, option_changes, input_changes, try_claim, release!, judge_claim,
+                    claim_file, read_claim, Claim, ClaimSeen, write_catalog, read_catalog, Stage, Unit, register_stage!, stage_dir,
+                    run_stage, check, backends, precision_type, RECORD_VERSION
+using CrowdPhot.Joint: JointLoopOptions
+using Logging
 using Test
+import TOML
 
-@testset "resolve_backend" begin
+# Run `f` with stdout and stderr captured: (its value, what it printed).
+function capture(f)
+    mktemp() do path, io
+        r = redirect_stdout(io) do
+            redirect_stderr(f, io)
+        end
+        flush(io)
+        return r, read(path, String)
+    end
+end
+
+# A run folder with a configuration `toml` (the images list holds `images`, each made a small file).
+function scratch_run(toml::AbstractString; images = ["r01_cal.asdf", "r02_cal.asdf"])
+    dir = mktempdir()
+    mkpath(joinpath(dir, "data"))
+    for im in images
+        write(joinpath(dir, "data", im), "pixels of $im")
+    end
+    write(joinpath(dir, "images.txt"), join(images, "\n") * "\n")
+    write(joinpath(dir, "run.toml"), toml)
+    return dir, joinpath(dir, "run.toml")
+end
+
+const BASE = """
+run_dir = "run"
+backend = "cpu"
+precision = "float32"
+[images]
+list = "images.txt"
+data_dir = "data"
+"""
+
+@testset "configuration" begin
+    dir, file = scratch_run(BASE * "[loop]\nmax_iter = 20\n")
+    cfg = load_config(file)
+    @test cfg.root == dir && resolve_path(cfg, "run") == joinpath(dir, "run") && resolve_path(cfg, "/abs/x") == "/abs/x"
+    @test_throws "not found" load_config(joinpath(dir, "nope.toml"))
+    write(joinpath(dir, "bad.toml"), "run_dir = \n")
+    @test_throws "is not valid TOML" load_config(joinpath(dir, "bad.toml"))
+    write(joinpath(dir, "typo.toml"), BASE * "[regster]\n")
+    @test_throws "unknown key \"regster\" at the top level" load_config(joinpath(dir, "typo.toml"))
+    write(joinpath(dir, "typo2.toml"), BASE * "[photometry.imag]\n")
+    @test_throws "unknown table [photometry.imag]; valid: [photometry.image], [photometry.joint]" load_config(joinpath(dir, "typo2.toml"))
+    write(joinpath(dir, "notable.toml"), "loop = 3\n")
+    @test_throws "[loop] must be a table" load_config(joinpath(dir, "notable.toml"))
+    write(joinpath(dir, "nottable2.toml"), "[backend]\n")
+    @test_throws "backend is a setting, not a table" load_config(joinpath(dir, "nottable2.toml"))
+
+    t = Dict{String, Any}("a" => 1, "b" => "x", "c" => [1, 2], "d" => true, "e" => 2.5)
+    @test setting(t, "s", "a", Int) === 1 && setting(t, "s", "a", Float64) === 1.0 && setting(t, "s", "b", String) == "x"
+    @test setting(t, "s", "zz", Int; default = 7) == 7 && setting(nothing, "s", "zz", Int) === nothing
+    @test_throws "[s].zz is required" setting(t, "s", "zz", Int; required = true)
+    @test_throws "[s].b must be an integer, not \"x\"" setting(t, "s", "b", Int)
+    @test_throws "[s].d must be a number, not true" setting(t, "s", "d", Float64)
+    @test_throws "[s].c must be an array of strings" setting(t, "s", "c", Vector{String})
+    @test_throws "unknown keys [s].b, [s].c" check_keys(t, "s", ("a", "d", "e"))
+    @test_throws "[s].a and [s].b make the same choice" check_conflicts(t, "s", [("a", "b"), ("zz", "d")])
+    @test check_conflicts(t, "s", [("a", "zz")]) === nothing
+
+    # a stage's backend and precision over the run-wide ones; required one way or the other
+    dir2, file2 = scratch_run(replace(BASE, "precision = \"float32\"\n" => "") * "[photometry.image]\nprecision = \"float64\"\n")
+    cfg2 = load_config(file2)
+    @test stage_setting(cfg2, "photometry.image", "precision", String) == "float64"
+    @test stage_setting(cfg2, "photometry.image", "backend", Union{String, Vector{String}}) == "cpu"
+    @test_throws "precision is required (at the top level, or for this stage as [photometry.joint].precision)" stage_setting(cfg2, "photometry.joint", "precision", String)
+
+    # name lists: an array, or a file with comments; sorted and unique, so reordering or commenting changes nothing
+    write(joinpath(dir, "exclude.txt"), "b  # reason\n\n# a comment\na\nb\n")
+    @test name_list(cfg, "exclude.txt", "[x].exclude") == ["a", "b"] == name_list(cfg, ["b", "a", "a"], "[x].exclude")
+    @test_throws "is not found" name_list(cfg, "missing.txt", "[x].exclude")
+
+    # the astrometric reference: one table at most
+    for (toml, want) in (("", nothing), ("[astrometry.reference.gaia_dr3]\ng_max = 20.5\n", "gaia_dr3"))
+        _, f = scratch_run(BASE * toml)
+        r = astrometry_reference(load_config(f))
+        @test (r === nothing ? nothing : r[1]) == want
+    end
+    _, f = scratch_run(BASE * "[astrometry.reference.gaia_dr3]\n[astrometry.reference.catalog]\nfile = \"x.parquet\"\n")
+    @test_throws "[astrometry.reference.catalog] and [astrometry.reference.gaia_dr3] are each a reference: set one of them" astrometry_reference(load_config(f))
+    _, f = scratch_run(BASE * "[astrometry.reference.gaia_dr4]\n")
+    @test_throws "unknown reference [astrometry.reference.gaia_dr4]" astrometry_reference(load_config(f))
+end
+
+@testset "fitting options" begin
+    _, file = scratch_run(BASE * """
+        [loop]
+        max_iter = 20
+        band_weights = {F158 = 2.0, F213 = 1.0}
+        [loop.background]
+        bkg_box_size = 30
+        bkg_estimator = {type = "MMMBackground", median_factor = 3.0, mean_factor = 2.0}
+        [fit]
+        fit_rad = 4
+        [detector]
+        method = "dolphot"
+        [photometry.image.loop]
+        min_growth = 0.002
+        band_weights = {F158 = 1.0}
+        [photometry.image.loop.background.bkg_kws]
+        sigma = "nothing"
+        [photometry.image.fit]
+        fit_rad = 5
+        [photometry.image.psf_refine]
+        window = 3
+        """)
+    cfg = load_config(file)
+    o, rec = fitting_options(cfg, "photometry.image"; psf_refine = true)
+    @test o.max_iter == 20 && o.min_growth == 0.002 && o.fit.fit_rad == 5 && o.detect_sigma == JointLoopOptions().detect_sigma
+    # nested option tables merge key by key; a table-valued option (band_weights, an estimator) is replaced whole
+    @test o.background.bkg_box_size == 30 && o.background.bkg_kws.sigma === nothing && o.background.bkg_estimator isa CrowdPhotCLI.CrowdPhot.Background.MMMBackground
+    @test o.band_weights == Dict(:F158 => 1.0)
+    @test o.psf_refine.window == 3
+    @test sort!(collect(keys(rec))) == ["detector", "fit", "loop", "photometry.image.psf_refine"]
+    @test rec["loop"]["max_iter"] == 20 && !haskey(rec["loop"], "fit") && rec["fit"]["fit_rad"] == 5 && rec["photometry.image.psf_refine"]["window"] == 3
+    # the run-wide options alone; without psf_refine the stage's table isn't read
+    o2, rec2 = fitting_options(cfg, "")
+    @test o2.fit.fit_rad == 4 && o2.min_growth == JointLoopOptions().min_growth && o2.psf_refine === nothing && !haskey(rec2, "photometry.image.psf_refine")
+
+    for (toml, msg) in (("[loop]\nmax_iters = 3\n", "unknown key [loop].max_iters; valid: accept"),
+                        ("[photometry.image.fit]\nfit_rad = \"big\"\n", "[photometry.image.fit]: option fit_rad: \"big\" is not a Int"),
+                        ("[loop]\nfit = {fit_rad = 3}\n", "[loop].fit: set these options in [fit]"),
+                        ("[loop]\npsf_refine = {window = 3}\n", "[loop].psf_refine: set these options in the stage's psf_refine table"),
+                        ("[detector]\nmethod = \"psf\"\n", "[detector]: method must be :dolphot or :matched_filter"),
+                        ("[loop.background]\nbkg_box_size = \"x\"\n", "[loop]: option background.bkg_box_size"),
+                        ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"))
+        _, f = scratch_run(BASE * toml)
+        @test_throws msg fitting_options(load_config(f), "photometry.image"; psf_refine = true)
+    end
+
+    # a key the chosen mode ignores: a warning naming it and its table, written or not it is left out of the record
+    _, f = scratch_run(BASE * "[detector]\nkernel_rad = 7\n[photometry.image.detector]\nkernel_rad = 8\n")
+    o3, rec3 = @test_logs (:warn, "[detector].kernel_rad has no effect: it is the matched filter's, and [detector].method is not \"matched_filter\"") (:warn, r"\[photometry.image.detector\].kernel_rad has no effect") fitting_options(load_config(f), "photometry.image")
+    @test o3.detector.kernel_rad == 8 && !haskey(rec3["detector"], "kernel_rad")
+    _, f = scratch_run(BASE)
+    @test !haskey(fitting_options(load_config(f), "photometry.image")[2]["detector"], "kernel_rad")
+    _, f = scratch_run(BASE * "[detector]\nmethod = \"matched_filter\"\nchi2_rad_fwhm = 2.0\nkernel_rad = 4\nmodel_error = 0.1\n")
+    o4, rec4 = @test_logs (:warn, r"\[detector\].chi2_rad_fwhm has no effect: .*which computes no χ²") (:warn, r"\[detector\].model_error has no effect") fitting_options(load_config(f), "photometry.image")
+    @test rec4["detector"]["kernel_rad"] == 4 && all(k -> !haskey(rec4["detector"], k), ("chi2_rad_fwhm", "model_error", "aperture_rad_fwhm"))
+end
+
+@testset "images" begin
+    dir, file = scratch_run(BASE)
+    write(joinpath(dir, "images.txt"), "r01_cal.asdf\n# skipped\n\n/sub/r02_cal.asdf\n")
+    ims = read_images(load_config(file))
+    @test [im.name for im in ims] == ["r01_cal", "r02_cal"]
+    @test ims[2].path == joinpath(dir, "data", "sub", "r02_cal.asdf")     # a leading / is relative to data_dir
+    @test find_image(ims, "2") == 2 && find_image(ims, "r01_cal") == 1
+    @test_throws "--image 3: the run has images 1 to 2" find_image(ims, "3")
+    @test_throws "no image of that name" find_image(ims, "r03_cal")
+    @test_throws "--image needs" find_image(ims, "")
+    write(joinpath(dir, "images.txt"), "a/x.asdf\nb/x.fits\n")
+    @test_throws "image names must be unique" read_images(load_config(file))
+    write(joinpath(dir, "images.txt"), "a/0123.fits\n")
+    @test_throws "image names can't be only digits" read_images(load_config(file))
+    write(joinpath(dir, "images.txt"), "\n")
+    @test_throws "lists no images" read_images(load_config(file))
+    _, f = scratch_run(replace(BASE, "data_dir = \"data\"\n" => "instrument = \"hst\"\n"))
+    @test_throws "[images].instrument must be one of" images_settings(load_config(f))
+    _, f = scratch_run(replace(BASE, "list = \"images.txt\"\n" => ""))
+    @test_throws "[images].list is required" images_settings(load_config(f))
+end
+
+@testset "backends" begin
     @test resolve_backend("cpu", "float64").kind === :cpu
-    @test_throws "unknown backend \"tpu\"" resolve_backend("tpu", "float32")
-    @test_throws "unknown precision \"float16\"" resolve_backend("cpu", "float16")
-    @test_throws "Metal has no Float64" resolve_backend(["metal", "cpu"], "float64")
-    @test_throws "empty list" resolve_backend(String[], "float32")
-    # A vendor without hardware: strict alone, a warning in a list.
+    @test check_backend(["gpu", "cpu"], "float32") == (["gpu", "cpu"], Float32)
+    @test_throws "unknown backend \"tpu\"" check_backend("tpu", "float32")
+    @test_throws "unknown precision \"float16\"" check_backend("cpu", "float16")
+    @test_throws "Metal has no Float64" check_backend(["metal", "cpu"], "float64")
+    @test_throws "empty list" check_backend(String[], "float32")
+    # a vendor without hardware: strict alone, a warning in a list
     absent = first(k for k in ("cuda", "amdgpu", "metal") if has_hardware(Symbol(k)) === false)
     @test_throws "backend \"$absent\" is not available: no $absent hardware found" resolve_backend(absent, "float32")
     @test (@test_logs (:warn, r"not available") resolve_backend([absent, "cpu"], "float32")).kind === :cpu
+    @test_throws "none of the backends" with_logger(() -> resolve_backend([absent, absent], "float32"), NullLogger())
+    @test_throws "backend \"$absent\" is not available" resolve_backend([absent], "float32")     # a list of one is strict too
+    # PoCL's cache goes into the run unless the user set it
+    rd = mktempdir()
+    withenv("POCL_CACHE_DIR" => nothing) do
+        @test use_run_cache!(rd) == joinpath(rd, ".cache", "pocl") == ENV["POCL_CACHE_DIR"] && isdir(joinpath(rd, ".cache", "pocl"))
+    end
+    withenv("POCL_CACHE_DIR" => "/mine") do
+        @test use_run_cache!(rd) == "/mine"
+    end
 end
 
-@testset "dispatcher" begin
-    @test main(["--help"]) == 0
-    @test redirect_stderr(devnull) do; main(["nope"]); end == 2
+@testset "outputs" begin
+    root = mktempdir()
+    out = joinpath(root, "photometry", "image", "r01")
+    tmp = temp_dir(out)
+    @test is_temp_dir(tmp, out) && startswith(basename(tmp), ".r01.tmp-") && !is_temp_dir(joinpath(root, "elsewhere"), out)
+    mkpath(joinpath(tmp, "sub"))
+    write(joinpath(tmp, "catalog.parquet"), "catalog bytes")
+    write(joinpath(tmp, "sub", "psf.fits"), "psf bytes")
+    rec = write_record(tmp, Dict{String, Any}("stage" => "test", "options" => Dict{String, Any}("loop" => Dict{String, Any}("max_iter" => 3))))
+    @test rec["format_version"] == RECORD_VERSION && sort!(collect(keys(rec["outputs"]))) == ["catalog.parquet", "sub/psf.fits"]
+    @test rec["outputs"]["catalog.parquet"]["size"] == 13 && rec["outputs"]["catalog.parquet"]["sha256"] == file_hash(joinpath(tmp, "catalog.parquet"))
+    @test !isfile(joinpath(tmp, ".record.toml.partial"))
+    @test finished_record(out) === nothing                  # not in place yet
+    @test install!(tmp, out) && !ispath(tmp)
+    @test finished_record(out)["stage"] == "test" && read_output(out)["record_hash"] == input_hash(out)
+    @test input_hash(joinpath(out, "catalog.parquet")) == file_hash(joinpath(out, "catalog.parquet"))
+
+    # finished by content: a missing file, or one of another size, is unfinished; the same size but other bytes passes
+    # the skip check and fails a reader's
+    f = joinpath(out, "catalog.parquet")
+    write(f, "catalog bytez")
+    @test finished_record(out) !== nothing && finished_record(out; hashes = true) === nothing
+    @test_throws "is not a finished output" read_output(out)
+    write(f, "short")
+    @test finished_record(out) === nothing
+    write(f, "catalog bytes")
+    # an edited or truncated record is unfinished; another format version is an error
+    recfile = joinpath(out, "record.toml")
+    good = read(recfile, String)
+    write(recfile, replace(good, "\"test\"" => "\"tset\""))
+    @test finished_record(out) === nothing
+    write(recfile, good[1:(end ÷ 2)])
+    @test finished_record(out) === nothing
+    d = TOML.parse(good); d["format_version"] = 99; d["record_hash"] = CrowdPhotCLI.record_hash(d)
+    open(io -> TOML.print(io, d), recfile, "w")
+    @test_throws "has format version 99" finished_record(out)
+    write(recfile, good)
+
+    # a finished output already there that is current wins (this one is redundant); one that isn't is replaced, but only
+    # once the new one is finished
+    tmp2 = temp_dir(out); mkdir(tmp2); write(joinpath(tmp2, "catalog.parquet"), "new catalog")
+    write_record(tmp2, Dict{String, Any}("stage" => "test2"))
+    @test !install!(tmp2, out) && !ispath(tmp2) && finished_record(out)["stage"] == "test"
+    tmp3 = temp_dir(out); mkdir(tmp3); write(joinpath(tmp3, "catalog.parquet"), "new catalog")
+    write_record(tmp3, Dict{String, Any}("stage" => "test3"))
+    @test install!(tmp3, out; current = rec -> false) && finished_record(out)["stage"] == "test3"
+    @test isempty(filter(n -> startswith(n, ".r01"), readdir(dirname(out))))       # no temporary or old folder left
+    # an unfinished output (an interrupted copy) is replaced
+    rm(joinpath(out, "record.toml"))
+    tmp4 = temp_dir(out); mkdir(tmp4); write(joinpath(tmp4, "a"), "a")
+    write_record(tmp4, Dict{String, Any}("stage" => "test4"))
+    @test install!(tmp4, out) && finished_record(out)["stage"] == "test4"
+    # a finished output there that isn't current (another unit's, with other settings) is replaced
+    tmp5 = temp_dir(out); mkdir(tmp5); write(joinpath(tmp5, "a"), "b")
+    write_record(tmp5, Dict{String, Any}("stage" => "test5"))
+    @test install!(tmp5, out; current = rec -> rec["stage"] != "test4") && finished_record(out)["stage"] == "test5"
+    # ... unless the stale mode says otherwise: kept with a warning, or an error; either way this one is discarded
+    other() = (t = temp_dir(out); mkdir(t); write(joinpath(t, "a"), "c"); write_record(t, Dict{String, Any}("stage" => "other")); t)
+    t = other()
+    @test (@test_logs (:warn, r"kept the output another unit finished") install!(t, out; current = rec -> false, on_stale = :keep)) == false
+    @test !ispath(t) && finished_record(out)["stage"] == "test5"
+    t = other()
+    @test_throws "finished by another unit, with other settings" install!(t, out; current = rec -> false, on_stale = :fail)
+    @test !ispath(t) && finished_record(out)["stage"] == "test5"
+    # a move that fails puts the previous output back
+    @test_throws Exception install!(joinpath(root, "no-such-tmp"), out; current = rec -> false)
+    @test finished_record(out)["stage"] == "test5" && isempty(filter(n -> occursin(".old-", n), readdir(dirname(out))))
+    # a crash between a replacement's two moves: the finished output moved aside is put back
+    old = joinpath(dirname(out), ".r01.old-abcdefgh")
+    mv(out, old)
+    @test (@test_logs (:warn, r"put back the finished output") recover_swap!(out)) && finished_record(out)["stage"] == "test5" && !ispath(old)
+    @test !recover_swap!(out)
+    # ... also when a partial copy of the replacement is there
+    mv(out, old); mkpath(out); write(joinpath(out, "half"), "x")
+    @test (@test_logs (:warn, r"put back") recover_swap!(out)) && finished_record(out)["stage"] == "test5" && !ispath(old) && !isfile(joinpath(out, "half"))
+end
+
+@testset "stale" begin
+    old = Dict{String, Any}("loop" => Dict{String, Any}("max_iter" => 20, "background" => Dict{String, Any}("bkg_box_size" => 30)),
+                            "precision" => "float32", "x" => Dict{String, Any}("exclude" => ["a"]))
+    new = Dict{String, Any}("loop" => Dict{String, Any}("max_iter" => 30, "background" => Dict{String, Any}("bkg_box_size" => 30, "bkg_kws" => Dict{String, Any}("sigma" => 3.0))),
+                            "precision" => "float64", "x" => Dict{String, Any}("exclude" => ["a", "b"]))
+    @test option_changes(old, new) == ["[loop].background.bkg_kws.sigma: (not set) → 3.0", "[loop].max_iter: 20 → 30",
+                                       "precision: \"float32\" → \"float64\"", "[x].exclude: [\"a\"] → [\"a\", \"b\"]"]
+    @test isempty(option_changes(old, deepcopy(old)))
+    @test isempty(option_changes(Dict{String, Any}("a" => Dict{String, Any}("v" => NaN)), Dict{String, Any}("a" => Dict{String, Any}("v" => NaN))))
+    @test input_changes(Dict("a" => "1", "b" => "2"), Dict("a" => "1", "b" => "3", "c" => "4")) == ["input b: changed", "input c: new"]
+    @test input_changes(Dict("a" => "1"), Dict{String, Any}()) == ["input a: no longer read"]
+end
+
+@testset "claims" begin
+    root = mktempdir()
+    out = joinpath(root, "tiles", "abc")
+    tmp = temp_dir(out)
+    c = try_claim(out, tmp; interval = 0.4)
+    @test c isa Claim && isfile(claim_file(out)) && claim_file(out) == out * ".running"
+    info = read_claim(claim_file(out))
+    @test info["pid"] == getpid() && info["host"] == gethostname() && info["temp"] == tmp && info["counter"] == 0
+    seen = try_claim(out, temp_dir(out); interval = 0.4)
+    @test seen isa ClaimSeen && seen.info["token"] == info["token"]
+    sleep(0.6)                                     # the holder beats every interval / 4
+    @test read_claim(claim_file(out))["counter"] > seen.info["counter"]
+    @test judge_claim(seen) === :alive
+    release!(c)
+    @test !isfile(claim_file(out))
+    @test judge_claim(seen) === :gone
+    sleep(0.3)
+    @test !isfile(claim_file(out))                 # the stopped heartbeat doesn't write it back
+
+    # a dead unit's claim: the counter doesn't move; its file and its temporary folder are deleted, nothing else
+    dead_tmp = temp_dir(out); mkpath(dead_tmp); write(joinpath(dead_tmp, "partial"), "x")
+    write(claim_file(out), sprint(io -> TOML.print(io, Dict("host" => "node7", "pid" => 1, "started" => "2026-01-01T00:00:00Z", "counter" => 5,
+                                                          "interval" => 0.2, "token" => "dead", "temp" => dead_tmp))))
+    seen2 = try_claim(out, temp_dir(out); interval = 0.4)
+    @test seen2 isa ClaimSeen
+    sleep(0.25)
+    @test judge_claim(seen2) === :dead && !isfile(claim_file(out)) && !ispath(dead_tmp)
+    # a claim naming a folder that isn't one of the output's temporary folders: that folder is left alone
+    precious = joinpath(root, "precious"); mkpath(precious)
+    write(claim_file(out), sprint(io -> TOML.print(io, Dict("counter" => 1, "interval" => 0.2, "token" => "dead2", "temp" => precious))))
+    seen3 = try_claim(out, temp_dir(out))
+    @test judge_claim(seen3) === :dead && isdir(precious)
+
+    # a claim a crash left empty, or cut short, is judged by its bytes: unchanged, it is taken over
+    for junk in ("", "host = \"node")
+        write(claim_file(out), junk)
+        s4 = try_claim(out, temp_dir(out))
+        @test s4 isa ClaimSeen && s4.raw == junk && CrowdPhotCLI.seen_interval(s4, 0.1) == 0.1
+        @test judge_claim(s4) === :dead && !isfile(claim_file(out))
+    end
+
+    # a holder that was taken over stops beating and leaves the new holder's claim alone
+    c2 = try_claim(out, temp_dir(out); interval = 0.4)
+    @test c2 isa Claim
+    write(claim_file(out), sprint(io -> TOML.print(io, Dict("counter" => 0, "interval" => 0.4, "token" => "newholder", "temp" => ""))))
+    sleep(0.3)
+    @test read_claim(claim_file(out))["token"] == "newholder" && !c2.active
+    release!(c2)
+    @test read_claim(claim_file(out))["token"] == "newholder"
+    rm(claim_file(out))
+end
+
+@testset "catalogs" begin
+    dir = mktempdir()
+    p = joinpath(dir, "cat.parquet")
+    write_catalog(p, ["x" => [1.5, 2.5], "y" => Float32[3, 4], "flux_HSC-G" => [10.0, NaN], "pass_number" => Int32[1, 2], "flag" => [true, false], "name" => ["a", "b'c"]];
+                  units = Dict("x" => "pix", "y" => "pix", "flux_HSC-G" => "nJy"), meta = Dict("band" => "HSC-G", "note" => "it's \"quoted\""))
+    cols, meta = read_catalog(p)
+    @test keys(cols) == (:x, :y, Symbol("flux_HSC-G"), :pass_number, :flag, :name)
+    @test cols.x == [1.5, 2.5] && eltype(cols.y) == Float32 && isequal(cols[Symbol("flux_HSC-G")], [10.0, NaN]) && cols.pass_number == Int32[1, 2]
+    @test cols.flag == [true, false] && cols.name == ["a", "b'c"]
+    @test meta["band"] == "HSC-G" && meta["table::len::name"] == "3"
+    @test meta["PANDAS_ATTRS"] == "{\"band\": \"HSC-G\", \"note\": \"it's \\\"quoted\\\"\"}"
+    @test occursin("- {name: 'x', unit: 'pix', datatype: float64}", meta["table_meta_yaml"]) &&
+          occursin("- {name: 'name', datatype: string}", meta["table_meta_yaml"]) && occursin("- {'note': 'it''s \"quoted\"'}", meta["table_meta_yaml"])
+    @test_throws "metadata must be strings" write_catalog(joinpath(dir, "b.parquet"), ["x" => [1.0]]; meta = Dict("n" => 1))
+    @test_throws "a unit for \"z\", which is not a column" write_catalog(joinpath(dir, "b.parquet"), ["x" => [1.0]]; units = Dict("z" => "pix"))
+    @test_throws "columns of different lengths" write_catalog(joinpath(dir, "b.parquet"), ["x" => [1.0], "y" => [1.0, 2.0]])
+    @test_throws "can't hold" write_catalog(joinpath(dir, "b.parquet"), ["x" => [1 + 2im]])
+    @test_throws "is written from the other metadata" write_catalog(joinpath(dir, "b.parquet"), ["x" => [1.0]]; meta = Dict("PANDAS_ATTRS" => "{}"))
+end
+
+# A stage for the tests alone, exercising the driver: one unit per image, claimed, fitted (a backend and precision),
+# writing a catalog and a text file.
+const RUNS = Ref(0)
+register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = :image, parallel = true, fits = true,
+    settings = function (cfg)
+        t = subtable(cfg, "placeholder")
+        check_keys(t, "placeholder", ("backend", "precision", "value", "exclude", "loop", "fit", "detector"))
+        value = setting(t, "placeholder", "value", Int; default = 1)
+        exclude = name_list(cfg, setting(t, "placeholder", "exclude", Union{String, Vector{String}}; default = String[]), "[placeholder].exclude")
+        options, record = fitting_options(cfg, "placeholder")
+        record["placeholder"] = Dict{String, Any}("value" => value, "exclude" => exclude)
+        return (; value, exclude, options), record
+    end,
+    units = ctx -> [Unit(im.name, joinpath(stage_dir(ctx.run_dir, ctx.stage), im.name), k) for (k, im) in enumerate(read_images(ctx.cfg)) if im.name ∉ ctx.settings.exclude],
+    inputs = (ctx, u) -> Dict{String, Any}("image" => input_hash(only(im.path for im in read_images(ctx.cfg) if im.name == u.name))),
+    run = function (ctx, u, dir)
+        RUNS[] += 1
+        ctx.settings.value < 0 && throw(CLIError("value must not be negative"))
+        ctx.settings.value == 13 && error("an unexpected failure")
+        @warn "a warning from $(u.name)"
+        write(joinpath(dir, "value.txt"), "$(ctx.settings.value) $(precision_type(ctx))")
+        write_catalog(joinpath(dir, "catalog.parquet"), ["x" => [1.0, 2.0]]; units = Dict("x" => "pix"), meta = Dict("image" => u.name))
+        return Dict{String, Any}("pixel_origin" => 0)
+    end))
+
+@testset "a stage, end to end" begin
+    dir, file = scratch_run(BASE * "[placeholder]\nvalue = 2\n")
+    runp(args...) = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file, args...]))
+    outs = [joinpath(dir, "run", "placeholder", n) for n in ("r01_cal", "r02_cal")]
+
+    RUNS[] = 0
+    code, text = runp()
+    @test code == 0 && RUNS[] == 2 && occursin("placeholder image: 2 finished", text)
+    rec = finished_record(outs[1]; hashes = true)
+    @test rec["stage"] == "placeholder image" && rec["unit"] == "r01_cal" && rec["status"] == "finished" && rec["pixel_origin"] == 0
+    @test rec["backend"] == Dict("kind" => "cpu", "device" => Sys.cpu_info()[1].model) && rec["options"]["precision"] == "float32"
+    @test rec["options"]["placeholder"]["value"] == 2 && rec["options"]["loop"]["max_iter"] == JointLoopOptions().max_iter
+    @test rec["inputs"]["image"] == file_hash(joinpath(dir, "data", "r01_cal.asdf")) && rec["warnings"] == ["a warning from r01_cal"]
+    @test sort!(collect(keys(rec["outputs"]))) == ["catalog.parquet", "value.txt"] && rec["crowdphot_cli"] == string(pkgversion(CrowdPhotCLI))
+    @test !isfile(claim_file(outs[1])) && isdir(joinpath(dir, "run", ".cache", "pocl")) || haskey(ENV, "POCL_CACHE_DIR")
+
+    # finished units are skipped
+    code, text = runp()
+    @test code == 0 && RUNS[] == 2 && occursin("0 finished, 2 already finished", text)
+
+    # a changed option: stale, an error before any work, naming each unit and what changed
+    write(file, BASE * "[placeholder]\nvalue = 3\n[loop]\nmax_iter = 4\n")
+    code, text = runp()
+    @test code == 1 && RUNS[] == 2 && occursin("2 finished units are stale", text) && occursin("[placeholder].value: 2 → 3", text) &&
+          occursin("[loop].max_iter: 10 → 4", text) && occursin("placeholder image r02_cal:", text)
+    code, text = runp("--keep-stale")
+    @test code == 0 && RUNS[] == 2 && occursin("kept stale: placeholder image r01_cal", text)
+    # a changed input is stale too; the backend isn't (it says where a unit ran, not what it made)
+    write(joinpath(dir, "data", "r01_cal.asdf"), "reprocessed pixels")
+    write(file, replace(BASE, "backend = \"cpu\"" => "backend = [\"cpu\"]") * "[placeholder]\nvalue = 2\n")
+    code, text = runp()
+    @test code == 1 && occursin("1 finished unit is stale", text) && occursin("input image: changed", text) && !occursin("r02_cal", text)
+    code, text = runp("--rerun-stale")
+    @test code == 0 && RUNS[] == 3 && occursin("1 finished, 1 already finished", text)
+    @test finished_record(outs[1])["inputs"]["image"] == file_hash(joinpath(dir, "data", "r01_cal.asdf"))
+
+    # one unit by index or name; unit flags of other kinds are a usage error
+    write(file, BASE * "[placeholder]\nvalue = 5\n")
+    code, text = runp("--image", "2", "--rerun-stale")
+    @test code == 0 && RUNS[] == 4 && finished_record(outs[2])["options"]["placeholder"]["value"] == 5 && finished_record(outs[1])["options"]["placeholder"]["value"] == 2
+    code, text = runp("--image=r01_cal", "--rerun-stale")
+    @test code == 0 && RUNS[] == 5
+    code, text = runp("--job", "1")
+    @test code == 2 && occursin("placeholder image takes --image, not --job", text)
+    code, text = runp("--rerun-stale", "--keep-stale")
+    @test code == 2 && occursin("give one", text)
+
+    # an excluded image has no unit; its output stays (an orphan, never removed automatically)
+    write(file, BASE * "[placeholder]\nvalue = 5\nexclude = [\"r02_cal\"]\n")
+    code, text = runp("--rerun-stale")
+    @test code == 0 && isdir(outs[2]) && occursin("1 finished", text) && occursin("1 orphaned output (", text)
+    @test CrowdPhotCLI.orphans(dirname(outs[1]), [Unit("r01_cal", outs[1])]) == [(outs[2], CrowdPhotCLI.du(outs[2]))]
+    @test length(CrowdPhotCLI.orphans(dirname(outs[1]), Unit[])) == 2        # with no unit left, every output is an orphan
+    # --image k is the k-th image of the run's list, whatever the stage left out
+    code, text = runp("--image", "2")
+    @test code == 1 && occursin("--image 2: no image 2 in this run (out of range, or left out", text)
+    code, text = runp("--image", "1")
+    @test code == 0 && occursin("0 finished, 1 already finished", text)
+
+    # a failing unit: one line for an error in what the user gave, the trace for CrowdPhot's own; no output, no claim left
+    dir2, file2 = scratch_run(BASE * "[placeholder]\nvalue = -1\n")
+    code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file2]))
+    @test code == 1 && occursin("placeholder image r01_cal failed: value must not be negative", text) && occursin("2 failed", text)
+    @test !ispath(joinpath(dir2, "run", "placeholder", "r01_cal")) && isempty(filter(endswith(".running"), readdir(joinpath(dir2, "run", "placeholder"))))
+    @test isempty(filter(n -> occursin(".tmp-", n), readdir(joinpath(dir2, "run", "placeholder"))))
+    write(file2, BASE * "[placeholder]\nvalue = 13\n")
+    code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file2, "--image", "1"]))
+    @test code == 1 && occursin("an unexpected failure", text) && occursin("Stacktrace", text)
+
+    # a crash during a replacement hid a stale finished output: preflight puts it back, so the stale error comes
+    # before any work, and the unit with no output isn't computed
+    dir4, file4 = scratch_run(BASE * "[placeholder]\nvalue = 2\n")
+    @test capture(() -> CrowdPhotCLI.main(["placeholder", "image", file4]))[1] == 0
+    outs4 = [joinpath(dir4, "run", "placeholder", n) for n in ("r01_cal", "r02_cal")]
+    mv(outs4[2], joinpath(dirname(outs4[2]), ".r02_cal.old-abcdefgh")); rm(outs4[1]; recursive = true)
+    write(file4, BASE * "[placeholder]\nvalue = 3\n")
+    RUNS[] = 0
+    code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file4]))
+    @test code == 1 && RUNS[] == 0 && occursin("put back the finished output", text) && occursin("1 finished unit is stale", text) && isdir(outs4[2])
+
+    # the backend is resolved only when a unit computes: a run with nothing to compute needs none, and one that has
+    # stops with one error before any unit runs
+    absent = first(k for k in ("cuda", "amdgpu", "metal") if CrowdPhotCLI.has_hardware(Symbol(k)) === false)
+    write(file4, BASE * "[placeholder]\nvalue = 3\n")
+    @test capture(() -> CrowdPhotCLI.main(["placeholder", "image", file4, "--rerun-stale"]))[1] == 0 && RUNS[] == 2
+    write(file4, replace(BASE, "backend = \"cpu\"" => "backend = \"$absent\"") * "[placeholder]\nvalue = 3\n")
+    code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file4]))
+    @test code == 0 && RUNS[] == 2 && occursin("0 finished, 2 already finished", text) && !occursin("not available", text)
+    rm(outs4[2]; recursive = true)
+    code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file4]))
+    @test code == 1 && RUNS[] == 2 && occursin("crowdphot: error: backend \"$absent\" is not available", text) && count("is not available", text) == 1
+    @test isempty(filter(n -> endswith(n, ".running") || occursin(".tmp-", n), readdir(dirname(outs4[2]))))
+
+    # claims: a live unit's claim is left to it; a dead one's is taken over
+    dir3, file3 = scratch_run(BASE * "[placeholder]\nvalue = 2\n")
+    cfg3 = load_config(file3)
+    out3 = joinpath(dir3, "run", "placeholder", "r01_cal")
+    live = try_claim(out3, temp_dir(out3); interval = 0.4)
+    code, text = capture(() -> run_stage(CrowdPhotCLI.STAGES["placeholder image"], cfg3; claim_interval = 0.4))
+    @test code == 0 && occursin("1 finished, 1 running elsewhere", text) && finished_record(out3) === nothing
+    release!(live)
+    write(claim_file(out3), sprint(io -> TOML.print(io, Dict("host" => "node7", "pid" => 1, "counter" => 3, "interval" => 0.3, "token" => "dead", "temp" => ""))))
+    code, text = capture(() -> run_stage(CrowdPhotCLI.STAGES["placeholder image"], cfg3; claim_interval = 0.4))
+    @test code == 0 && occursin("taking it over", text) && finished_record(out3) !== nothing && !isfile(claim_file(out3))
+end
+
+@testset "commands" begin
+    dir, file = scratch_run(BASE * "[loop]\nmax_iter = 20\n[detector]\nkernel_rad = 7\n[photometry.image.loop]\nmin_growth = 0.002\n[placeholder]\nvalue = 2\n")
+    code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
+    @test code == 0 && occursin("images: 2 from", text) && occursin("[loop].max_iter: 10 → 20", text) && occursin("[loop].min_growth: 0.01 → 0.002", text)
+    @test occursin("[detector].kernel_rad has no effect", text) && occursin("[placeholder]:\n", text) && occursin("its settings: ok", text) && occursin("no problems found", text)
+    @test count("kernel_rad has no effect", text) == 1
+    write(file, BASE * "[loop]\nmax_iters = 20\n[placeholder]\nvalue = \"two\"\n[photometry.image]\nbackend = \"tpu\"\n")
+    code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
+    @test code == 1 && occursin("3 problems", text) && occursin("unknown key [loop].max_iters", text) && occursin("[placeholder].value must be an integer", text) &&
+          occursin("unknown backend \"tpu\"", text)
+    write(file, replace(BASE, "backend = \"cpu\"\n" => "", "precision = \"float32\"\n" => "precision = \"float16\"\n"))
+    code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
+    @test code == 1 && occursin("unknown precision \"float16\"", text) && occursin("backend is required (at the top level, or for this stage as [photometry.image].backend)", text)
+    write(file, BASE * "[loop]\nmax_iters = 20\n[placeholder]\nvalue = \"two\"\n[photometry.image]\nbackend = \"tpu\"\n")
+    code, text = capture(() -> CrowdPhotCLI.main(["backends", file]))
+    @test code == 1 && occursin("cpu: ", text) && occursin("gpu: ", text) && occursin("run-wide:  backend \"cpu\", precision \"float32\" → cpu", text) &&
+          occursin("[photometry.image]:  unknown backend \"tpu\"", text)
+    write(file, BASE * "[placeholder]\nbackend = [\"gpu\", \"cpu\"]\n")
+    code, text = capture(() -> CrowdPhotCLI.main(["backends", file]))
+    @test code == 0 && occursin("[placeholder]:  backend [\"gpu\", \"cpu\"], precision \"float32\" → ", text)
+    code, text = capture(() -> CrowdPhotCLI.main(["backends"]))
+    @test code == 0 && occursin("metal: ", text)
+    code, text = capture(() -> CrowdPhotCLI.main(["--help"]))
+    @test code == 0 && occursin("usage: crowdphot", text) && occursin("placeholder image", text)
+    code, text = capture(() -> CrowdPhotCLI.main(["--version"]))
+    @test code == 0 && occursin("CrowdPhot", text)
+    code, text = capture(() -> CrowdPhotCLI.main(["nope"]))
+    @test code == 2 && occursin("unknown command \"nope\"", text)
+    code, text = capture(() -> CrowdPhotCLI.main(["check"]))
+    @test code == 2 && occursin("check takes one configuration file", text)
+    code, text = capture(() -> CrowdPhotCLI.main(["check", joinpath(dir, "missing.toml")]))
+    @test code == 1 && occursin("crowdphot: error: configuration", text) && !occursin("Stacktrace", text)
 end

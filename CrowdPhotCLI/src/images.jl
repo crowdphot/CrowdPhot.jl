@@ -1,0 +1,79 @@
+# The run's images (docs/src/cli/images.md, "Images"): the `[images]` table and its list, and an image's name.
+
+"An image of the run: its name (what outputs, records and `--image` call it) and its file."
+struct ImageEntry
+    name::String
+    path::String
+end
+
+const INSTRUMENTS = ("roman", "generic")
+
+"""
+    images_settings(cfg) -> NamedTuple
+
+The `[images]` table: `list` (the list file, required), `data_dir` (`""` without one) and `instrument`.  The loader's
+own table (`[images.roman]`, `[images.generic]`) is the loader's to read.
+"""
+function images_settings(cfg::Config)
+    t = subtable(cfg, "images")
+    t === nothing && cli_error("[images] is required: the run's images")
+    check_keys(t, "images", ("list", "data_dir", "instrument", INSTRUMENTS...))
+    list = resolve_path(cfg, setting(t, "images", "list", String; required = true))
+    dd = setting(t, "images", "data_dir", String; default = "")
+    instrument = setting(t, "images", "instrument", String; default = "roman")
+    instrument in INSTRUMENTS || cli_error("[images].instrument must be one of $(join(repr.(INSTRUMENTS), ", ")), not $(repr(instrument))")
+    for k in INSTRUMENTS
+        haskey(t, k) && !(t[k] isa AbstractDict) && cli_error("[images.$k] must be a table")
+    end
+    return (; list, data_dir = isempty(dd) ? "" : resolve_path(cfg, dd), instrument)
+end
+
+"An image's name: its file name without folders or final extension."
+image_name(path::AbstractString) = first(splitext(basename(path)))
+
+"""
+    read_images(cfg) -> Vector{ImageEntry}
+
+The run's images from `[images].list`, one path per line (blank lines and lines starting with `#` skipped).  With
+`[images].data_dir` every path is relative to it (a leading `/` included); without, a relative path is relative to
+the configuration's folder.  Names must be unique, and not only digits (which `--image` reads as an index).
+"""
+function read_images(cfg::Config)
+    s = images_settings(cfg)
+    isfile(s.list) || cli_error("[images].list: the file $(repr(s.list)) is not found")
+    images = ImageEntry[]
+    for line in eachline(s.list)
+        p = strip(line)
+        (isempty(p) || startswith(p, '#')) && continue
+        path = isempty(s.data_dir) ? resolve_path(cfg, p) : normpath(joinpath(s.data_dir, lstrip(p, ['/', '\\'])))
+        push!(images, ImageEntry(image_name(path), path))
+    end
+    isempty(images) && cli_error("[images].list $(repr(s.list)) lists no images")
+    byname = Dict{String, Vector{String}}()
+    for im in images
+        push!(get!(byname, im.name, String[]), im.path)
+    end
+    dups = sort!([n for (n, ps) in byname if length(ps) > 1])
+    isempty(dups) || cli_error("image names must be unique (a name is the file name without folders or extension): " *
+                               join(("$(repr(n)) from $(join(byname[n], ", "))" for n in dups), "; "))
+    digits = [im.name for im in images if all(isdigit, im.name)]
+    isempty(digits) || cli_error("image names can't be only digits, which --image reads as an index: $(join(repr.(digits), ", "))")
+    return images
+end
+
+"""
+    find_image(images, s) -> Int
+
+The index of the image `--image s` names: a 1-based index when `s` is only digits, else a name.
+"""
+function find_image(images::AbstractVector{ImageEntry}, s::AbstractString)
+    isempty(s) && cli_error("--image needs an index or a name")
+    if all(isdigit, s)
+        k = parse(Int, s)
+        1 <= k <= length(images) || cli_error("--image $s: the run has images 1 to $(length(images))")
+        return k
+    end
+    k = findfirst(im -> im.name == s, images)
+    k === nothing && cli_error("--image $(repr(s)): no image of that name in the run's list")
+    return k
+end
