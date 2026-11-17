@@ -466,25 +466,32 @@ end
         @test_throws "a plan can name only CrowdPhot.Background's estimators" J._toml(JointLoopOptions(background = (; bkg_estimator = NotOursBackground())))
         # the public pair, as a configuration uses it; PSF refinement too, its `passes` range as [first, last]
         po = JointLoopOptions(psf_refine = PSFRefineOptions(passes = 2:5, window = 3, star_nsigma = 4.0, gauge = :derivative))
-        dp = J.TOML.parse(sprint(io -> J.TOML.print(io, options_table(po); sorted = true)))
+        dp = J.TOML.parse(sprint(io -> J.TOML.print(io, J.options_table(po); sorted = true)))
         @test dp["psf_refine"]["passes"] == [2, 5] && dp["psf_refine"]["gauge"] == "derivative" && dp["psf_refine"]["snr_max"] == Inf
-        rp = read_options(JointLoopOptions, dp; strict = true)
-        @test options_table(rp) == options_table(po) && rp.psf_refine.passes === 2:5 && rp.psf_refine.window === 3
-        @test read_options(PSFRefineOptions, Dict{String, Any}()).passes === PSFRefineOptions().passes
-        @test options_table(read_options(PSFRefineOptions, Dict{String, Any}())) == options_table(PSFRefineOptions())
-        @test_throws "option passes: [1, 2, 3] is not a range [first, last]" read_options(PSFRefineOptions, Dict{String, Any}("passes" => [1, 2, 3]))
-        @test_throws "option passes: Bool[1, 0] is not a UnitRange" read_options(PSFRefineOptions, Dict{String, Any}("passes" => [true, false]))
-        @test_throws "option max_iter: true is not a Int" read_options(JointLoopOptions, Dict{String, Any}("max_iter" => true))
-        @test_throws "option prune_snr_min: false is not a Float64" read_options(JointLoopOptions, Dict{String, Any}("prune_snr_min" => false))
-        @test read_options(JointLoopOptions, Dict{String, Any}("device_background" => false)).device_background === false
-        @test_throws "option background.bkg_kws.sigma: Bool[1, 0] is not a" read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_kws" => Dict{String, Any}("sigma" => [true, false]))))
-        @test_throws "option background.bkg_box_size: Bool[1, 0] is not a" read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_box_size" => [true, false])))
+        rp = J.read_options(JointLoopOptions, dp; strict = true)
+        @test J.options_table(rp) == J.options_table(po) && rp.psf_refine.passes === 2:5 && rp.psf_refine.window === 3
+        @test J.read_options(PSFRefineOptions, Dict{String, Any}()).passes === PSFRefineOptions().passes
+        @test J.options_table(J.read_options(PSFRefineOptions, Dict{String, Any}())) == J.options_table(PSFRefineOptions())
+        @test_throws "option passes: [1, 2, 3] is not a range [first, last]" J.read_options(PSFRefineOptions, Dict{String, Any}("passes" => [1, 2, 3]))
+        @test_throws "option passes: Bool[1, 0] is not a UnitRange" J.read_options(PSFRefineOptions, Dict{String, Any}("passes" => [true, false]))
+        @test_throws "option max_iter: true is not a Int" J.read_options(JointLoopOptions, Dict{String, Any}("max_iter" => true))
+        @test_throws "option prune_snr_min: false is not a Float64" J.read_options(JointLoopOptions, Dict{String, Any}("prune_snr_min" => false))
+        @test J.read_options(JointLoopOptions, Dict{String, Any}("device_background" => false)).device_background === false
+        @test_throws "option background.bkg_kws.sigma: Bool[1, 0] is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_kws" => Dict{String, Any}("sigma" => [true, false]))))
+        @test_throws "option background.bkg_box_size: Bool[1, 0] is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_box_size" => [true, false])))
         @test_throws "is not a" J._options_from(J._BACKGROUND_OPTIONS, (; bkg_box_size = (true, false)), "b."; strict = false)    # in memory, as from a file
-        @test check_options(JointLoopOptions()) === nothing
-        @test_throws "accept must be :nu or :snm" check_options(JointLoopOptions(accept = :typo))
-        @test_throws "gauge must be :moment or :derivative" check_options(JointLoopOptions(psf_refine = PSFRefineOptions(gauge = :typo)))
-        @test_throws "unknown option bogus" read_options(JointDetector, Dict{String, Any}("bogus" => 1))
-        @test options_table(read_options(JointLoopOptions, d2)) == options_table(J._options_from(JointLoopOptions, d2, ""; strict = false))
+        @test J.check_options(JointLoopOptions()) === nothing
+        # the configuration's view: options that are tables of options, and the table named before a bad key
+        @test J.option_subtables(JointLoopOptions) == ["background", "background.bkg_kws"] && isempty(J.option_subtables(JointFitOptions))
+        @test_throws "option [loop].background.bkg_box_size: \"x\" is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_box_size" => "x")); prefix = "[loop].")
+        @test_throws "unknown option [fit].bogus" J.read_options(JointFitOptions, Dict{String, Any}("bogus" => 1); prefix = "[fit].")
+        if VERSION >= v"1.11"
+            @test all(n -> Base.ispublic(J, n) && !Base.isexported(J, n), (:read_options, :options_table, :check_options, :option_subtables))
+        end
+        @test_throws "accept must be :nu or :snm" J.check_options(JointLoopOptions(accept = :typo))
+        @test_throws "gauge must be :moment or :derivative" J.check_options(JointLoopOptions(psf_refine = PSFRefineOptions(gauge = :typo)))
+        @test_throws "unknown option bogus" J.read_options(JointDetector, Dict{String, Any}("bogus" => 1))
+        @test J.options_table(J.read_options(JointLoopOptions, d2)) == J.options_table(J._options_from(JointLoopOptions, d2, ""; strict = false))
         # background keywords and estimator fields read by their schema: `nothing` and tuples survive, estimator
         # fields are Float64, and plan_tiles normalizes the same way, so a plan matches its file
         bo = JointLoopOptions(background = (; bkg_estimator = CrowdPhot.MMMBackground(median_factor = 3.5f0, mean_factor = 2.0f0),

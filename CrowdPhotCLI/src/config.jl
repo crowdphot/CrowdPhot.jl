@@ -168,10 +168,9 @@ end
 const FIT_TABLES = ("loop" => JointLoopOptions, "fit" => JointFitOptions, "detector" => JointDetector)
 const LOOP_ELSEWHERE = ("fit" => "[fit]", "detector" => "[detector]", "psf_refine" => "the stage's psf_refine table")
 
-# The keys of `[loop]` that are tables of options (each merged key by key across tables), as opposed to options
-# whose value is a table (`band_weights`, an estimator with parameters), which a stage's table replaces whole.
-# Mirrors the nested schemas of CrowdPhot.Joint's options reader.
-const NESTED_OPTIONS = Dict("loop" => ["background", "background.bkg_kws"])
+# The keys of each table that are tables of options (merged key by key across tables), as opposed to options whose
+# value is a table (`band_weights`, an estimator with parameters), which a stage's table replaces whole.
+const NESTED_OPTIONS = Dict(name => option_subtables(T) for (name, T) in FIT_TABLES)
 
 """
 A key that has no effect in some mode: written in `table` (or a stage's override of it), it gives a warning
@@ -206,12 +205,15 @@ function _merge_options(t1, t2, nested, prefix = "")
     return out
 end
 
-# Read table `t` (named `table`) as option type T, so that a bad key or value is reported in the table that has it.
+# Read table `t` (named `table`) as option type T, so that a bad key or value is reported in the table that has it:
+# the reader names the key after the table (`option [loop].x: ...`), and an option type's own check (JointDetector's
+# `method`, say) is given the table here.
 function _read_options(::Type{T}, t, table::AbstractString) where {T}
     try
-        return read_options(T, t)
+        return read_options(T, t; prefix = "[$table].")
     catch err
         err isa ArgumentError || rethrow()
+        (startswith(err.msg, "option [") || startswith(err.msg, "unknown option")) && cli_error(err.msg)
         cli_error("[$table]: $(err.msg)")
     end
 end
@@ -253,7 +255,7 @@ function fitting_options(cfg::Config, stage_table::AbstractString; psf_refine::B
         pr === nothing || (check_keys(pr, "$stage_table.psf_refine", string.(fieldnames(PSFRefineOptions))); _read_options(PSFRefineOptions, pr, "$stage_table.psf_refine"))
         full["psf_refine"] = pr === nothing ? "nothing" : pr
     end
-    options = _read_options(JointLoopOptions, full, join(("loop", "fit", "detector"), "], ["))
+    options = _read_options(JointLoopOptions, full, "loop")
     # the fitter's own checks of its options (an `accept` or a PSF refinement `gauge` it doesn't know), before any work
     try
         check_options(options)

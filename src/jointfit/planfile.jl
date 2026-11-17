@@ -110,18 +110,29 @@ function _estimator(A, v, path; strict)
 end
 
 """
-    read_options(T, table; strict = false) -> T
+    read_options(T, table; strict = false, prefix = "") -> T
 
 The options struct `T` (`JointLoopOptions`, `JointFitOptions`, `JointDetector` or `PSFRefineOptions`) from a
 TOML table: each key converted by its field's declared type, `"nothing"` as `nothing` where the type allows it,
 nested option structs from nested tables, Symbols from strings, a `UnitRange` from `[first, last]`, and
 background estimators by name.  An unknown key, or a value of the wrong type, throws an `ArgumentError` naming
-the key; a missing key takes `T`'s default, or with `strict` (a file that records every field) throws.  This is
-the reader plan files use, so options read from a configuration and from a plan can't differ.
-[`options_table`](@ref) writes the table back.
+the key, after `prefix` (a configuration's table, `"[loop]."`); a missing key takes `T`'s default, or with `strict`
+(a file that records every field) throws.  This is the reader plan files use, so options read from a configuration
+and from a plan can't differ.  [`options_table`](@ref) writes the table back.
 """
-read_options(::Type{T}, table::AbstractDict; strict::Bool = false) where {T <: Union{JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions}} =
-    _options_from(T, table, ""; strict)
+read_options(::Type{T}, table::AbstractDict; strict::Bool = false, prefix::AbstractString = "") where {T <: Union{JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions}} =
+    _options_from(T, table, prefix; strict)
+
+"""
+    option_subtables(T) -> Vector{String}
+
+The options of `T` that are tables of options (as dotted paths: `["background", "background.bkg_kws"]` for
+`JointLoopOptions`), as opposed to options whose value is a table (`band_weights`, an estimator with its parameters).
+A configuration that layers tables merges these key by key, and replaces the others whole.
+"""
+option_subtables(::Type{T}) where {T} = _subtables(_schema(T), "")
+_subtables(schema::NamedTuple, prefix) =
+    reduce(vcat, ([prefix * string(k); _subtables(v, prefix * string(k) * ".")] for (k, v) in pairs(schema) if v isa NamedTuple); init = String[])
 
 """
     check_options(o::JointLoopOptions)

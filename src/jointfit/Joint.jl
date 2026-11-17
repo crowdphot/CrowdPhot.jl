@@ -28,8 +28,13 @@ using ..Background: MeanBackground, MedianBackground, SExtractorBackground, MMMB
 
 export TanGrid, world_to_grid, grid_to_world, oversample, fits_wcs, PolyMap, JointImage, JointScene
 export JointDetector, JointFitOptions, JointLoopOptions, PSFRefineOptions, fit_joint_multipass, fit_joint_tiled, plan_tiles, coadd
-export ImageFootprint, fit_tile, merge_tiles, write_plan, read_plan, read_job, read_options, options_table, check_options
+export ImageFootprint, fit_tile, merge_tiles, write_plan, read_plan, read_job
 export NeighborList, pairs_within, cross_pairs, nearest_within
+# Public but not exported (Julia 1.11+; on 1.10 they are simply internal): the options reader and writer, for the
+# command line (CrowdPhotCLI), which may use only public API since it can be installed with a later CrowdPhot.
+@static if VERSION >= v"1.11.0-DEV.469"
+    eval(Expr(:public, :read_options, :options_table, :check_options, :option_subtables))
+end
 
 include("frame.jl")
 include("polymap.jl")

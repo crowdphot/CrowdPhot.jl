@@ -129,11 +129,11 @@ end
     @test o2.fit.fit_rad == 4 && o2.min_growth == JointLoopOptions().min_growth && o2.psf_refine === nothing && !haskey(rec2, "photometry.image.psf_refine")
 
     for (toml, msg) in (("[loop]\nmax_iters = 3\n", "unknown key [loop].max_iters; valid: accept"),
-                        ("[photometry.image.fit]\nfit_rad = \"big\"\n", "[photometry.image.fit]: option fit_rad: \"big\" is not a Int"),
+                        ("[photometry.image.fit]\nfit_rad = \"big\"\n", "option [photometry.image.fit].fit_rad: \"big\" is not a Int"),
                         ("[loop]\nfit = {fit_rad = 3}\n", "[loop].fit: set these options in [fit]"),
                         ("[loop]\npsf_refine = {window = 3}\n", "[loop].psf_refine: set these options in the stage's psf_refine table"),
                         ("[detector]\nmethod = \"psf\"\n", "[detector]: method must be :dolphot or :matched_filter"),
-                        ("[loop.background]\nbkg_box_size = \"x\"\n", "[loop]: option background.bkg_box_size"),
+                        ("[loop.background]\nbkg_box_size = \"x\"\n", "option [loop].background.bkg_box_size"),
                         ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"),
                         ("[loop]\naccept = \"typo\"\n", "the fitting options of [photometry.image]: accept must be :nu or :snm"),
                         ("[photometry.image.psf_refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment or :derivative"))
