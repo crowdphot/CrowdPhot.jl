@@ -62,6 +62,46 @@ jobs:
         with:
           files: lcov.info
           fail_ci_if_error: false
+  cli:
+    # The command line, CrowdPhotCLI: a package of the repository's workspace, so CrowdPhot is this checkout's.
+    name: CrowdPhotCLI - Julia ${{ matrix.version }} - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions: # needed to allow julia-actions/cache to proactively delete old caches that it has created
+      actions: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1.12'   # CrowdPhotCLI's floor (a Pkg app needs it); 'min' would read CrowdPhot's 1.10
+          - '1'
+        os:
+          - ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+        with:
+          project: CrowdPhotCLI
+      - uses: julia-actions/julia-runtest@v1
+        with:
+          project: CrowdPhotCLI
+      - uses: julia-actions/julia-processcoverage@v1
+        with:
+          directories: CrowdPhotCLI/src
+      - uses: codecov/codecov-action@v7
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        with:
+          files: lcov.info
+          flags: crowdphotcli
+          fail_ci_if_error: false
   aqua:
     name: Aqua tests
     runs-on: ubuntu-latest
