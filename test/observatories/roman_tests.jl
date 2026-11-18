@@ -460,6 +460,26 @@ end
         @test l2m.jy_per_unit ≈ 0.5e6 * 2.0e-13 && l2m.data == masked(permutedims(data) .* permutedims(data))
         @test all(l2m.to_sky(2.0, 2.5) .≈ (268.5, -28.6))        # CRPIX (1-based x, y) is CRVAL
         @test load_l2(pathm).jy_per_unit === nothing              # it holds only for data times the area map
+        # area = :wcs: each pixel's solid angle from the GWCS, over the nominal pixel area
+        A = permutedims(GWCS.pixel_area(GWCS.parse_fits_wcs(h), 1:nx, 1:ny; origin = 1)) ./ 2.0e-13
+        l2w = load_l2(pathm; area = :wcs)
+        @test l2w.data ≈ masked(permutedims(data) .* A) && l2w.err ≈ permutedims(err) .* A && l2w.jy_per_unit ≈ 0.5e6 * 2.0e-13
+        @test all(A .≈ (deg2rad(3e-5))^2 / 2.0e-13)               # a TAN this small: the same area everywhere, to rounding
+        @test_throws "has no GWCS" load_l2(path; area = :wcs)
+        @test_throws "area must be nothing, a path, a matrix or :wcs" load_l2(path; area = :gwcs)
+        ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => merge(meta, OrderedDict("photometry" => OrderedDict("conversion_megajanskys" => 0.5)))))))
+        @test_throws "no meta.photometry.pixel_area" load_l2(pathm; area = :wcs)
+        ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => merge(meta, OrderedDict("photometry" => OrderedDict("conversion_megajanskys" => 0.5, "pixel_area" => Inf)))))))
+        @test_throws "no meta.photometry.pixel_area" load_l2(pathm; area = :wcs)          # not a usable one
+        ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => meta))))
+        # a CRDS area file relative to another nominal pixel area than the L2's: a warning naming both
+        area_other = joinpath(dir, "area_other.asdf")
+        ASDF.save(area_other, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("photometry" => OrderedDict("pixelarea_steradians" => 2.1e-13)),
+                                                                 "data" => nd(ones(Float32, nx, ny), "float32"))))
+        @test_logs (:warn, r"nominal pixel area of 2.1e-13 sr, but .* 2.0e-13 sr .* come out 0.95238 times") load_l2(pathm; area = area_other)
+        ASDF.save(area_other, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("photometry" => OrderedDict("pixelarea_steradians" => 2.00001e-13)),
+                                                                 "data" => nd(ones(Float32, nx, ny), "float32"))))
+        @test_logs load_l2(pathm; area = area_other)                # within 1e-4: no warning
         # start times: a space for the T and any number of fractional digits; an offset or other text is an error
         with_time(t) = (ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => merge(meta, OrderedDict("exposure" => OrderedDict("start_time" => t))))))); load_l2(pathm).start_time)
         @test with_time("2026-09-29 19:58:33.1") == DateTime(2026, 9, 29, 19, 58, 33, 100)

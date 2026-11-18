@@ -28,8 +28,13 @@ l2.band, l2.detector, l2.start_time, l2.to_sky      # from the file's metadata a
 A pixel is unusable where its DQ flags are set (`dq`), or its data or error is
 not finite, or its error is not positive: its weight is 0 and its data 0, so it
 stays finite. `weight` is what the fitters take. The area map can be given as
-the path of its CRDS reference file or as a matrix; with it, `data` and `err`
-are multiplied by it (`err` only with `scale_err = true`, the default) and
+the path of its CRDS reference file, as a matrix, or as `:wcs`, computed from
+the file's GWCS (each pixel's solid angle over the nominal pixel area
+`meta.photometry.pixel_area`), which needs no reference file. On a 1054
+commissioning file the two agree to 0.034%, uniformly, and in shape to 2 × 10⁻⁵.
+A CRDS map is relative to a nominal pixel area of its own, and `load_l2` warns
+when that differs from the file's, since the calibration assumes they agree.
+With it, `data` and `err` are multiplied by it (`err` only with `scale_err = true`, the default) and
 `jy_per_unit` converts the data to janskys. `band`, `detector`, `start_time`
 (a `DateTime`) and `to_sky` (the GWCS, as in [`load_footprint`](@ref)) are read
 from the file's `meta`, which is returned whole as well.
