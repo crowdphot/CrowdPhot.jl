@@ -282,8 +282,7 @@ function _cutouts(images, t)
     cuts = map(keep) do k
         c = t.cutouts[k]; im = _parent(images, c)
         r0, c0 = first(c.rows) - 1, first(c.cols) - 1
-        sky = let f = im.to_sky; (i, j) -> f(i + r0, j + c0); end
-        JointImage(im.data[c.rows, c.cols], ws[k], im.psf, sky; im.band, im.flux_scale, psf_offset = im.psf_offset .+ (r0, c0))
+        JointImage(im.data[c.rows, c.cols], ws[k], im.psf, im.to_sky; im.band, im.flux_scale, origin = im.origin .+ (r0, c0))
     end
     return cuts, [t.cutouts[k].image for k in keep]
 end

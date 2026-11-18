@@ -24,7 +24,7 @@ function two_image_scene(; gridded = false, model_rad = :auto, os = 4)
         [GriddedPSFModel([gauss_node(f; os), gauss_node(f + 0.2; os), gauss_node(f + 0.1; os), gauss_node(f + 0.4; os)], [0.0, 0.0, 80.0, 80.0], [0.0, 80.0, 0.0, 80.0]) for f in (2.0, 2.6)] :
         [CircularGaussianPRF(y = 0, x = 0, fwhm = f, flux = 1, bkg = 0) for f in (2.0, 2.6)]
     imgs = [JointImage(zeros(dims[1]), ones(dims[1]), psfs[1], affine_sky(frame, 0.0, [25.0, 28.0]); band = :A, flux_scale = 1.0),
-            JointImage(zeros(dims[2]), ones(dims[2]), psfs[2], affine_sky(frame, 30.0, [30.0, 20.0]); band = :B, flux_scale = 2.0, psf_offset = (5, -3))]
+            JointImage(zeros(dims[2]), ones(dims[2]), psfs[2], affine_sky(frame, 30.0, [30.0, 20.0]); band = :B, flux_scale = 2.0, origin = (5, -3))]
     sc = JointScene(imgs, frame)
     rng = StableRNG(5); N = 25
     θ = vcat(rand(rng, 2, N) .* 50 .+ 35, exp.(randn(rng, 2, N) .+ 6))
@@ -101,7 +101,7 @@ end
         for e in 1:2, (Y, X) in ((10.3, 20.7), (35.5, 31.25), (-2.2, 50.1))
             host = s.psfs[e]
             ctx = J.psf_context(d.psf, e, Y, X)
-            off = s.imgs[e].psf_offset
+            off = s.imgs[e].origin
             m = gridded ? CrowdPhot.ConstructionBase.setproperties(host, (; y = Y + off[1], x = X + off[2], flux = 1.0, bkg = 0.0)) :
                 CircularGaussianPRF(y = Y, x = X, fwhm = host.fwhm, flux = 1, bkg = 0)
             for i in round(Int, Y) .+ (-3:3), j in round(Int, X) .+ (-3:3)
@@ -141,7 +141,7 @@ end
         model = zeros(length(s.sc.data))
         J.render!(model, s.sc, s.θ, fp)
         for e in 1:2
-            ref = zeros(s.sc.dims[e]); off = s.imgs[e].psf_offset
+            ref = zeros(s.sc.dims[e]); off = s.imgs[e].origin
             for k in axes(s.θ, 2)
                 y, x, _ = s.sc.maps[e](s.θ[1, k], s.θ[2, k])
                 a, b = round(Int, y), round(Int, x)
@@ -416,7 +416,7 @@ end
 @testset "joint detection" begin
     s = two_image_scene()
     rng = StableRNG(21)
-    psfs = [im.psf for im in s.imgs]; offs = [im.psf_offset for im in s.imgs]
+    psfs = [im.psf for im in s.imgs]; offs = [im.origin for im in s.imgs]
     det = JointDetector(detection_oversampling = 2)
     jd = J.JointDetection(s.sc, psfs, offs, det)
     # Pure noise with unit inverse variance: ν is N(0, 1) under the null.
@@ -468,7 +468,7 @@ end
     # center it would see no image, and the peak would be NaN; offsets off these small images are)
     imgs = [JointImage(zeros(40, 40), ones(40, 40), s.psfs[1], affine_sky(s.frame, 0.0, t); band = :A) for t in ([5.0, 5.0], [10.0, 10.0])]
     sc = JointScene(imgs, s.frame)
-    tm = J.wing_template(J.JointDetection(sc, [im.psf for im in imgs], [im.psf_offset for im in imgs], det), sc, ones(2))
+    tm = J.wing_template(J.JointDetection(sc, [im.psf for im in imgs], [im.origin for im in imgs], det), sc, ones(2))
     @test tm.W[tm.h + 1, tm.h + 1] ≈ 1
     # a NaN template offset predicts nothing instead of gating the fainter peak
     W = fill(NaN, 5, 5); W[3, 3] = 1.0; W[3, 5] = 0.1
@@ -486,17 +486,17 @@ end
     gp(; fwhm = 2.0, kw...) = CircularGaussianPRF(; y = 0, x = 0, fwhm, flux = 1, bkg = 0, kw...)
     @test J._same_content(J.unit_psf(gp(y = 5, x = 3, flux = 9, bkg = 1), 0, 0), J.unit_psf(gp(), 0, 0))
     @test !J._same_content(gp(), gp(fwhm = 2.0 + 1e-12))
-    # (psf, dims, psf_offset): images 1 and 2 share; 3-6 each differ from 1 in one input
+    # (psf, dims, origin): images 1 and 2 share; 3-6 each differ from 1 in one input
     spec = [(A, (60, 64), (0, 0)), (deepcopy(A), (60, 64), (0, 0)), (A, (60, 64), (5, -3)), (A2, (60, 64), (0, 0)), (g(2.6), (60, 64), (0, 0)), (A, (64, 60), (0, 0))]
-    imgs = [JointImage(zeros(d), ones(d), p, affine_sky(frame, 0.0, [30.0, 30.0]); band = :A, flux_scale = 1.0, psf_offset = o) for (p, d, o) in spec]
+    imgs = [JointImage(zeros(d), ones(d), p, affine_sky(frame, 0.0, [30.0, 30.0]); band = :A, flux_scale = 1.0, origin = o) for (p, d, o) in spec]
     nr = 2; det = JointDetector(psf_regions = nr)
-    bk = J.DeviceBanks(JointScene(imgs, frame), [im.psf for im in imgs], [im.psf_offset for im in imgs], det)
+    bk = J.DeviceBanks(JointScene(imgs, frame), [im.psf for im in imgs], [im.origin for im in imgs], det)
     @test length(bk.h) == 5 * nr^2
     @test bk.reg[1, 1] == bk.reg[1, 2] && allunique(bk.reg[1, 2:6])
     # every region of every image reads exactly the bank _bank builds for it
     for (e, im) in enumerate(imgs), j in 1:nr, i in 1:nr
         (ny, nx) = size(im.data); sy, sx = cld(ny, nr), cld(nx, nr)
-        b = J._bank(im.psf, det, min((i - 0.5) * sy + 0.5, ny) + im.psf_offset[1], min((j - 0.5) * sx + 0.5, nx) + im.psf_offset[2])
+        b = J._bank(im.psf, det, min((i - 0.5) * sy + 0.5, ny) + im.origin[1], min((j - 0.5) * sx + 0.5, nx) + im.origin[2])
         kb = J.bank_index(bk, e, (i - 1) * sy + 1, (j - 1) * sx + 1); r = bk.off[kb] .+ (1:length(b.P))
         @test bk.h[kb] == b.h && bk.P[r] == vec(b.P) && bk.c[r] == vec(b.c) && bk.cχ[r] == vec(b.cχ)
     end
@@ -547,7 +547,7 @@ end
 
 @testset "image_terms matches the two-pass reference" begin
     s = two_image_scene()
-    psfs = [im.psf for im in s.imgs]; offs = [im.psf_offset for im in s.imgs]
+    psfs = [im.psf for im in s.imgs]; offs = [im.origin for im in s.imgs]
     rng = StableRNG(17); n = length(s.sc.data)
     # a 1e4 pedestal, noise, and masked pixels whose data are NaN
     data = 1e4 .+ 30 .* randn(rng, n); iv = rand(rng, n) .+ 0.5
@@ -777,7 +777,7 @@ end
     J.render!(s.sc.data, s.sc, s.θ, J.footprint(s.sc, s.θ, s.rt))
     imgs = map(enumerate(s.imgs)) do (e, im)
         JointImage(J.image_view(s.sc, s.sc.data, e) .+ 30 .+ sqrt(30) .* randn(rng, s.sc.dims[e]), fill(1 / 30, s.sc.dims[e]), im.psf, im.to_sky;
-                   band = im.band, flux_scale = im.flux_scale, psf_offset = im.psf_offset)
+                   band = im.band, flux_scale = im.flux_scale, origin = im.origin)
     end
     a = fit_joint_multipass(imgs, s.frame; options = JointLoopOptions(device_background = true)).catalog
     b = fit_joint_multipass(imgs, s.frame; options = JointLoopOptions(device_background = false)).catalog
@@ -799,7 +799,7 @@ end
     s = two_image_scene()
     rng = StableRNG(53)
     J.render!(s.sc.data, s.sc, s.θ, J.footprint(s.sc, s.θ, s.rt))
-    with(im; data = im.data, weight = im.weight) = JointImage(data, weight, im.psf, im.to_sky; band = im.band, flux_scale = im.flux_scale, psf_offset = im.psf_offset)
+    with(im; data = im.data, weight = im.weight) = JointImage(data, weight, im.psf, im.to_sky; band = im.band, flux_scale = im.flux_scale, origin = im.origin)
     set(a, k, v) = (b = copy(a); b[k] = v; b)
     imgs = [with(im; data = J.image_view(s.sc, s.sc.data, e) .+ 30 .+ sqrt(30) .* randn(rng, s.sc.dims[e]), weight = fill(1 / 30, s.sc.dims[e]))
             for (e, im) in enumerate(s.imgs)]
@@ -827,7 +827,7 @@ end
     rng = StableRNG(54)
     # sky noise only: nothing to fit, so the model stays blank and every later pass would repeat the first
     blank = [JointImage(30 .+ sqrt(30) .* randn(rng, s.sc.dims[e]), fill(1 / 30, s.sc.dims[e]), im.psf, im.to_sky; band = im.band,
-                        flux_scale = im.flux_scale, psf_offset = im.psf_offset) for (e, im) in enumerate(s.imgs)]
+                        flux_scale = im.flux_scale, origin = im.origin) for (e, im) in enumerate(s.imgs)]
     R = fit_joint_multipass(blank, s.frame; options = JointLoopOptions(max_iter = 5), products = (:residual,))
     @test isempty(R.catalog) && R.converged && length(R.history) == 1 && R.history[1].n_new == 0
     @test all(r -> all(isfinite, r), R.products.residual)
@@ -839,7 +839,7 @@ end
     J.render!(s.sc.data, s.sc, s.θ, J.footprint(s.sc, s.θ, s.rt))
     imgs = map(enumerate(s.imgs)) do (e, im)
         JointImage(J.image_view(s.sc, s.sc.data, e) .+ 30 .+ sqrt(30) .* randn(rng, s.sc.dims[e]), fill(1 / 30, s.sc.dims[e]), im.psf, im.to_sky;
-                   band = im.band, flux_scale = im.flux_scale, psf_offset = im.psf_offset)
+                   band = im.band, flux_scale = im.flux_scale, origin = im.origin)
     end
     names = (:background, :rms, :model, :residual, :nu, :snm, :chi2, :nu_residual, :snm_residual, :chi2_residual, :nimg)
     # in Float64, so the products can be checked against recomputation exactly
@@ -860,7 +860,7 @@ end
     flat(x) = reduce(vcat, vec.(x))
     @test flat(p.model) ≈ m rtol = 1e-12
     # the maps are joint_maps of data - background and of the residual, with the loop's 1 / rms² weights
-    jd = J.JointDetection(sc, psfs, [im.psf_offset for im in imgs], JointDetector())
+    jd = J.JointDetection(sc, psfs, [im.origin for im in imgs], JointDetector())
     iv = ifelse.(flat([im.weight for im in imgs]) .> 0, 1 ./ flat(p.rms) .^ 2, 0.0)
     md = J.joint_maps(jd, sc, flat([im.data for im in imgs]) .- flat(p.background), iv)
     mr = J.joint_maps(jd, sc, flat(p.residual), iv)

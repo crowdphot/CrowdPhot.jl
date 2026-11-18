@@ -37,4 +37,5 @@ import CrowdPhot
 @safetestset "Joint tiling" include("jointfit/tiling_tests.jl")
 @safetestset "Joint neighbor lists" include("jointfit/neighbors_tests.jl")
 @safetestset "Joint PSF refinement" include("jointfit/psfrefine_tests.jl")
+@safetestset "Joint cutouts" include("jointfit/cutout_tests.jl")
 @safetestset "Doctests" include("doctests.jl")

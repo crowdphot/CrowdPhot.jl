@@ -1,7 +1,7 @@
 """
-    JointImage(data, weight, psf, to_sky; band, flux_scale = 1, psf_offset = (0, 0))
+    JointImage(data, weight, psf, to_sky; band, flux_scale = 1, origin = (0, 0))
 
-One exposure (or detector cutout) of a joint fit, on the host.
+One exposure (or a window of one, a cutout) of a joint fit, on the host.
 
 - `data`: the image (background is estimated and subtracted per pass).
 - `weight`: the full per-pixel inverse variance, which must include the sources' Poisson
@@ -9,14 +9,16 @@ One exposure (or detector cutout) of a joint fit, on the host.
   array); `0` masks a pixel, as do a non-finite weight or datum.  The fit's χ² and the coadd's outlier test rely on it.
 - `psf`: unit-flux PRF in this image's pixel frame (`CircularGaussianPRF`, `ImagePSF`, or
   `GriddedPSFModel` of `ImagePSF` nodes).
-- `to_sky(y, x) -> (ra, dec)`: degrees, for 1-based pixel centers; the only thing needed from
-  the WCS (see [`PolyMap`](@ref)).
+- `to_sky(y, x) -> (ra, dec)`: degrees, for 1-based pixel centers of the parent image (see `origin`); the
+  only thing needed from the WCS (see [`PolyMap`](@ref)).
 - `band`: filter identifier; images sharing it share one flux per source.
 - `flux_scale`: data units per unit of the band's common flux (exposure time, zero point, ...),
   so a source's model in this image is `flux_scale` times its band flux; `1` when the images of a
   band are already in common units.  Not a detector gain: no noise model uses it.
-- `psf_offset`: added to pixel positions for the PSF's spatial (node) lookup, for cutouts of a
-  larger detector.
+- `origin = (r0, c0)`: where `data` lies in its parent image: its pixel `(i, j)` is the parent's
+  `(i + r0, j + c0)`.  `to_sky` and `psf` are the parent's, in the parent's pixels; only `data` and
+  `weight` are the window.  The fit shifts them itself, and reports positions in the parent's pixels
+  (the result's `maps`).  `(0, 0)` for a whole image.
 """
 struct JointImage{M <: AbstractMatrix, W <: AbstractMatrix, P, F}
     data::M
@@ -25,13 +27,21 @@ struct JointImage{M <: AbstractMatrix, W <: AbstractMatrix, P, F}
     to_sky::F
     band::Symbol
     flux_scale::Float64
-    psf_offset::NTuple{2, Float64}
+    origin::NTuple{2, Int}
 end
 
-function JointImage(data::AbstractMatrix, weight::AbstractMatrix, psf, to_sky; band, flux_scale::Real = 1, psf_offset = (0, 0))
+function JointImage(data::AbstractMatrix, weight::AbstractMatrix, psf, to_sky; band, flux_scale::Real = 1, origin = (0, 0))
     size(data) == size(weight) || throw(DimensionMismatch("`data` and `weight` sizes differ: $(size(data)) vs $(size(weight))"))
     flux_scale > 0 || throw(ArgumentError("`flux_scale` must be positive"))
-    return JointImage(data, weight, psf, to_sky, Symbol(band), Float64(flux_scale), Float64.(Tuple(psf_offset)))
+    (length(origin) == 2 && all(o -> o isa Integer, origin)) || throw(ArgumentError("`origin` must be two integers (rows, columns), got $(repr(origin))"))
+    return JointImage(data, weight, psf, to_sky, Symbol(band), Float64(flux_scale), NTuple{2, Int}(Tuple(origin)))
+end
+
+# The image's map from its own (window) pixels to the sky: the parent's `to_sky`, shifted by the origin.
+function _window_sky(im::JointImage)
+    im.origin == (0, 0) && return im.to_sky
+    f = im.to_sky; r0, c0 = im.origin
+    return (i, j) -> f(i + r0, j + c0)
 end
 
 """
@@ -39,7 +49,8 @@ end
     ImageFootprint(im::JointImage, name)
 
 What planning a tiled fit needs of an image, without its pixels or PSF: its size `dims = (ny, nx)`,
-`to_sky(y, x) -> (ra, dec)` as a `JointImage`'s, its `band`, and the `name` a plan refers to it by.
+`to_sky(y, x) -> (ra, dec)` on its own pixels, its `band`, and the `name` a plan refers to it by.  Of a
+`JointImage` that is a window (an `origin`), the window's footprint, through its parent's `to_sky` shifted.
 """
 struct ImageFootprint{F}
     dims::NTuple{2, Int}
@@ -52,7 +63,7 @@ function ImageFootprint(dims, to_sky; band, name)
     all(>(0), dims) || throw(ArgumentError("image dims must be positive, got $dims"))
     return ImageFootprint(NTuple{2, Int}(dims), to_sky, Symbol(band), String(name))
 end
-ImageFootprint(im::JointImage, name) = ImageFootprint(size(im.data), im.to_sky; im.band, name)
+ImageFootprint(im::JointImage, name) = ImageFootprint(size(im.data), _window_sky(im); im.band, name)
 
 # The footprints of `JointImage`s, named by their index.
 _footprints(images) = [ImageFootprint(im, string(e)) for (e, im) in enumerate(images)]
@@ -108,7 +119,7 @@ Base.eltype(::JointScene{T}) where {T} = T
 function JointScene(images::AbstractVector{<:JointImage}, frame::TanGrid; backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64,
         degree::Integer = 5, max_degree::Integer = 9, margin::Real = 40, tol::Real = 1e-4)
     g = _image_geometry(images, frame, backend, T; degree, max_degree, margin, tol)
-    psf = device_psf(backend, T, [im.psf for im in images], [im.psf_offset for im in images])
+    psf = device_psf(backend, T, [im.psf for im in images], [Float64.(im.origin) for im in images])
     dev = DeviceImages(g.dev.ip, g.dev.cy, g.dev.cx, g.dev.dims, g.dev.band, g.dev.degree, psf)
     data = _flat(backend, T, im -> im.data, images); weight = _flat(backend, T, im -> im.weight, images)
     launch!(clean_kernel!, backend, length(data), data, weight)
@@ -155,7 +166,7 @@ function _image_geometry(images, frame::TanGrid, backend, ::Type{T}; degree, max
     offsets[end] < typemax(Int32) || throw(ArgumentError("more than typemax(Int32) pixels in total"))
     maps = Vector{PolyMap}(undef, E)
     Threads.@threads for e in 1:E
-        maps[e] = PolyMap(images[e].to_sky, dims[e], frame; degree, max_degree, margin, tol)
+        maps[e] = PolyMap(_window_sky(images[e]), dims[e], frame; degree, max_degree, margin, tol)
     end
     ip = Matrix{T}(undef, N_IP, E)
     for (e, m) in enumerate(maps)
@@ -167,7 +178,7 @@ function _image_geometry(images, frame::TanGrid, backend, ::Type{T}; degree, max
     band = Int32[findfirst(==(im.band), bands) for im in images]
     dev = DeviceImages(to_device(backend, T, ip), to_device(backend, T, cy), to_device(backend, T, cx), to_device(backend, dm),
                        to_device(backend, band), Int32(D), nothing)
-    footprints = [_footprint(im.to_sky, d, frame) for (im, d) in zip(images, dims)]
+    footprints = [_footprint(_window_sky(im), d, frame) for (im, d) in zip(images, dims)]
     return (; bands, dims, offsets, maps, footprints, dev)
 end
 

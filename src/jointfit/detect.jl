@@ -92,7 +92,7 @@ Stamp banks of every image on the device, each at its own size.  Bank `k` (half-
 `c`, `cχ` (UInt8 aperture weights, `w = c / 255`) starting after element `off[k]`
 (`bank_entry`).  Image `e` uses bank `base[e] + region` of its `nr x nr` regions of `(sy, sx)`
 pixels (`reg` is `(4, E)` Int32: base, nr, sy, sx).  Images with identical bank inputs (dims,
-`psf_offset` and unit PSF, e.g. dithers of one detector and filter) share a base, so their
+`origin` and unit PSF, e.g. dithers of one detector and filter) share a base, so their
 banks are built and stored once.  `hmax` is the largest half-width (the reach of an image's
 apertures).  `rng` holds, per bank, phase and stamp column, the rows `(lo, hi)` (UInt8) where
 the fit aperture is nonzero, starting after element `roff[k]` (`_aperture_runs`); `image_terms`
