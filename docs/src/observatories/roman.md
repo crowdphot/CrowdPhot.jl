@@ -78,6 +78,10 @@ tbl = to_table(res;
     ABmag_err = abmag_err.(res.phot.flux, res.phot.flux_err))
 ```
 
+An L2 file's data are in DN/s, or in MJy/sr once romancal's flux step has
+converted them (`meta.cal_step.flux = "COMPLETE"`); `jansky_per_flux_unit`
+reads which from the file, so the factor is right for either.
+
 [`CrowdPhot.abmag`](@ref) and [`CrowdPhot.abmag_err`](@ref) are generic and
 documented under [Utilities](@ref). `abmag_err` takes the *uncalibrated* flux and
 its error, since the magnitude error depends only on their ratio.

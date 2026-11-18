@@ -6,8 +6,10 @@
 Read a Roman CRDS ePSF reference file (ASDF) into a `GriddedPSFModel` of
 `ImagePSF` nodes.
 
-The grid's node positions are in an L2 image's 1-based pixels: the file's `meta.pixel_x` and `meta.pixel_y`,
-0-based pixels of the full 4096 x 4096 detector (as STPSF numbers it), less 3.
+The CRDS reference files give the node positions in STPSF's detector positions,
+0-based pixels of the full 4096 × 4096 detector with its 4-pixel reference border,
+so `crds_gridded_epsf` subtracts 3: the file's node positions 4.0, 2047.5
+and 4091.0 are L2 pixels 1, 2044.5 and 4088.
 
 The oversampling factor is always read from the file's own
 `meta.oversample`; it is a fact about how the file's PSF stamps were

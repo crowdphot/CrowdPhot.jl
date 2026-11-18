@@ -142,11 +142,10 @@ above the `include` of `crds_query_pythoncall.jl`.
 2. `Roman.load_l2` reads the science array, error array and DQ flags,
    transposing into CrowdPhot's `(y, x)` convention, and with `area` multiplies
    the pixel area map into the data and errors. Roman L2 data are in surface
-   brightness units, so this is required for correct fluxes, not an optional
-   refinement.
+   brightness units, so this is required for correct fluxes.
 3. Its `weight` is the inverse variance from the error array, zero at DQ-flagged
    and invalid pixels. Zero weight means "ignore this pixel", which is how bad
-   pixels are excluded from detection, fitting and the sky estimate.
+   pixels are excluded from detection, fitting, and the sky estimate.
 4. The multipass fitter selected by `fit_type` iterates background estimation,
    detection, deblending, fitting and pruning, until it converges.
 5. `Roman.jansky_per_flux_unit` reads the exposure's photometric calibration

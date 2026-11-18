@@ -2,12 +2,17 @@
     jansky_per_flux_unit(meta) -> Float64
 
 The factor converting a flux fitted on a Roman WFI Level 2 exposure into janskys,
-read from that exposure's own `meta.photometry` block:
+read from that exposure's own `meta.photometry` block.  An L2 file's data are
+in DN/s, or in MJy/sr once romancal's flux step has converted them (by
+`conversion_megajanskys`), which the file records as `meta.cal_step.flux =
+"COMPLETE"`:
 
-    conversion_megajanskys * 1e6 * pixel_area
+    conversion_megajanskys * 1e6 * pixel_area     # data in DN/s
+    1e6 * pixel_area                              # data in MJy/sr (flux step COMPLETE)
 
-`conversion_megajanskys` is in MJy/sr and `pixel_area` is in steradians, so the
-product converts a flux in L2 data units to Jy.  Pair it with
+`conversion_megajanskys` is in MJy/sr per DN/s and `pixel_area` is in
+steradians, so the product converts a flux in L2 data units to Jy.  A `meta`
+without `cal_step.flux` is taken to be in DN/s.  Pair it with
 [`CrowdPhot.abmag`](@ref) to get AB magnitudes.
 
 !!! warning
@@ -32,7 +37,8 @@ function jansky_per_flux_unit(meta)
     haskey(meta, "photometry") || throw(ArgumentError(
         "`meta` has no \"photometry\" key; is this the `meta` from a Roman L2 file?"))
     p = meta["photometry"]
-    for k in ("conversion_megajanskys", "pixel_area")
+    in_mjy_per_sr = _flux_step_complete(meta)
+    for k in (in_mjy_per_sr ? ("pixel_area",) : ("conversion_megajanskys", "pixel_area"))
         # The Roman schema types both of these as `anyOf: [number, null]`, so a
         # present-but-null value is a valid file, not a malformed one; it means
         # the exposure was never photometrically calibrated.
@@ -40,5 +46,13 @@ function jansky_per_flux_unit(meta)
             "`meta[\"photometry\"][\"$k\"]` is missing or null; this exposure " *
             "carries no photometric calibration, so fluxes cannot be converted"))
     end
-    return Float64(p["conversion_megajanskys"]) * 1.0e6 * Float64(p["pixel_area"])
+    conversion = in_mjy_per_sr ? 1.0 : Float64(p["conversion_megajanskys"])     # MJy/sr per data unit
+    return conversion * 1.0e6 * Float64(p["pixel_area"])
+end
+
+# Whether romancal's flux step converted the data to MJy/sr (romancal/flux/flux_step.py multiplies `data` and `err` by
+# `conversion_megajanskys`, the variances by its square, and marks `meta.cal_step.flux` "COMPLETE").
+function _flux_step_complete(meta)
+    c = get(meta, "cal_step", nothing)
+    return c isa AbstractDict && haskey(c, "flux") && String(string(c["flux"])) == "COMPLETE"
 end

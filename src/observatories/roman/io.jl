@@ -47,7 +47,8 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file, and, given the pixel area 
   `:uniform` returns `data + dumo`, the uniformly weighted ramp fit (`dumo` = "data uniform minus
   optimal", flat-fielded like `data`), with the cosmic rays put back by that fit handled by
   `uniform_jumps` (see [`uniform_delta`](@ref)).  `err` and `var_poisson` are the file's arrays in both
-  cases, i.e. they describe the optimal fit, not the noisier uniform one.
+  cases, i.e. they describe the optimal fit, not the noisier uniform one.  In a file whose data romancal's flux
+  step converted to MJy/sr, `dumo` is still in DN/s, and is converted (by `meta.photometry.conversion_megajanskys`).
 - `uniform_jumps`: with `ramp_weights = :uniform`, what happens on JUMP_DET pixels: `:clip` (default)
   keeps the uniform value unless it differs from the optimal one by more than a cosmic ray's worth,
   `:keep` keeps every one (cosmic rays included), `:data` takes the optimal value on all of them.
@@ -102,7 +103,15 @@ function load_l2(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :
     n_uniform = nothing
     if ramp_weights === :uniform
         haskey(afr, "dumo") || throw(ArgumentError("$fname has no \"dumo\" array, so ramp_weights = :uniform is unavailable"))
-        u = uniform_delta(image_data, permutedims(afr["dumo"][]), dq_raw, err; jumps = uniform_jumps)
+        dumo = Matrix{Float32}(permutedims(afr["dumo"][]))
+        # romancal's flux step converts data, err and the variances to MJy/sr but not dumo, which stays in DN/s
+        if _flux_step_complete(meta)
+            p = get(meta, "photometry", nothing)
+            c = p isa AbstractDict ? get(p, "conversion_megajanskys", nothing) : nothing
+            c isa Real || throw(ArgumentError("$fname: its data are in MJy/sr, and its dumo in DN/s with no meta.photometry.conversion_megajanskys to convert it, so ramp_weights = :uniform is unavailable"))
+            dumo .*= Float32(c)
+        end
+        u = uniform_delta(image_data, dumo, dq_raw, err; jumps = uniform_jumps)
         image_data .+= u.delta
         n_uniform = (; u.n_jump, u.n_replaced)
     end
@@ -137,8 +146,13 @@ function load_l2(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :
             detector = _meta_string(meta, "instrument", "detector"), start_time = _start_time(meta, fname), to_sky, jy_per_unit, n_bad, n_uniform)
 end
 
-# Whether the file carries its photometric calibration (an uncalibrated exposure has it null, or not at all).
-_calibrated(meta) = (p = get(meta, "photometry", nothing); p isa AbstractDict && all(k -> get(p, k, nothing) isa Real, ("conversion_megajanskys", "pixel_area")))
+# Whether the file carries the photometric calibration `jansky_per_flux_unit` needs (an uncalibrated exposure has it
+# null, or not at all): the pixel area, and the conversion from DN/s unless the data are already in MJy/sr.
+function _calibrated(meta)
+    p = get(meta, "photometry", nothing)
+    p isa AbstractDict && get(p, "pixel_area", nothing) isa Real || return false
+    return _flux_step_complete(meta) || get(p, "conversion_megajanskys", nothing) isa Real
+end
 
 # A string in the metadata tree at `keys...`, or `nothing` where the tree lacks it.
 function _meta_string(meta, keys...)

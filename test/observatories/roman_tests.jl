@@ -374,6 +374,19 @@ end
         @test l2u.err == permutedims(err) && l2u.dq == l2.dq
         @test l2u.n_uniform == (; n_jump = 0, n_replaced = 0) && l2.n_uniform === nothing
         @test_throws "has no \"dumo\" array" load_l2(path; ramp_weights = :uniform)
+        # the same exposure after romancal's flux step: data and err in MJy/sr (times 0.2), dumo still in DN/s
+        flux_meta = OrderedDict("cal_step" => OrderedDict("flux" => "COMPLETE"), "photometry" => OrderedDict("conversion_megajanskys" => 0.2, "pixel_area" => 2.0e-13))
+        pathf = joinpath(dir, "l2_flux.asdf")
+        ASDF.save(pathf, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => flux_meta, "data" => nd(0.2f0 .* data, "float32"),
+                                                                                  "err" => nd(0.2f0 .* err, "float32"), "dumo" => nd(dumo, "float16")))))
+        l2f = load_l2(pathf; ramp_weights = :uniform)
+        @test l2f.data ≈ 0.2f0 .* l2u.data && l2f.n_uniform == l2u.n_uniform
+        ASDF.save(pathf, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => OrderedDict("cal_step" => OrderedDict("flux" => "COMPLETE")),
+                                                                                  "dumo" => nd(dumo, "float16")))))
+        @test_throws "its dumo in DN/s" load_l2(pathf; ramp_weights = :uniform)
+        ASDF.save(pathf, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => OrderedDict("cal_step" => OrderedDict("flux" => "COMPLETE"), "photometry" => nothing),
+                                                                                  "dumo" => nd(dumo, "float16")))))
+        @test_throws "its dumo in DN/s" load_l2(pathf; ramp_weights = :uniform)      # a null photometry block too
         @test_throws "ramp_weights must be :optimal or :uniform" load_l2(pathu; ramp_weights = :mean)
         # JUMP_DET pixels: a cosmic ray on faint sky (data 11, err 1.1, dumo 100) takes the optimal value, a small jump on
         # (y, x) = (2, 2) (data 22, err 2.2, dumo 3 < 5 err) keeps the uniform one
@@ -475,6 +488,16 @@ end
     real_meta = Dict("photometry" => Dict("conversion_megajanskys" => 0.772980320486332,
                                           "pixel_area" => 2.7796187051343e-13))
     @test jansky_per_flux_unit(real_meta) ≈ 2.1486e-7 rtol = 1.0e-4
+
+    # Data in MJy/sr (romancal's flux step done): the conversion from DN/s is already in them, and not needed.
+    done(m, s) = merge(m, Dict("cal_step" => Dict("flux" => s, "photom" => "COMPLETE")))
+    @test jansky_per_flux_unit(done(meta, "COMPLETE")) ≈ 1.0e6 * 2.0e-13 rtol = 1.0e-12
+    @test jansky_per_flux_unit(done(meta, "INCOMPLETE")) ≈ 0.5e6 * 2.0e-13 rtol = 1.0e-12
+    @test jansky_per_flux_unit(done(meta, ASDF.TaggedScalar("tag:example.org:step", "COMPLETE"))) ≈ 1.0e6 * 2.0e-13 rtol = 1.0e-12
+    @test jansky_per_flux_unit(done(Dict("photometry" => Dict("conversion_megajanskys" => nothing, "pixel_area" => 2.0e-13)), "COMPLETE")) ≈ 2.0e-7
+    @test_throws "is missing or null" jansky_per_flux_unit(done(Dict("photometry" => Dict("conversion_megajanskys" => 0.5)), "COMPLETE"))
+    @test CrowdPhot.Roman._calibrated(done(Dict("photometry" => Dict("pixel_area" => 2.0e-13)), "COMPLETE"))
+    @test !CrowdPhot.Roman._calibrated(done(Dict("photometry" => Dict("pixel_area" => 2.0e-13)), "INCOMPLETE"))
 
     # Integer-valued metadata must not trip the Float64 conversion.
     @test jansky_per_flux_unit(Dict("photometry" => Dict("conversion_megajanskys" => 1,
