@@ -263,7 +263,7 @@ end
 @testset "TanGrid(images), fits_wcs and FITSIO" begin
     c = coadd_cases()[3]   # 0.1" and 0.17" images
     G = TanGrid(c.images)
-    @test G.scale ≈ (0.1 + 0.17) / 2 rtol = 1e-4   # median of two
+    @test G.scale ≈ 0.1 rtol = 1e-4                # the finer of the two (0.1 and 0.17)
     for im in c.images, (y, x) in ((0.5, 0.5), (0.5, size(im.data, 2) + 0.5), (size(im.data, 1) + 0.5, 0.5), size(im.data) .+ 0.5)
         r, cc = world_to_grid(G, im.to_sky(y, x)...)
         @test 0.5 - 1e-9 <= r <= G.ny + 0.5 + 1e-9 && 0.5 - 1e-9 <= cc <= G.nx + 0.5 + 1e-9

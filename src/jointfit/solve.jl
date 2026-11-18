@@ -9,7 +9,7 @@ Fitter settings, mirroring the single-image simultaneous fitter's keywords.
 
 - `fit_rad = 3`: fit-stamp half-width (native pixels): each source is fit over its `(2 fit_rad + 1)²` stamp
 - `model_rad = :auto`, `model_rad_nsigma = 0.5`, `model_rad_max = nothing`: model half-width rule, as in the
-  single-image fitter.  `model_rad_max = nothing` caps the radius at the
+  single-image fitter: `model_rad` and `model_rad_max` are half-widths in native pixels.  `model_rad_max = nothing` caps the radius at the
   PSFs' extent: a tabulated PSF's stamp half-width, ±10 FWHM for an
   analytic one.  `model_rad_nsigma = 0.25` renders about 30% more pixels than 0.5 for better faint-star
   errors: on simulated fields improves faint-star flux scatter by a few percent.

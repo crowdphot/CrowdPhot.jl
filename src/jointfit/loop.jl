@@ -30,14 +30,16 @@
   masked in every image (saturated cores) are not gated, and gated peaks are not logged as
   discarded.  Helps prevent spurious detections in the wings of bright stars.
 - `band_weights = Dict()`: detection weights per band (missing bands weigh 1)
-- `min_separation = 1.0`: new peaks within this of a catalog or discarded source are dropped
+- `min_separation = 1.0` (frame px): new peaks within this of a catalog or discarded source are dropped
   (discarded: pruned in a pass after the first, whose background still holds the stars' light);
   `0` drops none
 - `discard_passes = nothing`: how many passes a discarded source blocks re-detection for
   (`nothing`: the rest of the run; `0`: never).  The log stops a spurious peak from being
   re-detected and pruned in every pass, but also keeps out real stars pruned while a bright
   neighbor's flux was still converging
-- `prune_snr_min = 3 detect_sigma / 5`, `prune_separation = 0.5`
+- `prune_snr_min = 3 detect_sigma / 5`, `prune_separation = 0.5` (frame px): after each pass's fit, sources below
+  `prune_snr_min` (joint significance) are pruned, then, from the most significant down, any source within
+  `prune_separation` of one already kept
 
   Both are tighter than the single-image defaults (1.5 and 1.0): a blend's second star can only
   enter as a residual peak near the first, which `min_separation = 1.5` rejects.  On simulated
@@ -51,10 +53,10 @@
   Roman fields of 6k to 100k sources, growth after passes 2, 3 and 4 was ~17%, ~2.5% and
   0.3-0.8%, so the default stops after 4 passes at every size.
 - `fit = JointFitOptions()`, `error_neighbors = 8`
-- `background`: the background keywords `bkg_box_size = 20` (one mesh for the level and RMS
-  maps, in every pass), `bkg_estimator = SExtractorBackground()`,
+- `background`: the background keywords `bkg_box_size = 20` (native pixels of each image, or `(ny, nx)`; one
+  mesh for the level and RMS maps, in every pass), `bkg_estimator = SExtractorBackground()`,
   `bkg_rms_estimator = MADStdRMS()`, `bkg_kws = (;)` (passed to the background estimator,
-  e.g. `sigma`, `filter_size`); any other key throws.  Pixels with zero fit weight are masked
+  e.g. `sigma`, `filter_size` in mesh boxes); any other key throws.  Pixels with zero fit weight are masked
 - `device_background = true`: estimate the background on the backend ([`background2d!`]);
   boxes over $MAX_BOX_PIXELS pixels and the biweight estimators use the host `Background2D`
 - `psf_refine = nothing`: a [`PSFRefineOptions`](@ref) refines the PSFs after the fit and prune

@@ -299,7 +299,8 @@ and the sources each tile's core owns are merged into one catalog.  Peak memory 
 `tile_size` (frame px, the side of a square of the largest padded tile's area) rather than by the
 frame.  Crowded fields (more than about one source per 25 frame px) need a smaller `tile_size` for
 the same memory, since the fit's matrix grows with the source density squared; every tile's
-`history` carries `mem_est`, its estimated peak.
+`history` carries `mem_est`, its estimated peak.  `overlap` is the ring around each core (frame px; `:auto`, the
+reach of a core pixel's inputs, as in [`plan_tiles`](@ref)).
 
 Every image overlapping a tile contributes the cutout covering it, read once as
 `data[rows, cols]` and `weight[rows, cols]`: no other access is made to the images' arrays, so a

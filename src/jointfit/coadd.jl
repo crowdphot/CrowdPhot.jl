@@ -72,7 +72,7 @@ the signal, which covers imperfect models of bright sources.  (Background-only `
 leave only `clip_model_error` to protect sources.)
 The median tolerates outliers in up to half the images; testing residuals rather than data keeps
 sources out of the test.  An image rejected at a pixel is also rejected within `clip_grow`
-pixels of it.  With fewer images no outlier test is reliable (with two there is no telling which
+output pixels (the coadd grid's) of it.  With fewer images no outlier test is reliable (with two there is no telling which
 is the outlier), so typical 2-4 exposure stacks are not clipped at all.  `:rms_aperture` of a
 clipped coadd uses the unclipped weights.
 """

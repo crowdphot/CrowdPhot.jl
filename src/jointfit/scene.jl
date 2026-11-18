@@ -186,8 +186,11 @@ end
 
 The north-up `TanGrid` just covering the pixel areas of `images` (`JointImage`s, whose `psf` may be
 `nothing`, or [`ImageFootprint`](@ref)s): tangent point at the mean direction of their boundaries,
-extent from those boundaries.  `scale` (arcsec per pixel) defaults to the median of the images'
-native scales at their centers; `oversample` refines the result.
+extent from those boundaries.  `scale` (arcsec per frame pixel) defaults to the finest of the images'
+native scales at their centers, so that no image is coarsened on the frame (the command line's `plan` chooses
+its frame scale the same way).  [`oversample`](@ref)`(frame, K)` makes a grid `K` times finer of the result, as
+the detection grid is.  The frame's scale is also the unit of the distance options given in frame pixels
+(`min_separation`, `prune_separation`, `dedup`, a tile's `overlap`).
 """
 TanGrid(images::AbstractVector{<:JointImage}; scale = nothing) = TanGrid(_footprints(images); scale)
 
@@ -196,7 +199,7 @@ function TanGrid(footprints::AbstractVector{<:ImageFootprint}; scale = nothing)
     edge = [fp.to_sky(p...) for fp in footprints for p in _edge_points(fp.dims)]
     m = reduce((a, b) -> a .+ b, ((cosd(d) * cosd(r), cosd(d) * sind(r), sind(d)) for (r, d) in edge))
     ra0 = mod(atand(m[2], m[1]), 360); dec0 = atand(m[3], hypot(m[1], m[2]))
-    s = scale === nothing ? median(_native_scale(fp) for fp in footprints) : Float64(scale)
+    s = scale === nothing ? minimum(_native_scale(fp) for fp in footprints) : Float64(scale)
     s > 0 || throw(ArgumentError("scale must be positive"))
     uv = [world_to_grid(TanGrid(ra0, dec0, s, 1, 1, 0.0, 0.0), p...) for p in edge]
     umin, umax = extrema(first, uv); vmin, vmax = extrema(last, uv)
