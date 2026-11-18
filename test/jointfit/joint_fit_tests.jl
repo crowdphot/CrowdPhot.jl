@@ -662,6 +662,14 @@ end
     # robust width: two truth pairs 0.1-0.3 px apart are fitted as one source with their summed flux
     @test 0.7 < 1.4826 * sort(abs.(pull))[cld(length(pull), 2)] < 1.3
     @test all(>(0), c.nimg)
+    # the maps the fit used, one per image: the scene's, and each source's sky position through its image's to_sky
+    @test length(R.maps) == length(imgs) && all(m -> m isa PolyMap, R.maps)
+    @test all(e -> R.maps[e].cy == sc.maps[e].cy && R.maps[e].cx == sc.maps[e].cx, eachindex(imgs))
+    let s = argmax(c.significance), (y, x, J) = R.maps[1](c.u[s], c.v[s])
+        ra, dec = imgs[1].to_sky(y, x)
+        @test abs(ra - c.ra[s]) * cosd(dec) * 3600 < 1e-3 && abs(dec - c.dec[s]) * 3600 < 1e-3      # milliarcsec
+        @test size(J) == (2, 2) && abs(J[1, 1] * J[2, 2] - J[1, 2] * J[2, 1]) > 0
+    end
     @test length(R.history) >= 1
     # the stop rule: from pass 3, at most min_growth x catalog surviving new sources; 0 runs max_iter
     h = R.history

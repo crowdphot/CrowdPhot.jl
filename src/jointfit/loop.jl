@@ -313,7 +313,13 @@ or an Apple GPU if it exceeds half of `Sys.total_memory()`); whether the stoppin
 `StructArray` with one row per (star, PSF group) of the last refinement's step: `row` (the
 star's `catalog` row), `group`, `band`, `reserve`, `rejected` (by the star-level test or `max_masked`), `fit`
 (constrained the PSF to the end of the step), `snr`, and the star's `chi2` over its usable pixels
-at the solution with `dof` (pixels - 3).
+at the solution with `dof` (pixels - 3); and `maps`, the frame-to-image maps the fit used, one
+[`PolyMap`](@ref) per image in `images` order: `maps[e](u, v)` gives a frame position's `(y, x)` in
+image `e`'s pixels (1-based indices of its `data`, as its `to_sky` takes them; `psf_offset` is not included,
+which places the image for the PSF lookup only, so a cutout's positions in its parent image need the cutout's
+origin) and the Jacobian
+`[dy/du dy/dv; dx/du dx/dv]`, which carries the position covariance to the image,
+`J * [u_err² uv_cov; uv_cov v_err²] * J'`.  The maps are Float64 on the host; the fit evaluated them in `T`.
 
 `products` lists the arrays to return, on the host in `product_eltype` regardless of `T` (the image
 counts `:nimg` and `:coadd_nimg` in `Int32`), at the final catalog (the background and RMS are
@@ -442,7 +448,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     foreach(KA.unsafe_free!, (sc.data, sc.weight, st.bkg, st.rms, st.tmp, st.bmask, st.det_data, st.det_iv, st.work.model, st.work.resid,
                               st.work.mask, bk.P, bk.c, bk.cχ, bk.rng))
     psf_stars = psf_stars === nothing ? nothing : StructArray(merge((; row = psf_stars.col), Base.structdiff(psf_stars, (; col = 0))))
-    return (; catalog = cat, bands = sc.bands, history, converged, products = prods, psfs = st.psfs, psf_stars, t_setup, t_final)
+    return (; catalog = cat, bands = sc.bands, history, converged, products = prods, psfs = st.psfs, psf_stars, maps = sc.maps, t_setup, t_final)
 end
 
 # The `coadd_options` `fit_joint_multipass` passes to `coadd`, with the types a plan file reads them as.
