@@ -89,35 +89,20 @@ function main(l2_path::AbstractString;
     t_start = time()
     println("  ", rpad("julia package load", 34), lpad(round(J_PACKAGE_LOADS; digits = 1), 6), " s")
     println("  ", rpad("python startup", 34), lpad(round(T_PYTHON; digits = 1), 6), " s")
-    img = @step "load L2" Roman.load_l2(l2_path)
-
     # CRDS picks the ePSF and pixel area map that match this exposure's
     # detector, filter and observation date.  Both are downloaded into
     # $CRDS_PATH on first use and cached afterwards.
     refs = @step "CRDS lookup" get_references(l2_path, ["epsf", "area"])
     psf = @step "load ePSF" Roman.crds_gridded_epsf(refs["epsf"]; psf_subtype = "psf")
-    pam = @step "load pixel area map" Roman.load_area(refs["area"])
 
     # Roman L2 data are in surface brightness units, so a pixel's value does
-    # not scale with its area.  Photometry sums pixels, so the area has to be
-    # multiplied back in first; skipping this gives wrong fluxes, not just
-    # imprecise ones.
-    img.data .*= pam.data
-
-    # NaNs mark pixels the detector never covered, which is different from a
-    # pixel that was observed and is merely bad. This is typically not needed
-    # but included for safety.
-    coverage_mask = isnan.(img.data)
-
-    # Inverse variance fit weights from the calibrated error array.  There is no
-    # separate bad-pixel keyword on the multipass entry point -- a zero weight
-    # means "exclude this pixel from detection and from the fit", so
-    # the DQ mask is folded in here.
-    inv_var = @step "build weights" begin
-        iv = convert(Matrix{eltype(img.data)}, inv.(img.err .^ 2))
-        iv[img.dq .| .!isfinite.(img.data) .| .!isfinite.(iv)] .= 0
-        iv
-    end
+    # not scale with its area.  Photometry sums pixels, so `area` multiplies the
+    # pixel area map back in (and into the errors); skipping it gives wrong
+    # fluxes, not just imprecise ones.  `weight` is each pixel's inverse
+    # variance, zero at flagged or invalid pixels (whose data are zero), which
+    # the fitter keeps out of the detection, the fit and the sky estimate.
+    img = @step "load L2" Roman.load_l2(l2_path; area = refs["area"])
+    inv_var = img.weight
 
     # Background estimation, detection, deblending, fitting and pruning,
     # iterated to convergence.  The two fitters return the same result type and
@@ -127,12 +112,12 @@ function main(l2_path::AbstractString;
     # `sweeps_per_pass` for the sequential one).  Add them here when tuning.
     mp = @step "fit" if fit_type === :simultaneous
         fit_all_stars_simultaneous_multipass(img.data, psf, fit_rad;
-            inv_var, coverage_mask, kernel_rad, detect_sigma, bkg_box_size,
+            inv_var, kernel_rad, detect_sigma, bkg_box_size,
             blend_threshold, blend_threshold_initial, blend_passes,
             max_iter, min_growth, damping_init, max_step, show_trace)
     else
         fit_all_stars_multipass(img.data, psf, fit_rad;
-            inv_var, coverage_mask, kernel_rad, detect_sigma, bkg_box_size,
+            inv_var, kernel_rad, detect_sigma, bkg_box_size,
             blend_threshold, blend_threshold_initial, blend_passes,
             max_iter, min_growth, damping_init, max_step, show_trace)
     end

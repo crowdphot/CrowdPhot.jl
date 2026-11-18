@@ -3,6 +3,8 @@ using CrowdPhot.Roman: crds_gridded_epsf, load_l2, load_area, DQ_FLAGS, dq_mask_
     parse_dq_mask, bad_pixel_mask, jansky_per_flux_unit, uniform_delta
 using CrowdPhot.PSF: GriddedPSFModel, ImagePSF, pixel_response_kernel
 using ASDF
+using Dates: DateTime
+import GWCS
 using OrderedCollections: OrderedDict
 using StableRNGs: StableRNG
 using Test
@@ -336,8 +338,10 @@ end
         ASDF.save(path, tree)
 
         l2 = load_l2(path)
-        @test size(l2.data) == (ny, nx)                 # transposed to (y, x)
-        @test l2.data == permutedims(data)
+        # the data, transposed to (y, x), with 0 at the unusable pixels (here the three flagged ones)
+        masked(A) = (B = copy(A); B[l2.dq] .= 0; B)
+        @test size(l2.data) == (ny, nx)
+        @test l2.data == masked(permutedims(data))
         @test l2.err == permutedims(err)
         @test l2.var_poisson == permutedims(var_poisson)
         @test l2.data isa Matrix{Float32}
@@ -364,9 +368,9 @@ end
         dumo = Float16[0.5(10i + j) for i in 1:nx, j in 1:ny]
         pathu = joinpath(dir, "l2_dumo.asdf")
         ASDF.save(pathu, OrderedDict("roman" => merge(tree["roman"], OrderedDict("dumo" => nd(dumo, "float16")))))
-        @test load_l2(pathu).data == permutedims(data)
+        @test load_l2(pathu).data == masked(permutedims(data))
         l2u = load_l2(pathu; ramp_weights = :uniform)
-        @test l2u.data == permutedims(data .+ Float32.(dumo)) && l2u.data isa Matrix{Float32}
+        @test l2u.data == masked(permutedims(data .+ Float32.(dumo))) && l2u.data isa Matrix{Float32}
         @test l2u.err == permutedims(err) && l2u.dq == l2.dq
         @test l2u.n_uniform == (; n_jump = 0, n_replaced = 0) && l2.n_uniform === nothing
         @test_throws "has no \"dumo\" array" load_l2(path; ramp_weights = :uniform)
@@ -403,6 +407,53 @@ end
         @test pam.data == permutedims(data)
         @test size(pam.data) == (ny, nx)
         @test pam.meta["useafter"] == "2020-01-01"
+
+        # the weights: 1 / err^2, 0 where unusable; without area, no calibration and no metadata conveniences here
+        @test l2.weight == masked(1 ./ permutedims(err) .^ 2) && l2.weight isa Matrix{Float32}
+        @test l2.jy_per_unit === nothing && l2.to_sky === nothing && l2.band === nothing && l2.start_time === nothing
+        # a non-finite datum and a non-positive error make a pixel unusable, flagged or not
+        data_nan = copy(data); data_nan[1, 1] = NaN32          # (y, x) = (1, 1)
+        err_neg = copy(err); err_neg[2, 2] = -1                # (y, x) = (2, 2)
+        err_neg[1, 2] = Inf32                                  # (y, x) = (2, 1): an infinite error, a zero weight
+        pathn = joinpath(dir, "l2_nan.asdf")
+        ASDF.save(pathn, OrderedDict("roman" => merge(tree["roman"], OrderedDict("data" => nd(data_nan, "float32"), "err" => nd(err_neg, "float32")))))
+        l2n = load_l2(pathn)
+        @test l2n.weight[1, 1] == 0 && l2n.data[1, 1] == 0 && l2n.weight[2, 2] == 0 && !l2n.dq[1, 1]
+        @test l2n.weight[2, 1] == 0 && l2n.data[2, 1] == 0 && count(iszero, l2n.weight) == 6
+        @test all(l2n.data[iszero.(l2n.weight)] .== 0)          # every unusable pixel's data are 0
+        # the area map, as a matrix: data and errors times it, var_poisson times its square; or the errors as they are
+        pam_m = Float32[1 + 0.01(i + 2j) for i in 1:ny, j in 1:nx]
+        l2a = load_l2(path; area = pam_m)
+        @test l2a.data == masked(permutedims(data) .* pam_m) && l2a.err ≈ permutedims(err) .* pam_m
+        @test l2a.var_poisson ≈ permutedims(var_poisson) .* pam_m .^ 2 && l2a.weight ≈ masked(1 ./ (permutedims(err) .* pam_m) .^ 2)
+        l2s = load_l2(path; area = pam_m, scale_err = false)
+        @test l2s.data == l2a.data && l2s.err == permutedims(err) && l2s.var_poisson == permutedims(var_poisson)
+        @test l2a.jy_per_unit === nothing                    # this file has no photometric calibration
+        @test_throws DimensionMismatch load_l2(path; area = ones(Float32, 2, 2))
+        # the metadata: band, detector, start time, the GWCS, and Jy per unit with the area map (from a file here)
+        h = Dict{String, Any}("NAXIS" => 2, "NAXIS1" => nx, "NAXIS2" => ny, "CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN", "CRPIX1" => 2.5,
+                              "CRPIX2" => 2.0, "CRVAL1" => 268.5, "CRVAL2" => -28.6, "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5)
+        GWCS.write_asdf(joinpath(dir, "wcs.asdf"), GWCS.parse_fits_wcs(h))
+        wcs = ASDF.load(joinpath(dir, "wcs.asdf"); extensions = true)["wcs"]
+        # the start time as a real file holds it: a tagged astropy time
+        meta = OrderedDict("exposure" => OrderedDict("start_time" => ASDF.TaggedScalar("tag:stsci.edu:asdf/time/time-1.4.0", "2026-09-29T19:58:33.129456")),
+                           "instrument" => OrderedDict("optical_element" => "F146", "detector" => "WFI02"),
+                           "photometry" => OrderedDict("conversion_megajanskys" => 0.5, "pixel_area" => 2.0e-13), "wcs" => wcs)
+        pathm = joinpath(dir, "l2_meta.asdf")
+        ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => meta))))
+        l2m = load_l2(pathm; area = area_path)
+        @test l2m.band == "F146" && l2m.detector == "WFI02"
+        @test l2m.start_time == DateTime(2026, 9, 29, 19, 58, 33, 129)
+        @test l2m.jy_per_unit ≈ 0.5e6 * 2.0e-13 && l2m.data == masked(permutedims(data) .* permutedims(data))
+        @test all(l2m.to_sky(2.0, 2.5) .≈ (268.5, -28.6))        # CRPIX (1-based x, y) is CRVAL
+        @test load_l2(pathm).jy_per_unit === nothing              # it holds only for data times the area map
+        # start times: a space for the T and any number of fractional digits; an offset or other text is an error
+        with_time(t) = (ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => merge(meta, OrderedDict("exposure" => OrderedDict("start_time" => t))))))); load_l2(pathm).start_time)
+        @test with_time("2026-09-29 19:58:33.1") == DateTime(2026, 9, 29, 19, 58, 33, 100)
+        @test with_time("2026-09-29T19:58:33") == DateTime(2026, 9, 29, 19, 58, 33)
+        for t in ("yesterday", "2026-09-29T19:58:33.129-05:00", "2026-09-29T19:58:33Z", "2026-09-29T19:58:33.129 UTC")
+            @test_throws "is not an ISO time" with_time(t)
+        end
 
         bad = joinpath(dir, "bad.asdf")
         ASDF.save(bad, OrderedDict("not_roman" => OrderedDict()))

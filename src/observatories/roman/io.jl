@@ -29,9 +29,10 @@ function _roman_tree(af, path::AbstractString)
 end
 
 """
-    load_l2(fname; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip) -> NamedTuple
+    load_l2(fname; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip,
+            area = nothing, scale_err = true) -> NamedTuple
 
-Read a Roman WFI Level 2 (calibrated rate) ASDF file.
+Read a Roman WFI Level 2 (calibrated rate) ASDF file, and, given the pixel area map, calibrate it for photometry.
 
 # Arguments
 - `fname::AbstractString`: path to the `.asdf` file.
@@ -50,19 +51,39 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file.
 - `uniform_jumps`: with `ramp_weights = :uniform`, what happens on JUMP_DET pixels: `:clip` (default)
   keeps the uniform value unless it differs from the optimal one by more than a cosmic ray's worth,
   `:keep` keeps every one (cosmic rays included), `:data` takes the optimal value on all of them.
+- `area`: the pixel area map, as a path to its CRDS reference file ([`load_area`](@ref)) or as a matrix in
+  `(y, x)` order.  Roman L2 data are surface brightnesses, so for photometry each pixel is multiplied by its
+  area: `data` is then in calibrated data units per pixel, which [`jansky_per_flux_unit`](@ref) converts to Jy.
+  Without it, the arrays are the file's.
+- `scale_err`: with `area`, multiply the errors by it too (and `var_poisson` by its square), so that they stay
+  the errors of `data`.
 
 # Returns
-- `data::Matrix{Float32}`: the science array.
+- `data::Matrix{Float32}`: the science array (times the area map, with `area`), 0 wherever `weight` is 0.
 - `dq::BitMatrix`: `true` where any of `dq_flags` is set or, with `bad_pixels`,
   where [`bad_pixel_mask`](@ref) fires, i.e. `true` means "bad", matching the
   `bkg_mask` convention of [`CrowdPhot.fit_all_stars_multipass`](@ref).
-- `err::Matrix{Float32}`: the total error array.
-- `var_poisson::Matrix{Float32}`: the Poisson variance array.
-- `meta`: the file's `roman.meta` metadata tree, passed through as ASDF returns it.
+- `err::Matrix{Float32}`: the total error array (times the area map, with `area` and `scale_err`).
+- `var_poisson::Matrix{Float32}`: the Poisson variance array (times the area map squared, with `area` and
+  `scale_err`).
+- `weight::Matrix{Float32}`: each pixel's inverse variance, `1 / err^2`, and 0 where the pixel is unusable: where
+  `dq` is set, or the data or the error is not finite, or the error is not positive.  The weight the fitters take
+  (`inv_var` of the single-image fitters, the `weight` of a `JointImage`).
+- `meta`: the file's `roman.meta` metadata tree, passed through as ASDF returns it.  The rest are read from it:
+- `band::Union{Nothing, String}`: the filter (`meta.instrument.optical_element`), such as `"F158"`.
+- `detector::Union{Nothing, String}`: the detector (`meta.instrument.detector`), such as `"WFI02"`.
+- `start_time::Union{Nothing, DateTime}`: the exposure's start (`meta.exposure.start_time`), to the millisecond.
+- `to_sky`: the map `(y, x) -> (ra, dec)` of the file's GWCS (1-based pixels, degrees), as in
+  [`load_footprint`](@ref); `nothing` for a file without one.
+- `jy_per_unit::Union{Nothing, Float64}`: with `area`, Jy per unit of `data` ([`jansky_per_flux_unit`](@ref));
+  otherwise `nothing`, as that factor holds only for data multiplied by the area map.  Also `nothing` for a file
+  without its photometric calibration (`meta.photometry` missing or null), whose fluxes stay in data units.
 - `n_bad`: with `bad_pixels`, the counts `(; n_err, n_cold, n_hot)` of the pixels
   [`bad_pixel_mask`](@ref) added; otherwise `nothing`.
 - `n_uniform`: with `ramp_weights = :uniform`, `(; n_jump, n_replaced)`: the JUMP_DET pixels and those
   that kept their optimal value; otherwise `nothing`.
+
+`band`, `detector` and `start_time` are `nothing` when the file lacks them (a synthetic file, say).
 
 !!! note
     ASDF.jl reads array data in reverse dimension order relative to the
@@ -71,7 +92,7 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file.
     `(y, x)` convention.
 """
 function load_l2(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels::Bool = false, ramp_weights::Symbol = :optimal,
-                 uniform_jumps::Symbol = :clip)
+                 uniform_jumps::Symbol = :clip, area::Union{Nothing, AbstractString, AbstractMatrix{<:Real}} = nothing, scale_err::Bool = true)
     ramp_weights in (:optimal, :uniform) || throw(ArgumentError("ramp_weights must be :optimal or :uniform, got :$ramp_weights"))
     afr = _roman_tree(_load_asdf(fname), fname)
     meta = afr["meta"]
@@ -93,7 +114,52 @@ function load_l2(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :
         dq .|= bad.mask
         n_bad = (; bad.n_err, bad.n_cold, bad.n_hot)
     end
-    return (; data = image_data, dq, err, var_poisson, meta, n_bad, n_uniform)
+    jy_per_unit = nothing
+    if area !== nothing
+        pam = area isa AbstractString ? load_area(area).data : area
+        size(pam) == size(image_data) || throw(DimensionMismatch("the area map is $(size(pam, 1)) x $(size(pam, 2)), but $fname's data are $(size(image_data, 1)) x $(size(image_data, 2))"))
+        image_data .*= pam
+        if scale_err
+            err .*= pam
+            var_poisson .*= pam .^ 2
+        end
+        _calibrated(meta) && (jy_per_unit = jansky_per_flux_unit(meta))
+    end
+    weight = 1 ./ err .^ 2
+    # usable: not flagged, finite data, and an error and a weight both finite and positive (an infinite error's weight
+    # is 0, a tiny error's can overflow)
+    usable(q, d, e, w) = !q && isfinite(d) && isfinite(e) && e > 0 && isfinite(w) && w > 0
+    unusable = .!usable.(dq, image_data, err, weight)
+    weight[unusable] .= 0
+    image_data[unusable] .= 0              # an unusable pixel carries no information, and its value stays finite
+    to_sky = haskey(meta, "wcs") ? sky_map(GWCS.parse_wcs(meta["wcs"]), fname) : nothing
+    return (; data = image_data, dq, err, var_poisson, weight, meta, band = _meta_string(meta, "instrument", "optical_element"),
+            detector = _meta_string(meta, "instrument", "detector"), start_time = _start_time(meta, fname), to_sky, jy_per_unit, n_bad, n_uniform)
+end
+
+# Whether the file carries its photometric calibration (an uncalibrated exposure has it null, or not at all).
+_calibrated(meta) = (p = get(meta, "photometry", nothing); p isa AbstractDict && all(k -> get(p, k, nothing) isa Real, ("conversion_megajanskys", "pixel_area")))
+
+# A string in the metadata tree at `keys...`, or `nothing` where the tree lacks it.
+function _meta_string(meta, keys...)
+    node = meta
+    for k in keys
+        (node isa AbstractDict && haskey(node, k)) || return nothing
+        node = node[k]
+    end
+    # String, not string: a tagged scalar (a time, say) is an AbstractString that `string` returns as it is
+    return node === nothing ? nothing : String(string(node))
+end
+
+# The exposure's start, from the ISO time ASDF gives (`2026-09-29T19:58:33.129`, or with a space for the `T`), to the
+# millisecond: the whole string must be the time, so an offset or anything else after it is an error, not dropped.
+function _start_time(meta, fname)
+    s = _meta_string(meta, "exposure", "start_time")
+    s === nothing && return nothing
+    m = match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?$", strip(s))
+    m === nothing && throw(ArgumentError("$fname: meta.exposure.start_time $(repr(s)) is not an ISO time (yyyy-mm-ddTHH:MM:SS[.fff])"))
+    frac = m[3] === nothing ? "" : "." * first(m[3], 3)
+    return DateTime(m[1] * "T" * m[2] * frac)
 end
 
 """

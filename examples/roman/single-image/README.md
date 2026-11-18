@@ -138,20 +138,20 @@ above the `include` of `crds_query_pythoncall.jl`.
 
 ## What the example does
 
-1. `Roman.load_l2` reads the science array, error array and DQ flags,
-   transposing into CrowdPhot's `(y, x)` convention.
-2. CRDS resolves the ePSF and pixel area map for this exposure.
-3. The pixel area map is multiplied into the image. Roman L2 data are in
-   surface brightness units, so this is required for correct fluxes, not an
-   optional refinement.
-4. Inverse-variance weights are built from the error array, with DQ-flagged and
-   non-finite pixels zeroed. Zero weight means "ignore this pixel", which is
-   how bad pixels are excluded from both detection and fitting.
-5. The multipass fitter selected by `fit_type` iterates background estimation,
+1. CRDS resolves the ePSF and pixel area map for this exposure.
+2. `Roman.load_l2` reads the science array, error array and DQ flags,
+   transposing into CrowdPhot's `(y, x)` convention, and with `area` multiplies
+   the pixel area map into the data and errors. Roman L2 data are in surface
+   brightness units, so this is required for correct fluxes, not an optional
+   refinement.
+3. Its `weight` is the inverse variance from the error array, zero at DQ-flagged
+   and invalid pixels. Zero weight means "ignore this pixel", which is how bad
+   pixels are excluded from detection, fitting and the sky estimate.
+4. The multipass fitter selected by `fit_type` iterates background estimation,
    detection, deblending, fitting and pruning, until it converges.
-6. `Roman.jansky_per_flux_unit` reads the exposure's photometric calibration
+5. `Roman.jansky_per_flux_unit` reads the exposure's photometric calibration
    information and turns the fitted fluxes into AB magnitudes.
-7. `to_table` flattens the result to the columns most analyses want, with the
+6. `to_table` flattens the result to the columns most analyses want, with the
    PSF-referencing already applied to the morphology statistics, and the `ABmag`
    and `ABmag_err` columns appended.
 
