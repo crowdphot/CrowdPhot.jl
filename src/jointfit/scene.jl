@@ -224,10 +224,14 @@ TanGrid(images::AbstractVector{<:JointImage}; scale = nothing) = TanGrid(_footpr
 function TanGrid(footprints::AbstractVector{<:ImageFootprint}; scale = nothing)
     isempty(footprints) && throw(ArgumentError("no images"))
     edge = [fp.to_sky(p...) for fp in footprints for p in _edge_points(fp.dims)]
+    return _tan_covering(edge, scale === nothing ? minimum(_native_scale(fp) for fp in footprints) : Float64(scale))
+end
+
+# The north-up TanGrid at scale `s` (arcsec) covering sky points `edge` (degrees): tangent point at their mean direction.
+function _tan_covering(edge, s)
+    s > 0 || throw(ArgumentError("scale must be positive"))
     m = reduce((a, b) -> a .+ b, ((cosd(d) * cosd(r), cosd(d) * sind(r), sind(d)) for (r, d) in edge))
     ra0 = mod(atand(m[2], m[1]), 360); dec0 = atand(m[3], hypot(m[1], m[2]))
-    s = scale === nothing ? minimum(_native_scale(fp) for fp in footprints) : Float64(scale)
-    s > 0 || throw(ArgumentError("scale must be positive"))
     uv = [world_to_grid(TanGrid(ra0, dec0, s, 1, 1, 0.0, 0.0), p...) for p in edge]
     umin, umax = extrema(first, uv); vmin, vmax = extrema(last, uv)
     return TanGrid(ra0, dec0, s, max(1, ceil(Int, umax - umin)), max(1, ceil(Int, vmax - vmin)), 0.5 - umin, 0.5 - vmin)

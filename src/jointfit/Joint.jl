@@ -17,17 +17,18 @@ using StaticArrays: SMatrix, SVector
 using StructArrays: StructArrays, StructArray
 using SHA: sha256
 import TOML
-using LinearAlgebra: opnorm, dot, svd, Diagonal
+using LinearAlgebra: opnorm, dot, svd, Diagonal, cross
 import Random
 using Statistics: median
 
 import ..CrowdPhot
 import ..PSF
+using ..Sky: SkyArea, SkyPolygon, SkyCone
 using ..PSF: CircularGaussianPRF, ImagePSF, GriddedPSFModel
 using ..Background: MeanBackground, MedianBackground, SExtractorBackground, MMMBackground, StdRMS, MADStdRMS
 
 export TanGrid, world_to_grid, grid_to_world, oversample, fits_wcs, PolyMap, JointImage, JointScene, cutout
-export JointDetector, JointFitOptions, JointLoopOptions, PSFRefineOptions, fit_joint_multipass, fit_joint_tiled, plan_tiles, coadd
+export JointDetector, JointFitOptions, JointLoopOptions, PSFRefineOptions, fit_joint_multipass, fit_joint_tiled, fit_joint_region, plan_tiles, coadd
 export ImageFootprint, fit_tile, merge_tiles, write_plan, read_plan, read_job
 export NeighborList, pairs_within, cross_pairs, nearest_within
 # Public but not exported (Julia 1.11+; on 1.10 they are simply internal): the options reader and writer, for the
@@ -52,6 +53,7 @@ include("psfrefine.jl")
 include("loop.jl")
 include("coadd.jl")
 include("tiling.jl")
+include("region.jl")
 include("planfile.jl")
 
 end # module Joint

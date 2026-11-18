@@ -106,12 +106,14 @@ its derivatives.  Powers are built incrementally (no `^`) so the same code runs 
     return y, x, ya, yb, xa, xb
 end
 
-# `pm` with its pixel positions shifted by `(dy, dx)` (a window's origin in its parent): the constant terms, the
-# first coefficients, gain the shift; the Jacobian is unchanged.
-function _shift(pm::PolyMap, (dy, dx))
-    (dy, dx) == (0, 0) && return pm
+# `pm` with its pixel positions shifted by `(dy, dx)` (a window's origin in its parent: the constant terms, the first
+# coefficients, gain it) and taking positions on a frame whose pixel `(u, v)` is `pm`'s `(u - du, v - dv)` (a tile
+# frame's offset); the Jacobian is unchanged.
+function _shift(pm::PolyMap, (dy, dx), (du, dv) = (0, 0))
+    (dy, dx, du, dv) == (0, 0, 0, 0) && return pm
     cy = copy(pm.cy); cx = copy(pm.cx); cy[1] += dy; cx[1] += dx
-    return PolyMap(pm.degree, pm.u0, pm.v0, pm.s, cy, cx, pm.bbox, pm.maxerr)
+    b = pm.bbox
+    return PolyMap(pm.degree, pm.u0 + du, pm.v0 + dv, pm.s, cy, cx, (b[1] + du, b[2] + du, b[3] + dv, b[4] + dv), pm.maxerr)
 end
 
 "Pixel position and Jacobian `[dy/du dy/dv; dx/du dx/dv]` of frame position `(u, v)` (host)."
