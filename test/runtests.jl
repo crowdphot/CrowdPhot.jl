@@ -18,6 +18,7 @@ import CrowdPhot
 @safetestset "Roman" include("observatories/roman_tests.jl")
 @safetestset "Roman skycells" include("observatories/skycells_tests.jl")
 @safetestset "Sky areas, HEALPix and Gaia" include("sky_tests.jl")
+@safetestset "Catalog files" include("catalogs_tests.jl")
 @safetestset "Simulation tests" include("simulation_test.jl")
 @safetestset "Background estimation" include("background_tests.jl")
 @safetestset "Centroids" include("centroids_tests.jl")

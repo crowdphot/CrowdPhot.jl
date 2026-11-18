@@ -7,6 +7,7 @@ The `crowdphot` command line: one command per stage of a CrowdPhot run, all conf
 module CrowdPhotCLI
 
 using CrowdPhot
+using CrowdPhot: write_catalog, read_catalog      # their methods: CrowdPhot's Parquet2 extension, loaded with Parquet2 and Tables below
 using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions, read_options, options_table, check_options, option_subtables
 using CrowdPhot.Sky: SkyArea, SkyCone, SkyPolygon, footprint_polygon, load_fits_footprint, query_gaia_dr3, gaia_pixel, gaia_source_range, tap_request
 import FITSIO          # loads CrowdPhot's FITS methods (a generic image's footprint)
@@ -27,7 +28,6 @@ include("backend.jl")
 include("outputs.jl")
 include("claims.jl")
 include("stale.jl")
-include("catalog.jl")
 include("stage.jl")
 include("query.jl")
 include("commands.jl")

@@ -21,6 +21,10 @@ export matched_filter, MatchedFilterResult
 export measure_star_shape, measure_star_shape_ref, measure_star_shapes, FlatWindow, GaussianWindow
 export MultiPassPhotResult, fit_all_stars_multipass, fit_all_stars_simultaneous_multipass, to_table
 export CurveOfGrowth, curve_of_growth, encircled_energy, radius_at_energy, normalize, reference_cog
+# public, not exported: the catalog files' writer and reader (their methods are the Parquet2 extension's)
+@static if VERSION >= v"1.11.0-DEV.469"
+    eval(Expr(:public, :write_catalog, :read_catalog))
+end
 
 include("correlation.jl")
 include("utilities.jl")
@@ -43,6 +47,7 @@ include("photometry/psf_photometry_simultaneous_multipass.jl")
 include("photometry/psf_photometry_sequential_multipass.jl")
 include("jointfit/Joint.jl")
 include("sky/Sky.jl")
+include("catalogs.jl")
 # Observatory-specific code is grouped by observatory to keep
 # specialized code organized within their respective observatory submodules.
 include("observatories/roman/Roman.jl")

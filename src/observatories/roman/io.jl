@@ -54,11 +54,11 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file, and, given the pixel area 
   `:keep` keeps every one (cosmic rays included), `:data` takes the optimal value on all of them.
 - `area`: the pixel area map, relative to the nominal pixel area (`meta.photometry.pixel_area`): a path to its
   CRDS reference file ([`load_area`](@ref)), a matrix in `(y, x)` order, or `:wcs`, computed from the file's GWCS
-  (each pixel's solid angle, `GWCS.pixel_area`, over `meta.photometry.pixel_area`), which needs no reference file.
+  (each pixel's solid angle, `GWCS.pixel_area`, divided by `meta.photometry.pixel_area`), which needs no reference file.
   Roman L2 data are surface brightnesses, so for photometry each pixel is multiplied by its area: `data` is then
-  in calibrated data units per pixel, which [`jansky_per_flux_unit`](@ref) converts to Jy.  Without it, the arrays
-  are the file's.  A CRDS area file whose own nominal pixel area differs from `meta.photometry.pixel_area` (by
-  more than 1e-4) gives a warning naming both, as the calibration assumes they agree.
+  in calibrated data units per pixel, which [`jansky_per_flux_unit`](@ref) converts to Jy.  Without specifying `area`,
+  the arrays are returned as in the file.  A CRDS area file whose own nominal pixel area differs from
+  `meta.photometry.pixel_area` (by more than 1e-4) gives a warning naming both, as the calibration assumes they agree.
 - `scale_err`: with `area`, multiply the errors by it too (and `var_poisson` by its square), so that they stay
   the errors of `data`.
 
