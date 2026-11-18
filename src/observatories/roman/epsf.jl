@@ -6,6 +6,9 @@
 Read a Roman CRDS ePSF reference file (ASDF) into a `GriddedPSFModel` of
 `ImagePSF` nodes.
 
+The grid's node positions are in an L2 image's 1-based pixels: the file's `meta.pixel_x` and `meta.pixel_y`,
+0-based pixels of the full 4096 x 4096 detector (as STPSF numbers it), less 3.
+
 The oversampling factor is always read from the file's own
 `meta.oversample`; it is a fact about how the file's PSF stamps were
 tabulated, not a user choice, so it is not a keyword argument here.
@@ -87,5 +90,13 @@ function crds_gridded_epsf(path::AbstractString;
     # and must be used unchanged; scaling it again would be silently wrong.
 
     psfs = [ImagePSF(stamp; oversampling = os, origin, normalize) for stamp in stamps]
-    return GriddedPSFModel(psfs, Vector{T}(pixel_y), Vector{T}(pixel_x))
+    # The node positions (meta.pixel_x, meta.pixel_y) are STPSF detector positions: 0-based pixels of the full
+    # 4096 x 4096 detector, its reference-pixel border included. The file says so in its meta.description ("made
+    # using stpsf"; "the detector positions where the PSFs are simulated are: x = [4.0, 2047.5, 4091.0, ...]", with
+    # (2047.5, 2047.5) "the central pixel of the detector"), and STPSF numbers Roman's detector 0 to 4095
+    # (stpsf/roman.py, `_detector_npixels = 4096`). An L2 image is that detector without its 4-pixel border
+    # (4088 x 4088; the L2 file keeps the border in `border_ref_pix_*`), so a node's 0-based L2 pixel is its position
+    # less 4, and CrowdPhot's 1-based pixel is its position less 3: the nodes above fall on the first, central and
+    # last L2 pixels, 1, 2044.5 and 4088.
+    return GriddedPSFModel(psfs, Vector{T}(pixel_y .- 3), Vector{T}(pixel_x .- 3))
 end

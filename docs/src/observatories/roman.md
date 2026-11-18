@@ -104,6 +104,10 @@ using CrowdPhot: Roman
 model = Roman.crds_gridded_epsf("roman_wfi_epsf_0182.asdf")
 ```
 
+The model's nodes are placed in an L2 image's pixels (1-based, as CrowdPhot numbers them). The file gives them as
+STPSF's detector positions, 0-based pixels of the full 4096 × 4096 detector with its 4-pixel reference border, so
+`crds_gridded_epsf` subtracts 3: the file's 4.0, 2047.5 and 4091.0 are L2 pixels 1, 2044.5 and 4088.
+
 ## Selecting a node PSF slice
 
 A CRDS ePSF reference file tabulates PSFs on a grid of detector positions,
@@ -191,7 +195,8 @@ afr = af["roman"]
 data = afr["psf"][]  # Julia order: (x, y, grid_index, spectral_type, defocus)
 stamps = [ImagePSF(permutedims(view(data, :, :, i, spectral_idx, defocus_idx));
                     oversampling = afr["meta"]["oversample"]) for i in 1:size(data, 3)]
-model = GriddedPSFModel(stamps, afr["meta"]["pixel_y"], afr["meta"]["pixel_x"])
+# the file's node positions are 0-based full-detector pixels: less 3 for an L2 image's 1-based pixels (above)
+model = GriddedPSFModel(stamps, afr["meta"]["pixel_y"] .- 3, afr["meta"]["pixel_x"] .- 3)
 ```
 
 ## Public API

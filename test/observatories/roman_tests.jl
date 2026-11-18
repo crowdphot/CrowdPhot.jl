@@ -57,8 +57,9 @@ end
 
             model = crds_gridded_epsf(path; defocus = 0, spectral_type = "G2V")
             @test model isa GriddedPSFModel
-            @test model.ygrid == [0.0, 20.0]
-            @test model.xgrid == [0.0, 10.0]
+            # node positions: the file's 0-based full-detector pixels, as L2 1-based pixels (less 3)
+            @test model.ygrid == [-3.0, 17.0]
+            @test model.xgrid == [-3.0, 7.0]
             @test length(model.psfs) == 4
 
             for (i, (mx, my)) in enumerate(marker_xy)
@@ -112,8 +113,8 @@ end
             node = model.psfs[1]
             @test node.oversampling == (3, 3) # read from meta.oversample, not a keyword
             @test node.origin == (y = 3.0, x = 3.0) # default origin: geometric center of a 5x5 stamp
-            @test model.ygrid == [3.0]
-            @test model.xgrid == [7.0]
+            @test model.ygrid == [0.0]
+            @test model.xgrid == [4.0]
 
             model_origin = crds_gridded_epsf(path; origin = (y = 1.0, x = 1.0))
             @test model_origin.psfs[1].origin == (y = 1.0, x = 1.0)
@@ -124,6 +125,20 @@ end
             model_norm = crds_gridded_epsf(path; normalize = true)
             @test sum(model_norm.psfs[1].data) ≈ 9.0 # oversample^2 = 3^2
             @test !(sum(model.psfs[1].data) ≈ 9.0)
+        end
+    end
+
+    @testset "node positions: full-detector 0-based pixels to L2 1-based" begin
+        # CRDS files place a 3x3 grid on the first, central and last science pixels of the 4096-pixel detector,
+        # 0-based (roman_wfi_epsf_0186.asdf's meta.description): those are the L2 image's pixels 1, 2044.5 and 4088.
+        p = [4.0, 2047.5, 4091.0]
+        data = fill(0.001f0, 5, 5, 9, 1, 1)
+        mktempdir() do dir
+            path = _write_synthetic_epsf(dir, data; pixel_x = repeat(p, 3), pixel_y = repeat(p; inner = 3),
+                spectral_type = ["G2V"], defocus = [0])
+            model = crds_gridded_epsf(path)
+            @test model.xgrid == [1.0, 2044.5, 4088.0]
+            @test model.ygrid == [1.0, 2044.5, 4088.0]
         end
     end
 
