@@ -18,7 +18,7 @@ One exposure (or a window of one, a cutout) of a joint fit, on the host.
 - `origin = (r0, c0)`: where `data` lies in its parent image: its pixel `(i, j)` is the parent's
   `(i + r0, j + c0)`.  `to_sky` and `psf` are the parent's, in the parent's pixels; only `data` and
   `weight` are the window.  The fit shifts them itself, and reports positions in the parent's pixels
-  (the result's `maps`).  `(0, 0)` for a whole image.
+  (the result's `maps`).  `(0, 0)` for a whole image; [`cutout`](@ref) makes windows.
 """
 struct JointImage{M <: AbstractMatrix, W <: AbstractMatrix, P, F}
     data::M
@@ -31,10 +31,26 @@ struct JointImage{M <: AbstractMatrix, W <: AbstractMatrix, P, F}
 end
 
 function JointImage(data::AbstractMatrix, weight::AbstractMatrix, psf, to_sky; band, flux_scale::Real = 1, origin = (0, 0))
+    Base.require_one_based_indexing(data, weight)
     size(data) == size(weight) || throw(DimensionMismatch("`data` and `weight` sizes differ: $(size(data)) vs $(size(weight))"))
     flux_scale > 0 || throw(ArgumentError("`flux_scale` must be positive"))
     (length(origin) == 2 && all(o -> o isa Integer, origin)) || throw(ArgumentError("`origin` must be two integers (rows, columns), got $(repr(origin))"))
     return JointImage(data, weight, psf, to_sky, Symbol(band), Float64(flux_scale), NTuple{2, Int}(Tuple(origin)))
+end
+
+"""
+    cutout(im::JointImage, rows, cols) -> JointImage
+
+The window `rows × cols` of `im` (ranges of `im`'s own pixels, so cutouts of cutouts compose): `data` and
+`weight` are each read once as `[rows, cols]` (a parent may be a reader of part of a file), the `origin` is
+`im`'s plus the window's, and `psf`, `to_sky`, `band` and `flux_scale` are `im`'s.
+"""
+function cutout(im::JointImage, rows::AbstractUnitRange{<:Integer}, cols::AbstractUnitRange{<:Integer})
+    rows, cols = UnitRange{Int}(rows), UnitRange{Int}(cols)     # an offset-indexed range would slice to offset axes
+    (!isempty(rows) && !isempty(cols) && issubset(rows, axes(im.data, 1)) && issubset(cols, axes(im.data, 2))) ||
+        throw(ArgumentError("cutout rows $rows, cols $cols must be non-empty and within the image's axes $(axes(im.data))"))
+    return JointImage(im.data[rows, cols], im.weight[rows, cols], im.psf, im.to_sky; im.band, im.flux_scale,
+                      origin = im.origin .+ (first(rows) - 1, first(cols) - 1))
 end
 
 # The image's map from its own (window) pixels to the sky: the parent's `to_sky`, shifted by the origin.

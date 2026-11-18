@@ -274,17 +274,11 @@ _tile_frame(frame, (pr, pc), offset) = TanGrid(frame.ra0, frame.dec0, frame.scal
 _parent(images::AbstractDict, c) = images[c.name]
 _parent(images::AbstractVector, c) = images[c.image]
 
-# The tile's cutouts as `JointImage`s and their parent indices: one range read of each parent's
-# `weight` and `data` (the lazy-input contract), leaving out cutouts without a positive finite weight.
+# The tile's cutouts as `JointImage`s and their parent indices, leaving out cutouts without a positive finite weight.
 function _cutouts(images, t)
-    ws = [_parent(images, c).weight[c.rows, c.cols] for c in t.cutouts]
-    keep = findall(w -> any(x -> isfinite(x) && x > 0, w), ws)
-    cuts = map(keep) do k
-        c = t.cutouts[k]; im = _parent(images, c)
-        r0, c0 = first(c.rows) - 1, first(c.cols) - 1
-        JointImage(im.data[c.rows, c.cols], ws[k], im.psf, im.to_sky; im.band, im.flux_scale, origin = im.origin .+ (r0, c0))
-    end
-    return cuts, [t.cutouts[k].image for k in keep]
+    cuts = [cutout(_parent(images, c), c.rows, c.cols) for c in t.cutouts]
+    keep = findall(ci -> any(x -> isfinite(x) && x > 0, ci.weight), cuts)
+    return cuts[keep], [t.cutouts[k].image for k in keep]
 end
 
 """

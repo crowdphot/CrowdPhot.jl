@@ -26,7 +26,7 @@ import ..PSF
 using ..PSF: CircularGaussianPRF, ImagePSF, GriddedPSFModel
 using ..Background: MeanBackground, MedianBackground, SExtractorBackground, MMMBackground, StdRMS, MADStdRMS
 
-export TanGrid, world_to_grid, grid_to_world, oversample, fits_wcs, PolyMap, JointImage, JointScene
+export TanGrid, world_to_grid, grid_to_world, oversample, fits_wcs, PolyMap, JointImage, JointScene, cutout
 export JointDetector, JointFitOptions, JointLoopOptions, PSFRefineOptions, fit_joint_multipass, fit_joint_tiled, plan_tiles, coadd
 export ImageFootprint, fit_tile, merge_tiles, write_plan, read_plan, read_job
 export NeighborList, pairs_within, cross_pairs, nearest_within

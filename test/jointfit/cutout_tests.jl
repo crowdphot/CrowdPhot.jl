@@ -64,3 +64,18 @@ end
     @test median(dp) < 0.005 && abs(median(df)) < 0.05
     @test maximum(dp) < 0.06 && maximum(abs, df) < 0.4
 end
+
+@testset "cutout" begin
+    p = parent_image()
+    full = JointImage(p.data, p.weight, p.psf, p.to_sky; band = :A, flux_scale = 2.0)
+    c = cutout(full, 31:130, 21:140)
+    @test c.origin == (30, 20) && c.data == p.data[31:130, 21:140] && c.weight == p.weight[31:130, 21:140]
+    @test c.to_sky === full.to_sky && c.psf === full.psf && c.band == :A && c.flux_scale == 2.0
+    # cutouts of cutouts compose, in the inner image's own pixels
+    cc = cutout(c, 11:40, 6:25)
+    @test cc.origin == (40, 25) && cc.data == p.data[41:70, 26:45] && J._window_sky(cc)(1, 1) == p.to_sky(41, 26)
+    @test cc.data == cutout(full, 41:70, 26:45).data
+    @test_throws "must be non-empty and within the image's axes" cutout(c, 0:10, 1:5)
+    @test_throws "must be non-empty and within the image's axes" cutout(c, 1:10, 1:200)
+    @test_throws "must be non-empty and within the image's axes" cutout(c, 5:4, 1:5)
+end
