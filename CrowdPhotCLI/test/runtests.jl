@@ -169,8 +169,17 @@ end
     @test_throws "--image needs" find_image(ims, "")
     write(joinpath(dir, "images.txt"), "a/x.asdf\nb/x.fits\n")
     @test_throws "image names must be unique" read_images(load_config(file))
+    write(joinpath(dir, "images.txt"), "a/Foo.asdf\nb/foo.fits\n")         # one output on a filesystem that ignores case
+    @test_throws "image names must be unique, ignoring case" read_images(load_config(file))
     write(joinpath(dir, "images.txt"), "a/0123.fits\n")
     @test_throws "image names can't be only digits" read_images(load_config(file))
+    # names in the forms of the run's bookkeeping beside each output; near misses are fine
+    for bad in ("x.running", "x.failed", "x.tmp-abcdefgh", "x.old-ABCD1234", "x.FAILED", "x.Running", "x.TMP-abcdefgh")
+        write(joinpath(dir, "images.txt"), "a/$bad.asdf\n")
+        @test_throws "image names can't end in .running or .failed" read_images(load_config(file))
+    end
+    write(joinpath(dir, "images.txt"), "a/run.tmp-test.asdf\nb/x.tmp-abcdefghi.asdf\nc/x.failedrun.asdf\n")
+    @test length(read_images(load_config(file))) == 3
     write(joinpath(dir, "images.txt"), "\n")
     @test_throws "lists no images" read_images(load_config(file))
     _, f = scratch_run(replace(BASE, "data_dir = \"data\"\n" => "instrument = \"hst\"\n"))
@@ -206,7 +215,10 @@ end
     root = mktempdir()
     out = joinpath(root, "photometry", "image", "r01")
     tmp = temp_dir(out)
-    @test is_temp_dir(tmp, out) && startswith(basename(tmp), ".r01.tmp-") && !is_temp_dir(joinpath(root, "elsewhere"), out)
+    @test is_temp_dir(tmp, out) && startswith(basename(tmp), "r01.tmp-") && !is_temp_dir(joinpath(root, "elsewhere"), out)
+    # exactly temp_dir's form: another output's folders don't match, even one whose name begins with this one's
+    o2 = joinpath(dirname(out), "r01.tmp-bar")
+    @test is_temp_dir(temp_dir(o2), o2) && !is_temp_dir(temp_dir(o2), out) && !is_temp_dir(joinpath(dirname(out), "r01.tmp-abc"), out) && !is_temp_dir(joinpath(dirname(out), "r01.tmp-abcdefghi"), out)
     mkpath(joinpath(tmp, "sub"))
     write(joinpath(tmp, "catalog.parquet"), "catalog bytes")
     write(joinpath(tmp, "sub", "psf.fits"), "psf bytes")
@@ -248,7 +260,7 @@ end
     tmp3 = temp_dir(out); mkdir(tmp3); write(joinpath(tmp3, "catalog.parquet"), "new catalog")
     write_record(tmp3, Dict{String, Any}("stage" => "test3"))
     @test install!(tmp3, out; current = rec -> false) && finished_record(out)["stage"] == "test3"
-    @test isempty(filter(n -> startswith(n, ".r01"), readdir(dirname(out))))       # no temporary or old folder left
+    @test isempty(filter(n -> n != "r01" && startswith(n, "r01"), readdir(dirname(out))))       # no temporary or old folder left
     # an unfinished output (an interrupted copy) is replaced
     rm(joinpath(out, "record.toml"))
     tmp4 = temp_dir(out); mkdir(tmp4); write(joinpath(tmp4, "a"), "a")
@@ -270,7 +282,7 @@ end
     @test_throws Exception install!(joinpath(root, "no-such-tmp"), out; current = rec -> false)
     @test finished_record(out)["stage"] == "test5" && isempty(filter(n -> occursin(".old-", n), readdir(dirname(out))))
     # a crash between a replacement's two moves: the finished output moved aside is put back
-    old = joinpath(dirname(out), ".r01.old-abcdefgh")
+    old = joinpath(dirname(out), "r01.old-abcdefgh")
     mv(out, old)
     @test (@test_logs (:warn, r"put back the finished output") recover_swap!(out)) && finished_record(out)["stage"] == "test5" && !ispath(old)
     @test !recover_swap!(out)
@@ -434,23 +446,67 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
     @test code == 1 && occursin("placeholder image r01_cal failed: value must not be negative", text) && occursin("2 failed", text)
     @test !ispath(joinpath(dir2, "run", "placeholder", "r01_cal")) && isempty(filter(endswith(".running"), readdir(joinpath(dir2, "run", "placeholder"))))
     @test isempty(filter(n -> occursin(".tmp-", n), readdir(joinpath(dir2, "run", "placeholder"))))
+    # each failure is recorded beside its output, with its host, time and error
+    out2 = [joinpath(dir2, "run", "placeholder", n) for n in ("r01_cal", "r02_cal")]
+    f1 = CrowdPhotCLI.read_toml(CrowdPhotCLI.failed_file(out2[1]))
+    @test f1["error"] == "value must not be negative" && f1["host"] == gethostname() && f1["pid"] == getpid() && endswith(f1["time"], "Z")
+    @test isfile(CrowdPhotCLI.failed_file(out2[2]))
     write(file2, BASE * "[placeholder]\nvalue = 13\n")
     code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file2, "--image", "1"]))
     @test code == 1 && occursin("an unexpected failure", text) && occursin("Stacktrace", text)
+    f1 = CrowdPhotCLI.read_toml(CrowdPhotCLI.failed_file(out2[1]))                 # the latest attempt's, with its trace
+    @test f1["error"] == "an unexpected failure" && !isempty(f1["trace"])
+    # a later attempt removes the file when it takes the claim, so a finished output has none
+    write(file2, BASE * "[placeholder]\nvalue = 2\n")
+    code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file2]))
+    @test code == 0 && occursin("2 finished", text) && !any(isfile ∘ CrowdPhotCLI.failed_file, out2)
+    # a stage without claims: a failure is recorded too, and a later success removes it, though no claim cleared it;
+    # it sweeps no temporary folders, since nothing stops two runs of it at once
+    let s = CrowdPhotCLI.STAGES["placeholder image"]
+        serial = Stage(name = "placeholder serial", table = s.table, unit = s.unit, parallel = false, fits = s.fits,
+                       settings = s.settings, units = s.units, inputs = s.inputs, run = s.run)
+        dir6, file6 = scratch_run(BASE * "[placeholder]\nvalue = -1\n")
+        out6 = joinpath(dir6, "run", "placeholder", "r01_cal")
+        code, _ = capture(() -> run_stage(serial, load_config(file6)))
+        @test code == 1 && isfile(CrowdPhotCLI.failed_file(out6))
+        stray = joinpath(dirname(out6), "r01_cal.tmp-ffffffff"); mkpath(stray)
+        write(file6, BASE * "[placeholder]\nvalue = 2\n")
+        code, _ = capture(() -> run_stage(serial, load_config(file6)))
+        @test code == 0 && finished_record(out6) !== nothing && !isfile(CrowdPhotCLI.failed_file(out6)) && isdir(stray)
+    end
+
+    # what killed or interrupted attempts left (their temporary folders, a .failed file) is deleted by the unit that next
+    # takes the output's claim; another output's folders and a moved-aside output (.old-) are not
+    dir5, file5 = scratch_run(BASE * "[placeholder]\nvalue = 2\n")
+    p5 = joinpath(dir5, "run", "placeholder"); out5 = joinpath(p5, "r01_cal"); mkpath(p5)
+    left = [joinpath(p5, "r01_cal.tmp-$s") for s in ("aaaaaaaa", "bbbbbbbb")]
+    foreach(d -> (mkpath(d); write(joinpath(d, "partial.txt"), "half a result")), left)
+    keep = [joinpath(p5, "r01_calx.tmp-cccccccc"), joinpath(p5, "r02_cal.tmp-dddddddd"), joinpath(p5, "r01_cal.tmp-bar.tmp-eeeeeeee")]
+    foreach(mkpath, keep)
+    write(CrowdPhotCLI.failed_file(out5), "error = \"an old failure\"\n")
+    # while another live unit holds the claim, nothing is touched
+    live5 = try_claim(out5, temp_dir(out5); interval = 0.4)
+    code, text = capture(() -> run_stage(CrowdPhotCLI.STAGES["placeholder image"], load_config(file5); claim_interval = 0.4))
+    @test code == 0 && occursin("1 running elsewhere", text) && all(isdir, left) && isfile(CrowdPhotCLI.failed_file(out5))
+    release!(live5)
+    code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file5]))
+    @test code == 0 && finished_record(out5) !== nothing && !any(ispath, left) && !isfile(CrowdPhotCLI.failed_file(out5))
+    # r02_cal's own attempt cleared its leftover; the folder of an output whose name only begins the same is kept
+    @test isdir(keep[1]) && !ispath(keep[2]) && isdir(keep[3])     # keep[3]: a temporary folder of an output "r01_cal.tmp-bar"
 
     # a crash during a replacement hid a stale finished output: preflight puts it back, so the stale error comes
     # before any work, and the unit with no output isn't computed
     dir4, file4 = scratch_run(BASE * "[placeholder]\nvalue = 2\n")
     @test capture(() -> CrowdPhotCLI.main(["placeholder", "image", file4]))[1] == 0
     outs4 = [joinpath(dir4, "run", "placeholder", n) for n in ("r01_cal", "r02_cal")]
-    mv(outs4[2], joinpath(dirname(outs4[2]), ".r02_cal.old-abcdefgh")); rm(outs4[1]; recursive = true)
+    mv(outs4[2], joinpath(dirname(outs4[2]), "r02_cal.old-abcdefgh")); rm(outs4[1]; recursive = true)
     write(file4, BASE * "[placeholder]\nvalue = 3\n")
     RUNS[] = 0
     code, text = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file4]))
     @test code == 1 && RUNS[] == 0 && occursin("put back the finished output", text) && occursin("1 finished unit is stale", text) && isdir(outs4[2])
 
     # ... also when the crashed unit's claim is still there: preflight waits one interval, and takes the dead claim over
-    mv(outs4[2], joinpath(dirname(outs4[2]), ".r02_cal.old-ijklmnop")); rm(outs4[1]; recursive = true, force = true)
+    mv(outs4[2], joinpath(dirname(outs4[2]), "r02_cal.old-ijklmnop")); rm(outs4[1]; recursive = true, force = true)
     write(claim_file(outs4[2]), sprint(io -> TOML.print(io, Dict("host" => "node7", "pid" => 1, "counter" => 3, "interval" => 0.3, "token" => "dead", "temp" => ""))))
     write(file4, BASE * "[placeholder]\nvalue = 4\n")
     err, text = capture(() -> try run_stage(CrowdPhotCLI.STAGES["placeholder image"], load_config(file4); claim_interval = 0.3) catch e; e end)

@@ -36,7 +36,8 @@ image_name(path::AbstractString) = first(splitext(basename(path)))
 
 The run's images from `[images].list`, one path per line (blank lines and lines starting with `#` skipped).  With
 `[images].data_dir` every path is relative to it (a leading `/` included); without, a relative path is relative to
-the configuration's folder.  Names must be unique, and not only digits (which `--image` reads as an index).
+the configuration's folder.  Names must be unique, not only digits (which `--image` reads as an index), and not in the
+forms of the run's bookkeeping beside each output (`reserved_name`).
 """
 function read_images(cfg::Config)
     s = images_settings(cfg)
@@ -51,13 +52,16 @@ function read_images(cfg::Config)
     isempty(images) && cli_error("[images].list $(repr(s.list)) lists no images")
     byname = Dict{String, Vector{String}}()
     for im in images
-        push!(get!(byname, im.name, String[]), im.path)
+        push!(get!(byname, lowercase(im.name), String[]), im.path)     # in any case: a filesystem may ignore it
     end
     dups = sort!([n for (n, ps) in byname if length(ps) > 1])
-    isempty(dups) || cli_error("image names must be unique (a name is the file name without folders or extension): " *
+    isempty(dups) || cli_error("image names must be unique, ignoring case (a name is the file name without folders or extension): " *
                                join(("$(repr(n)) from $(join(byname[n], ", "))" for n in dups), "; "))
     digits = [im.name for im in images if all(isdigit, im.name)]
     isempty(digits) || cli_error("image names can't be only digits, which --image reads as an index: $(join(repr.(digits), ", "))")
+    reserved = [im.path for im in images if reserved_name(im.name)]
+    isempty(reserved) || cli_error("image names can't end in .running or .failed, or in .tmp- or .old- and 8 letters or digits, " *
+                                   "the names of the run's bookkeeping beside each output: $(join(repr.(reserved), ", "))")
     return images
 end
 

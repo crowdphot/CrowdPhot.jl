@@ -32,6 +32,63 @@ The fitted pixel positions do not depend on the astrometry: it changes only the 
 refit follows it. The file's WCS is never rewritten; the correction is written as data (`astrometry.toml`), and
 applied to the catalog's sky positions.
 
+## [Running in parallel](@id cli_photometry_image_parallel)
+
+Each image is fitted alone, so the images can be fitted at the same time, in separate processes. A process pays a fixed
+cost before its first fit: starting Julia and compiling CrowdPhot's code, which can take minutes. One image's fit takes
+about a minute on a GPU, so the cost is worth spreading over several images per process. There are three ways to run
+the stage.
+
+- **One process for every image**: `crowdphot photometry image config.toml`. It fits the images one after another and
+  skips those already finished.
+- **Several processes, each running the whole stage**: the same command, started `n` times. Each process takes the next
+  image no other process has claimed ([claims](@ref cli)), so together they work through the list as a pool, each
+  paying its start-up cost once. A process that finds an image claimed moves on, and at the end waits one interval
+  (60 seconds) on the claims it found, to take over any whose process died.
+- **A fixed set of images per process**: `crowdphot photometry image config.toml --task i/n`, with `i` from 1 to `n`.
+  Task `i` takes the images `i`, `i + n`, `i + 2n` and so on. The tasks never contend for an image, and they divide the
+  work correctly even on a filesystem that cannot create a file atomically, where claims are not reliable. This suits a
+  job array. `--image k` runs a single image instead, which is the simplest job array but pays the start-up cost once
+  per image.
+
+A process uses one device: run one process per GPU (see [Backend and precision](@ref cli_backend)). Any of these can be
+run again after some images failed or were cut short: finished images are skipped, and only the rest are fitted.
+
+**On a SLURM cluster.** SLURM runs a batch script (submitted with `sbatch`) on a cluster's compute nodes. Its *job
+array* option runs the same script many times as separate *tasks*, each with its own number, which the script reads
+from an environment variable. A script that divides `photometry image` between 20 tasks, one GPU each:
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=crowdphot-image   # a label for the job in SLURM's listings and logs
+#SBATCH --array=1-20        # 20 tasks, numbered 1 to 20 (append %5, as 1-20%5, to run at most 5 at once)
+#SBATCH --gpus=1            # one GPU per task (some clusters spell this --gres=gpu:1)
+#SBATCH --cpus-per-task=8   # threads for the CPU work beside the GPU
+#SBATCH --mem=16G           # memory per task: one full Roman detector's fit needs a few GB
+#SBATCH --time=04:00:00     # each task's time limit
+#SBATCH --signal=TERM@120   # the SIGTERM 120 s before the time limit, not at it, so a task can stop cleanly
+#SBATCH --output=logs/%x_%A_%a.out   # each task's log: job name, array number, task number (make logs/ first)
+srun crowdphot photometry image config.toml --task $SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT
+```
+
+`SLURM_ARRAY_TASK_ID` is the task's number, and `SLURM_ARRAY_TASK_COUNT` the number of tasks, which are the `i` and `n`
+of `--task`. `srun` runs the command as a *job step*, which is what `--signal` sends its early SIGTERM to; a command
+started by the script without it would not receive that signal. Each task then fits about one twentieth of the images, and pays the start-up cost once. If some tasks fail,
+or run out of time, submitting the same script again fits only the images left.
+
+SLURM writes each task's output to a log, by default `slurm-<array number>_<task number>.out` in the folder the job was
+submitted from, or where `--output` says (as in the script above, which also names the logs after the job). These
+logs are SLURM's: each submission writes new ones, and CrowdPhot never reads them, since each image's record keeps its
+warnings and a failed image's `<image>.failed` file its error, so they can be deleted at any time. SLURM does not create the
+folder `--output` names, so it must exist before the job is submitted. A cluster's own documentation gives
+its partitions, GPU types and limits, which set the values above; `--partition` chooses where the tasks run.
+
+- The array must be numbered from 1 (`--array=1-20`, not `0-19`), since `--task` numbers its tasks from 1.
+- The numbers must have no gaps or steps (not `--array=1-20:2` or `--array=1,3,7`), since `SLURM_ARRAY_TASK_COUNT` counts
+  the tasks rather than giving the largest number.
+- The resource lines differ between clusters: some ask for GPUs with `--gres` rather than `--gpus`, and some require a
+  `--partition` or an `--account`.
+
 ## Configuration
 
 This stage reads the run-wide settings ([Configuration](@ref cli)): the images and their loader (`[images]`), the

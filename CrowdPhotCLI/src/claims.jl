@@ -57,7 +57,7 @@ read_claim(file::AbstractString) = read_toml(file)
 
 # Replace the claim file's contents in one step, so a reader never sees half of it.
 function _write_claim(file, info)
-    tmp = file * ".tmp-" * randstring(6)
+    tmp = file * ".tmp-" * randstring(8)
     open(io -> TOML.print(io, info; sorted = true), tmp, "w")
     Base.Filesystem.rename(tmp, file)
 end

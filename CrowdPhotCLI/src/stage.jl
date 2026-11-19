@@ -198,7 +198,7 @@ du(path::AbstractString) = isfile(path) ? filesize(path) : sum((filesize(joinpat
 
 The outputs in `dir` (where a stage's unit outputs are) that none of the run's `units` is any more, with their size
 in bytes: an image since removed from the list, a tile whose identity changed.  They are never removed automatically
-(docs: "Orphaned outputs").  Temporary folders and claims (hidden, or ending in `.running`) are not outputs.
+(docs: "Orphaned outputs").  The run's bookkeeping beside the outputs (working folders, markers) is not an output.
 """
 function orphans(dir::AbstractString, units::AbstractVector{Unit})
     isdir(dir) || return Tuple{String, Int}[]
@@ -206,7 +206,7 @@ function orphans(dir::AbstractString, units::AbstractVector{Unit})
     found = Tuple{String, Int}[]
     for n in readdir(dir)
         p = joinpath(dir, n)
-        (startswith(n, ".") || endswith(n, ".running") || !isdir(p) || p in current) && continue
+        (startswith(n, ".") || reserved_name(n) || !isdir(p) || p in current) && continue
         push!(found, (p, du(p)))
     end
     return found
@@ -216,7 +216,7 @@ end
 function _needs_recovery(u::Unit)
     o = _strip(u.output)
     finished_record(o) === nothing || return false
-    return isdir(dirname(o)) && any(n -> startswith(n, "." * basename(o) * ".old-"), readdir(dirname(o)))
+    return isdir(dirname(o)) && any(n -> _is_work(joinpath(dirname(o), n), o, "old"), readdir(dirname(o)))
 end
 
 function _recover_claimed!(u::Unit, claim_interval)
@@ -290,8 +290,9 @@ function run_unit(ctx::Context, u::Unit, setup::RecordingLogger; mode::Symbol = 
     end
     current(rec) = isempty(unit_changes(rec, ctx.options, stage.inputs(ctx, u)))
     try
-        # now that no other unit works on it: a finished output current is done; a stale one, as the mode says
-        claim === nothing || recover_swap!(u.output)
+        # now that no other unit works on it (claimed): clear what earlier attempts left (their temporary folders, a
+        # `.failed` file); a finished output current is done; a stale one, as the mode says
+        claim === nothing || (recover_swap!(u.output); clear_attempts!(u.output))
         if (rec = finished_record(u.output)) !== nothing
             changes = unit_changes(rec, ctx.options, stage.inputs(ctx, u))
             isempty(changes) && return :skipped
@@ -312,14 +313,20 @@ function run_unit(ctx::Context, u::Unit, setup::RecordingLogger; mode::Symbol = 
         end
         write_record(tmp, record)
         on_stale = mode === :rerun ? :replace : mode === :keep ? :keep : :fail
-        return install!(tmp, u.output; current, on_stale) ? :finished : :skipped
+        installed = install!(tmp, u.output; current, on_stale)
+        # a stage without claims cleared no earlier failure when it started: its finished output now has none
+        installed && rm(failed_file(u.output); force = true)
+        return installed ? :finished : :skipped
     catch err
+        bt = catch_backtrace()
         rm(tmp; recursive = true, force = true)
+        # an interrupt, or a backend the run can't use, stops the run rather than failing this unit
         err isa Union{InterruptException, BackendUnavailable} && rethrow()
+        write_failed(u.output, err, bt)
         if err isa Union{CLIError, ArgumentError}
             @error "$(stage.name) $(u.name) failed: $(sprint(showerror, err))"
         else
-            @error "$(stage.name) $(u.name) failed" exception = (err, catch_backtrace())
+            @error "$(stage.name) $(u.name) failed" exception = (err, bt)
         end
         return :failed
     finally

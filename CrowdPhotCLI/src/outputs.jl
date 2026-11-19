@@ -9,15 +9,72 @@ const RECORD = "record.toml"
 
 _strip(p) = rstrip(p, ['/', '\\'])
 
-"The temporary folder a unit builds `output` in: beside it (so the move is a rename where possible), hidden, and named after it, so one a killed unit leaves is recognizable."
-temp_dir(output::AbstractString) = (o = _strip(output); joinpath(dirname(o), "." * basename(o) * ".tmp-" * randstring(8)))
+# The run's bookkeeping beside an output: its working folders (the temporary folder a unit builds it in, `.tmp-`; an
+# output moved aside while its replacement moves in, `.old-`), each the output's name, the kind and 8 random letters or
+# digits, and its markers (`.running`, `.failed`).  No image may be named in these forms (`reserved_name`), so none of
+# them is another output.
+_work_dir(output, kind) = _strip(output) * "." * kind * "-" * randstring(8)
+_is_work(path, output, kind) =
+    (p = _strip(output) * "." * kind * "-"; q = _strip(path); startswith(q, p) && occursin(r"^[A-Za-z0-9]{8}$", SubString(q, ncodeunits(p) + 1)))
 
-"Whether `dir` has the form of one of `output`'s temporary folders, the only kind a takeover deletes."
-is_temp_dir(dir::AbstractString, output::AbstractString) =
-    (o = _strip(output); d = _strip(dir); dirname(d) == dirname(o) && startswith(basename(d), "." * basename(o) * ".tmp-"))
+"""
+Whether the name `n` has the form of the run's bookkeeping (`<x>.running`, `<x>.failed`, `<x>.tmp-` or `<x>.old-` and 8
+letters or digits), which an image's name can't have.  In any case, since filesystems that ignore case (macOS's and
+Windows' defaults) would make `x.FAILED` the same file as `x.failed`.
+"""
+reserved_name(n::AbstractString) = occursin(r"\.(running|failed|(tmp|old)-[a-z0-9]{8})$"i, n)
+
+"The temporary folder a unit builds `output` in: beside it, so the move is a rename where possible."
+temp_dir(output::AbstractString) = _work_dir(output, "tmp")
+
+"Whether `dir` is one of `output`'s temporary folders, the only kind a takeover or a new attempt deletes."
+is_temp_dir(dir::AbstractString, output::AbstractString) = _is_work(dir, output, "tmp")
+
+"The file beside `output` that describes its latest attempt, when that attempt failed with an error."
+failed_file(output::AbstractString) = _strip(output) * ".failed"
+
+"""
+    clear_attempts!(output)
+
+Delete what earlier attempts at `output` left: every temporary folder of it (a killed unit leaves its own, and so does
+one interrupted after its exit hook released its claim) and its `.failed` file.  Only for an output whose claim the
+caller holds: nothing else stops another process from working on it (two runs of a stage without claims, say).
+"""
+function clear_attempts!(output::AbstractString)
+    o = _strip(output); d = dirname(o)
+    isdir(d) || return nothing
+    for n in readdir(d)
+        p = joinpath(d, n)
+        is_temp_dir(p, o) && rm(p; recursive = true, force = true)
+    end
+    rm(failed_file(o); force = true)
+    return nothing
+end
+
+"""
+    write_failed(output, err, backtrace)
+
+Record that the attempt at `output` failed with `err`: its host, process, time, error and trace, in `output`'s
+`.failed` file, written in one step so a reader never sees half of it.  Best effort: a failure to write it is a
+warning, not an error, since the unit has failed already.
+"""
+function write_failed(output::AbstractString, err, backtrace)
+    file = failed_file(output)
+    info = Dict{String, Any}("host" => gethostname(), "pid" => getpid(), "time" => Dates.format(Dates.now(Dates.UTC), "yyyy-mm-ddTHH:MM:SS") * "Z",
+                             "error" => sprint(showerror, err), "trace" => sprint(Base.show_backtrace, backtrace))
+    try
+        mkpath(dirname(file))
+        tmp = file * ".tmp-" * randstring(8)
+        open(io -> TOML.print(io, info; sorted = true), tmp, "w")
+        Base.Filesystem.rename(tmp, file)
+    catch e
+        @warn "could not record the failure in $file: $(sprint(showerror, e))"
+    end
+    return nothing
+end
 
 # The name an output is moved aside to while its replacement is moved in.
-_old_dir(output) = joinpath(dirname(output), "." * basename(output) * ".old-" * randstring(8))
+_old_dir(output) = _work_dir(output, "old")
 
 """
     recover_swap!(output) -> Bool
@@ -32,8 +89,8 @@ function recover_swap!(output::AbstractString)
     isdir(dirname(output)) || return false
     finished_record(output) === nothing || return false
     for n in readdir(dirname(output))
-        startswith(n, "." * basename(output) * ".old-") || continue
         old = joinpath(dirname(output), n)
+        _is_work(old, output, "old") || continue
         finished_record(old) === nothing && continue
         try
             ispath(output) && rm(output; recursive = true, force = true)

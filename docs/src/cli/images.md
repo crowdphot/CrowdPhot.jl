@@ -22,9 +22,12 @@ is `#`, which makes it a comment; a `#` later in a line is part of the path, sin
 
 An image's *name* is its file name without folders or final extension: `/data/r0102/image.asdf` is `image`. Every
 output, record and plan refers to an image by its name, and `--image` takes it. Names must be unique within a run,
-so two paths whose file names differ only in folder or extension (`a/image.asdf` and `b/image.fits`) are an error.
+ignoring case, so two paths whose file names differ only in folder, extension or case (`a/image.asdf` and
+`b/Image.fits`) are an error: a filesystem that ignores case (macOS's and Windows' defaults) would give them one output.
 Observatories generally name files uniquely (by observation and time), so this only rejects files renamed to collide.
-A name made only of digits is also an error, since `--image` reads digits as an index.
+A name made only of digits is also an error, since `--image` reads digits as an index. So is a name in the form of the
+run's own bookkeeping beside each output ([the rules](@ref cli)): one ending in `.running` or `.failed`, or in `.tmp-`
+or `.old-` and 8 letters or digits, case insensitive. No observatory names files that way.
 
 The loader is `[images].instrument`: `"roman"` (the default) or `"generic"`.
 

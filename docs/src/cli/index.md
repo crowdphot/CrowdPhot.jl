@@ -28,7 +28,7 @@ catalog from them.
 ## Invocation
 
 ```
-crowdphot <command> <config.toml> [--image k | --job j | --cell c] [--rerun-stale | --keep-stale]
+crowdphot <command> <config.toml> [--image k | --job j | --cell c | --task i/n] [--rerun-stale | --keep-stale]
 ```
 
 Without a unit, a command runs every unit of its stage and skips those already finished. With one, it runs only
@@ -37,6 +37,15 @@ no longer match the configuration ([stale units](@ref cli_stale)). `--image` tak
 index in the run's image list (a value of digits only, as a SLURM `--array=1-100` gives) or its name (anything
 else). The index counts the whole list, so `--image 7` is the list's seventh image even when a stage leaves some
 images out.
+
+`--task i/n` makes the process task `i` of `n` tasks that divide a stage between them, with `i` from 1 to `n`. In
+`photometry image` and `merge`, whose units are independent images and cells, task `i` takes the units `i`, `i + n`,
+`i + 2n` and so on, in the order of the run's image list or of the cells. Taking every `n`th unit, rather than a block
+of them, spreads costly neighbors (the images of a crowded detector, say) over the tasks. A task skips its finished
+units and claims each one it works on (below), so it can be run again after a failure, and alongside other processes
+running the same stage. `--task` serves job arrays, whose `n` tasks then divide the stage without contending for the
+same units. `--image`, `--job`, `--cell` and `--task` are exclusive. `photometry joint` takes `--job` instead, since its
+plan already groups tiles into jobs by memory.
 
 Two commands are not stages:
 
@@ -253,8 +262,10 @@ The run's images, how they are named, and the loaders that read them for every s
   another unit is working and this one skips the output; if not, the other unit died, and this one takes over the
   claim, deletes the dead unit's temporary folder, and does the work. A file that a crash left empty or cut short is
   judged the same way. Claims found are waited on together, one interval for all of them. This compares no clocks and
-  reads no file metadata. A unit that finishes, fails, or is interrupted or cancelled (including Slurm's SIGTERM)
-  removes its file; one that crashes leaves it, which is what the counter is for. The counter is kept on Julia's
+  reads no file metadata. A unit that finishes or fails removes its file. A unit that is interrupted or cancelled
+  (Ctrl-C, or the SIGTERM with which SLURM cancels a job or ends it at its time limit) removes it too, but only on a
+  best-effort basis: SLURM follows its SIGTERM with a SIGKILL after a grace period the cluster sets, and a killed
+  process can do nothing. One that is killed or crashes leaves its file, which is what the counter is for. The counter is kept on Julia's
   interactive thread, which Julia 1.12 starts by default, so that a unit busy computing on the others still counts;
   a process started without one (`--threads=N,0`) can be taken for dead while it computes.
   Claims are best effort. Where the filesystem can create a file only if it doesn't exist (local disks, NFS), two
@@ -262,6 +273,25 @@ The run's images, how they are named, and the loaders that read them for every s
   temporary folder: the first to finish moves its folder into place, and the second finds a finished output and
   discards its copy. Results are right either way, since being finished is judged by content (above); only time is
   lost. `crowdphot report` lists the claims, live and dead.
+- **What an attempt leaves, cleared by the next.** Beside each output, the run keeps its bookkeeping under the output's
+  name: its claim (`<output>.running`), the record of a failure (`<output>.failed`, below), the temporary folder a unit
+  builds the output in (`<output>.tmp-` and 8 random letters or digits) and, while a replacement moves in, the finished
+  output moved aside (`<output>.old-` and 8 random letters or digits). An image can't be given one of these names
+  ([Images](@ref cli_images)). A temporary folder is partial, and only an output whose record matches is finished, so a
+  script that reads results should check their records, or use `crowdphot report`. A unit that takes a claim, free or
+  taken over, first deletes every temporary folder of that output, since no other live unit can be working on it. So
+  what a killed or interrupted unit left is deleted by the next attempt at the same output, with no cleanup by hand.
+  Where the filesystem can't create a file atomically and two units hold one claim (above), one can delete the other's
+  folder, which makes that unit fail; the other finishes, so only time is lost. A temporary folder of an output that
+  is never attempted again stays, and `crowdphot report` lists such leftovers apart from the orphaned outputs
+  ([below](@ref cli_orphans)), which are finished results kept on purpose.
+- **Failures recorded where possible.** A unit that fails with an error (rather than being killed) writes an
+  `<output>.failed` file beside its output folder, holding its host, the time, the error and its trace, so that the reason survives the
+  logs. Taking a claim on an output removes its `.failed` file, and so does finishing it, so a `.failed` file
+  always describes the most recent attempt. Beside a finished output, it describes a failed attempt to replace it (a redo of a stale output, say),
+  which left the finished output in place. Writing it is best effort, since a killed unit can't. `crowdphot report`
+  shows an unfinished unit in one of three states: failed (a `.failed` file, with its error), running or killed (a
+  claim, live or dead), or not started (neither).
 - **Recorded.** Each output folder has a `record.toml`: the format version, the versions of CrowdPhot, the command
   line and Julia, the host, the backend the unit ran on, the outputs with their sizes and content hashes, the options
   used (every one, defaults included), the inputs with their content hashes, timings and status, and every warning
