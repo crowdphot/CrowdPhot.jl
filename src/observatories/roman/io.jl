@@ -56,7 +56,7 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photom
   surface brightnesses, so for photometry each pixel is multiplied by its area. `data` is then in calibrated data
   units per pixel, which `jy_per_unit` ([`jansky_per_flux_unit`](@ref)) converts to Jy. The default, `:wcs`, computes
   the map from the file's GWCS: each pixel's solid angle (`GWCS.pixel_area`) divided by `meta.photometry.pixel_area`.
-  It needs no reference file, and it follows the convention of romanisim's photometric keywords exactly. `area` may
+  It needs no reference file. `area` may
   instead be a path to a CRDS area reference file ([`load_area`](@ref)), or a matrix in `(y, x)` order. A CRDS area
   file is relative to its own nominal pixel area (`meta.photometry.pixelarea_steradians`), which can differ from the L2
   file's. Its map is then rescaled by the ratio of the two, so that each pixel's area is its solid angle relative to

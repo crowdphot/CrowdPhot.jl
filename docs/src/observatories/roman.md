@@ -35,8 +35,8 @@ which the calibration multiplies back. It needs no reference file. It can instea
 the path of the CRDS area reference file, or a matrix. A CRDS map is relative to a
 nominal pixel area of its own, so `load_l2` rescales it to the file's, and warns when
 the two differ by more than 1e-4. (They agree in real data. Some simulated files
-differ: one romanisim file was 1% apart from the older map paired with it.) On a 1054
-commissioning file the two routes agree to 0.034%, uniformly, and in shape to a few
+differ: one romanisim file was 1% apart from the older map paired with it.) On
+commissioning data the two routes agree to 0.034%, uniformly, and in shape to a few
 parts in a million. `data` and `err` are multiplied by the map (`err` only with
 `scale_err = true`, the default), and `jy_per_unit` converts the data to janskys.
 `area = nothing` returns the file's arrays as they are, without a calibration. `band`, `detector`, `start_time`

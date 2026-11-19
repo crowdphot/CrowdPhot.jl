@@ -59,7 +59,7 @@ max_order = 3
 | `[photometry.image.loop]` | | overrides `[loop]` (`JointLoopOptions`, including its `background` table) |
 | `[photometry.image.fit]` | | overrides `[fit]` (`JointFitOptions`) |
 | `[photometry.image.detector]` | | overrides `[detector]` (`JointDetector`) |
-| `[photometry.image.psf_refine]` | off | PSF refinement (`PSFRefineOptions`), configured here only: the table turns it on |
+| `[photometry.image.psf_refine]` | off | PSF refinement (`PSFRefineOptions`), configured here only, adding the table turns it on |
 | `[photometry.image.astrometry]` | | the per-image astrometric fit (below); it runs only when the [reference](@ref cli_astrometry_reference) is a catalog |
 
 ### [The starting PSF](@id cli_starting_psf)
@@ -81,8 +81,7 @@ with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
 | `pixel_integration` | `"exact"` | Roman, an older CRDS file whose stamps are optical PSFs: the pixel response integrated `"exact"`ly, or as `"box"`, which reproduces romancal |
 
 Set at most one of `file` and `model`. With neither, a Roman image starts from its CRDS ePSF (the keys marked Roman
-choose which), and a generic image is an error: it has no PSF of its own. A PSF from a file is used as the file
-gives it.
+choose which), and a generic image is an error. A PSF from a file is used as the file gives it.
 
 **A PSF file per image.** A path in `file` may contain `{name}`, replaced by each image's name, and `{band}`, by its
 band; for Roman images, also `{detector}`, by its detector (`WFI02`, say). So
