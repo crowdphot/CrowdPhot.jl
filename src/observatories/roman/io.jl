@@ -30,9 +30,9 @@ end
 
 """
     load_l2(fname; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip,
-            area = nothing, scale_err = true) -> NamedTuple
+            area = :wcs, scale_err = true) -> NamedTuple
 
-Read a Roman WFI Level 2 (calibrated rate) ASDF file, and, given the pixel area map, calibrate it for photometry.
+Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photometry.
 
 # Arguments
 - `fname::AbstractString`: path to the `.asdf` file.
@@ -52,24 +52,29 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file, and, given the pixel area 
 - `uniform_jumps`: with `ramp_weights = :uniform`, what happens on JUMP_DET pixels: `:clip` (default)
   keeps the uniform value unless it differs from the optimal one by more than a cosmic ray's worth,
   `:keep` keeps every one (cosmic rays included), `:data` takes the optimal value on all of them.
-- `area`: the pixel area map, relative to the nominal pixel area (`meta.photometry.pixel_area`): a path to its
-  CRDS reference file ([`load_area`](@ref)), a matrix in `(y, x)` order, or `:wcs`, computed from the file's GWCS
-  (each pixel's solid angle, `GWCS.pixel_area`, divided by `meta.photometry.pixel_area`), which needs no reference file.
-  Roman L2 data are surface brightnesses, so for photometry each pixel is multiplied by its area: `data` is then
-  in calibrated data units per pixel, which [`jansky_per_flux_unit`](@ref) converts to Jy.  Without specifying `area`,
-  the arrays are returned as in the file.  A CRDS area file whose own nominal pixel area differs from
-  `meta.photometry.pixel_area` (by more than 1e-4) gives a warning naming both, as the calibration assumes they agree.
-- `scale_err`: with `area`, multiply the errors by it too (and `var_poisson` by its square), so that they stay
+- `area`: the pixel area map, relative to the nominal pixel area (`meta.photometry.pixel_area`). Roman L2 data are
+  surface brightnesses, so for photometry each pixel is multiplied by its area. `data` is then in calibrated data
+  units per pixel, which `jy_per_unit` ([`jansky_per_flux_unit`](@ref)) converts to Jy. The default, `:wcs`, computes
+  the map from the file's GWCS: each pixel's solid angle (`GWCS.pixel_area`) divided by `meta.photometry.pixel_area`.
+  It needs no reference file, and it follows the convention of romanisim's photometric keywords exactly. `area` may
+  instead be a path to a CRDS area reference file ([`load_area`](@ref)), or a matrix in `(y, x)` order. A CRDS area
+  file is relative to its own nominal pixel area (`meta.photometry.pixelarea_steradians`), which can differ from the L2
+  file's. Its map is then rescaled by the ratio of the two, so that each pixel's area is its solid angle relative to
+  the L2 file's nominal area, which the calibration multiplies back. A ratio that differs from 1 by more than 1e-4 is
+  reported as a warning. For real data the two routes agree in shape to a few parts in a million and in level to a few
+  parts in ten thousand. `area = nothing` returns the file's arrays as they are, without a calibration
+  (`jy_per_unit` is `nothing`).
+- `scale_err`: unless `area = nothing`, multiply the errors by the area map too (and `var_poisson` by its square), so that they stay
   the errors of `data`.
 
 # Returns
-- `data::Matrix{Float32}`: the science array (times the area map, with `area`), 0 wherever `weight` is 0.
+- `data::Matrix{Float32}`: the science array (times the area map, unless `area = nothing`), 0 wherever `weight` is 0.
 - `dq::BitMatrix`: `true` where any of `dq_flags` is set or, with `bad_pixels`,
   where [`bad_pixel_mask`](@ref) fires, i.e. `true` means "bad", matching the
   `bkg_mask` convention of [`CrowdPhot.fit_all_stars_multipass`](@ref).
-- `err::Matrix{Float32}`: the total error array (times the area map, with `area` and `scale_err`).
-- `var_poisson::Matrix{Float32}`: the Poisson variance array (times the area map squared, with `area` and
-  `scale_err`).
+- `err::Matrix{Float32}`: the total error array (times the area map with `scale_err`, unless `area = nothing`).
+- `var_poisson::Matrix{Float32}`: the Poisson variance array (times the area map squared with `scale_err`, unless
+  `area = nothing`).
 - `weight::Matrix{Float32}`: each pixel's inverse variance, `1 / err^2`, and 0 where the pixel is unusable: where
   `dq` is set, or the data or the error is not finite, or the error is not positive.  The weight the fitters take
   (`inv_var` of the single-image fitters, the `weight` of a `JointImage`).
@@ -79,7 +84,7 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file, and, given the pixel area 
 - `start_time::Union{Nothing, DateTime}`: the exposure's start (`meta.exposure.start_time`), to the millisecond.
 - `to_sky`: the map `(y, x) -> (ra, dec)` of the file's GWCS (1-based pixels, degrees), as in
   [`load_footprint`](@ref); `nothing` for a file without one.
-- `jy_per_unit::Union{Nothing, Float64}`: with `area`, Jy per unit of `data` ([`jansky_per_flux_unit`](@ref));
+- `jy_per_unit::Union{Nothing, Float64}`: unless `area = nothing`, Jy per unit of `data` ([`jansky_per_flux_unit`](@ref));
   otherwise `nothing`, as that factor holds only for data multiplied by the area map.  Also `nothing` for a file
   without its photometric calibration (`meta.photometry` missing or null), whose fluxes stay in data units.
 - `n_bad`: with `bad_pixels`, the counts `(; n_err, n_cold, n_hot)` of the pixels
@@ -96,7 +101,7 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file, and, given the pixel area 
     `(y, x)` convention.
 """
 function load_l2(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels::Bool = false, ramp_weights::Symbol = :optimal,
-                 uniform_jumps::Symbol = :clip, area::Union{Nothing, AbstractString, AbstractMatrix{<:Real}, Symbol} = nothing, scale_err::Bool = true)
+                 uniform_jumps::Symbol = :clip, area::Union{Nothing, AbstractString, AbstractMatrix{<:Real}, Symbol} = :wcs, scale_err::Bool = true)
     ramp_weights in (:optimal, :uniform) || throw(ArgumentError("ramp_weights must be :optimal or :uniform, got :$ramp_weights"))
     area isa Symbol && area !== :wcs && throw(ArgumentError("area must be nothing, a path, a matrix or :wcs, not :$area"))
     afr = _roman_tree(_load_asdf(fname), fname)
@@ -154,26 +159,27 @@ end
 # The pixel area map from the GWCS: each pixel's solid angle (within its four corners) over the nominal pixel area the
 # calibration multiplies back (`jansky_per_flux_unit`), so that the two together give each pixel's own solid angle.
 function _wcs_area(wcs, meta, (ny, nx), fname)
-    wcs === nothing && throw(ArgumentError("$fname has no GWCS (meta.wcs), so area = :wcs is unavailable"))
+    wcs === nothing && throw(ArgumentError("$fname has no GWCS (meta.wcs), so area = :wcs (the default) is unavailable; give a CRDS area map, or area = nothing to read the file's arrays without a calibration"))
     p = get(meta, "photometry", nothing)
     nominal = p isa AbstractDict ? get(p, "pixel_area", nothing) : nothing
-    nominal isa Real && isfinite(nominal) && nominal > 0 || throw(ArgumentError("$fname has no meta.photometry.pixel_area to normalize the GWCS's pixel areas by, so area = :wcs is unavailable"))
+    nominal isa Real && isfinite(nominal) && nominal > 0 || throw(ArgumentError("$fname has no meta.photometry.pixel_area to normalize the GWCS's pixel areas by, so area = :wcs (the default) is unavailable; pass area = nothing to read the file's arrays without a calibration"))
     A = GWCS.pixel_area(wcs, 1:nx, 1:ny; origin = 1, with_bounding_box = false)       # indexed [x, y]
     return Matrix{Float32}(permutedims(A) ./ nominal)
 end
 
-# A CRDS area map, relative to its own nominal pixel area; the calibration multiplies back the L2's, so warn when they
-# differ (a simulated L2 file has been seen 1% apart from the older map paired with it).
+# A CRDS area map, relative to its own nominal pixel area, rescaled to be relative to the L2 file's, which the
+# calibration multiplies back (a simulated L2 file has been seen 1% apart from the older map paired with it).
 function _crds_area(path, meta, fname)
     a = load_area(path)
     q = get(a.meta, "photometry", nothing)
     mine = q isa AbstractDict ? get(q, "pixelarea_steradians", nothing) : nothing
     p = get(meta, "photometry", nothing)
     theirs = p isa AbstractDict ? get(p, "pixel_area", nothing) : nothing
-    if mine isa Real && theirs isa Real && abs(mine / theirs - 1) > 1e-4
-        @warn "$(basename(path)) is relative to a nominal pixel area of $mine sr, but $(basename(fname))'s calibration uses $theirs sr (meta.photometry.pixel_area): its fluxes come out $(round(theirs / mine; digits = 5)) times the pixels' solid angles give; area = :wcs uses the GWCS's own areas"
-    end
-    return a.data
+    (mine isa Real && theirs isa Real && isfinite(mine) && isfinite(theirs) && mine > 0 && theirs > 0) || return a.data
+    r = mine / theirs
+    abs(r - 1) > 1e-4 &&
+        @warn "$(basename(path)) is relative to a nominal pixel area of $mine sr, and $(basename(fname))'s calibration uses $theirs sr (meta.photometry.pixel_area). The map is rescaled by $(round(r; digits = 6)), so that each pixel's area is its solid angle relative to the calibration's."
+    return a.data .* Float32(r)
 end
 
 # Whether the file carries the photometric calibration `jansky_per_flux_unit` needs (an uncalibrated exposure has it

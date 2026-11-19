@@ -143,7 +143,7 @@ end
                 "err" => nd(ones(Float16, 8, 8), "float16"),
                 "var_poisson" => nd(ones(Float16, 8, 8), "float16"),
                 "dq" => nd(zeros(UInt32, 8, 8), "uint32"))))
-            Roman.load_l2(l2)
+            Roman.load_l2(l2; area = nothing)      # a synthetic file without a GWCS
             Roman.load_area(l2)
 
             ep = joinpath(dir, "epsf.asdf")

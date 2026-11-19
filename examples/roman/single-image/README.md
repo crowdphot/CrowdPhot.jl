@@ -140,9 +140,10 @@ above the `include` of `crds_query_pythoncall.jl`.
 
 1. CRDS resolves the ePSF and pixel area map for this exposure.
 2. `Roman.load_l2` reads the science array, error array and DQ flags,
-   transposing into CrowdPhot's `(y, x)` convention, and with `area` multiplies
-   the pixel area map into the data and errors. Roman L2 data are in surface
-   brightness units, so this is required for correct fluxes.
+   transposing into CrowdPhot's `(y, x)` convention, and multiplies the pixel
+   area map into the data and errors (here CRDS's, given as `area`; by default
+   it is computed from the file's GWCS). Roman L2 data are in surface brightness
+   units, so this is required for correct fluxes.
 3. Its `weight` is the inverse variance from the error array, zero at DQ-flagged
    and invalid pixels. Zero weight means "ignore this pixel", which is how bad
    pixels are excluded from detection, fitting, and the sky estimate.

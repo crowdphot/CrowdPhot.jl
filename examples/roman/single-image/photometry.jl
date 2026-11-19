@@ -96,9 +96,11 @@ function main(l2_path::AbstractString;
     psf = @step "load ePSF" Roman.crds_gridded_epsf(refs["epsf"]; psf_subtype = "psf")
 
     # Roman L2 data are in surface brightness units, so a pixel's value does
-    # not scale with its area.  Photometry sums pixels, so `area` multiplies the
-    # pixel area map back in (and into the errors); skipping it gives wrong
-    # fluxes, not just imprecise ones.  `weight` is each pixel's inverse
+    # not scale with its area.  Photometry sums pixels, so `load_l2` multiplies
+    # the pixel area map back in (and into the errors); without it fluxes are
+    # wrong, not just imprecise.  Here the map is CRDS's, which `load_l2`
+    # rescales to the file's nominal pixel area; by default it computes the
+    # map from the file's GWCS instead.  `weight` is each pixel's inverse
     # variance, zero at flagged or invalid pixels (whose data are zero), which
     # the fitter keeps out of the detection, the fit and the sky estimate.
     img = @step "load L2" Roman.load_l2(l2_path; area = refs["area"])

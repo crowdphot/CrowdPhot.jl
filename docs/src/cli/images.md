@@ -35,7 +35,7 @@ HDU whose header holds the WCS). The footprints are implemented, for both loader
 
 ## [The Roman loader](@id cli_roman_loader)
 
-`instrument = "roman"` reads an L2 `_cal.asdf` file: data and errors times the pixel area map, weights `1 / err²`,
+`instrument = "roman"` reads an L2 `_cal.asdf` file: data and errors times the pixel area map (`area`), weights `1 / err²`,
 zero where the DQ flags a pixel, the file's GWCS, and the photometric calibration. Its options are the
 `[images.roman]` table:
 
@@ -44,8 +44,12 @@ zero where the DQ flags a pixel, the file's GWCS, and the photometric calibratio
 | `dq_flags` | the loader's | the DQ bit names that mask a pixel |
 | `bad_pixels` | `false` | also mask defects the DQ does not flag (heuristics) |
 | `ramp_weights` | `"optimal"` | `"optimal"`: the file's data; `"uniform"`: the uniformly weighted ramp fit |
+| `area` | `"wcs"` | the pixel area map: `"wcs"` computes it from the file's GWCS (each pixel's solid angle over the file's nominal pixel area); `"crds"` takes the CRDS area reference file, rescaled to the file's nominal pixel area |
 | `scale_err` | `true` | weights ``1/(\sigma \cdot \mathrm{PAM})^2``, as the data are multiplied by the pixel area map |
-| `crds_context` | `"file"` | the CRDS context of the area map and ePSF: each file's own, or a named one |
+| `crds_context` | `"file"` | the CRDS context of the ePSF and, with `area = "crds"`, the area map: each file's own, or a named one |
+
+The two `area` choices agree in shape to a few parts in a million, and in level to a few parts in ten thousand on
+real data. Each image's record names the choice, and with `"crds"` the map's file.
 
 The image's starting PSF (by default its CRDS ePSF) is chosen by the stage that fits it,
 `[photometry.image.psf]` ([`photometry image`](@ref cli_photometry_image)).

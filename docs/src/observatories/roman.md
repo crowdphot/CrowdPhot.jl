@@ -11,14 +11,14 @@ Everything specific to the Nancy Grace Roman Space Telescope lives in the
 
 [`load_l2`](@ref) reads a WFI Level 2 (calibrated rate) file and returns its
 science array, error array, Poisson variance, a boolean bad-pixel mask
-built from the file's DQ array, and each pixel's weight; given the pixel area
-map (`area`), it calibrates them for photometry:
+built from the file's DQ array, and each pixel's weight, and it calibrates them
+for photometry with each pixel's area:
 
 ```julia
 using CrowdPhot: Roman
 
-l2 = Roman.load_l2("r0000101001001001001_0001_wfi01_cal.asdf"; area = "roman_wfi_area_0009.asdf")
-l2.data          # Matrix{Float32}, in (y, x) order, times the area map
+l2 = Roman.load_l2("r0000101001001001001_0001_wfi01_cal.asdf")
+l2.data          # Matrix{Float32}, in (y, x) order, times the pixel area map
 l2.dq            # BitMatrix, `true` where the pixel is flagged
 l2.weight        # Matrix{Float32}: 1 / err², 0 where the pixel is unusable
 l2.jy_per_unit   # Jy per unit of `data`
@@ -27,15 +27,19 @@ l2.band, l2.detector, l2.start_time, l2.to_sky      # from the file's metadata a
 
 A pixel is unusable where its DQ flags are set (`dq`), or its data or error is
 not finite, or its error is not positive: its weight is 0 and its data 0, so it
-stays finite. `weight` is what the fitters take. The area map can be given as
-the path of its CRDS reference file, as a matrix, or as `:wcs`, computed from
-the file's GWCS (each pixel's solid angle over the nominal pixel area
-`meta.photometry.pixel_area`), which needs no reference file. On a 1054
-commissioning file the two agree to 0.034%, uniformly, and in shape to 2 × 10⁻⁵.
-A CRDS map is relative to a nominal pixel area of its own, and `load_l2` warns
-when that differs from the file's, since the calibration assumes they agree.
-With it, `data` and `err` are multiplied by it (`err` only with `scale_err = true`, the default) and
-`jy_per_unit` converts the data to janskys. `band`, `detector`, `start_time`
+stays finite. `weight` is what the fitters take.
+
+The pixel area map (`area`) is, by default, computed from the file's GWCS: each
+pixel's solid angle divided by the nominal pixel area `meta.photometry.pixel_area`,
+which the calibration multiplies back. It needs no reference file. It can instead be
+the path of the CRDS area reference file, or a matrix. A CRDS map is relative to a
+nominal pixel area of its own, so `load_l2` rescales it to the file's, and warns when
+the two differ by more than 1e-4. (They agree in real data. Some simulated files
+differ: one romanisim file was 1% apart from the older map paired with it.) On a 1054
+commissioning file the two routes agree to 0.034%, uniformly, and in shape to a few
+parts in a million. `data` and `err` are multiplied by the map (`err` only with
+`scale_err = true`, the default), and `jy_per_unit` converts the data to janskys.
+`area = nothing` returns the file's arrays as they are, without a calibration. `band`, `detector`, `start_time`
 (a `DateTime`) and `to_sky` (the GWCS, as in [`load_footprint`](@ref)) are read
 from the file's `meta`, which is returned whole as well.
 
@@ -73,7 +77,7 @@ converts a flux to janskys:
 ```julia
 using CrowdPhot: Roman
 
-l2 = Roman.load_l2(path; area = area_path)   # the area map is required; see the warning below
+l2 = Roman.load_l2(path)                     # multiplies in the pixel areas; see the warning below
 
 res = fit_all_stars_simultaneous_multipass(l2.data, psf, fit_rad; inv_var = l2.weight)
 
@@ -92,8 +96,8 @@ documented under [Utilities](@ref). `abmag_err` takes the *uncalibrated* flux an
 its error, since the magnitude error depends only on their ratio.
 
 !!! warning
-    The pixel area map must be multiplied into the image, as `area` does above
-    (`jy_per_unit` is `nothing` without it). Roman L2 data are in surface
+    The pixel area map must be multiplied into the image, as `load_l2` does by
+    default (`jy_per_unit` is `nothing` with `area = nothing`). Roman L2 data are in surface
     brightness units, so a flux fitted to an uncorrected frame is not on the
     scale this factor assumes, and the magnitudes will be wrong by a
     position-dependent amount.

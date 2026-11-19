@@ -337,7 +337,7 @@ end
         path = joinpath(dir, "l2.asdf")
         ASDF.save(path, tree)
 
-        l2 = load_l2(path)
+        l2 = load_l2(path; area = nothing)
         # the data, transposed to (y, x), with 0 at the unusable pixels (here the three flagged ones)
         masked(A) = (B = copy(A); B[l2.dq] .= 0; B)
         @test size(l2.data) == (ny, nx)
@@ -352,24 +352,24 @@ end
         @test count(l2.dq) == 3
         @test l2.meta["exposure"]["effective_exposure_time"] == 100.0
         # The flag set is a keyword, not hardcoded.
-        @test count(load_l2(path; dq_flags = (:HOT,)).dq) == 1
-        @test !load_l2(path; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR)).dq[3, 4]
+        @test count(load_l2(path; area = nothing, dq_flags = (:HOT,)).dq) == 1
+        @test !load_l2(path; area = nothing, dq_flags = (:DO_NOT_USE, :NO_LIN_CORR)).dq[3, 4]
         # bad_pixel_mask is off by default; with bad_pixels it adds to the DQ mask (nothing in this image is bad)
         @test l2.n_bad === nothing
-        @test load_l2(path; bad_pixels = true).n_bad == (; n_err = 0, n_cold = 0, n_hot = 0)
+        @test load_l2(path; area = nothing, bad_pixels = true).n_bad == (; n_err = 0, n_cold = 0, n_hot = 0)
         err0 = copy(err); err0[1, 1] = 0                   # (y, x) = (1, 1): an infinite weight
         tree0 = OrderedDict("roman" => merge(tree["roman"], OrderedDict("err" => nd(err0, "float32"))))
         path0 = joinpath(dir, "l2_bad.asdf")
         ASDF.save(path0, tree0)
-        l2b = load_l2(path0; bad_pixels = true)
+        l2b = load_l2(path0; area = nothing, bad_pixels = true)
         @test l2b.dq[1, 1] && count(l2b.dq) == 4 && l2b.n_bad.n_err == 1
-        @test !load_l2(path0).dq[1, 1]
+        @test !load_l2(path0; area = nothing).dq[1, 1]
         # ramp_weights = :uniform returns data + dumo (stored as float16, like real L2 files)
         dumo = Float16[0.5(10i + j) for i in 1:nx, j in 1:ny]
         pathu = joinpath(dir, "l2_dumo.asdf")
         ASDF.save(pathu, OrderedDict("roman" => merge(tree["roman"], OrderedDict("dumo" => nd(dumo, "float16")))))
-        @test load_l2(pathu).data == masked(permutedims(data))
-        l2u = load_l2(pathu; ramp_weights = :uniform)
+        @test load_l2(pathu; area = nothing).data == masked(permutedims(data))
+        l2u = load_l2(pathu; area = nothing, ramp_weights = :uniform)
         @test l2u.data == masked(permutedims(data .+ Float32.(dumo))) && l2u.data isa Matrix{Float32}
         @test l2u.err == permutedims(err) && l2u.dq == l2.dq
         @test l2u.n_uniform == (; n_jump = 0, n_replaced = 0) && l2.n_uniform === nothing
@@ -379,7 +379,7 @@ end
         pathf = joinpath(dir, "l2_flux.asdf")
         ASDF.save(pathf, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => flux_meta, "data" => nd(0.2f0 .* data, "float32"),
                                                                                   "err" => nd(0.2f0 .* err, "float32"), "dumo" => nd(dumo, "float16")))))
-        l2f = load_l2(pathf; ramp_weights = :uniform)
+        l2f = load_l2(pathf; area = nothing, ramp_weights = :uniform)
         @test l2f.data ≈ 0.2f0 .* l2u.data && l2f.n_uniform == l2u.n_uniform
         ASDF.save(pathf, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => OrderedDict("cal_step" => OrderedDict("flux" => "COMPLETE")),
                                                                                   "dumo" => nd(dumo, "float16")))))
@@ -394,11 +394,11 @@ end
         dumoj = zeros(Float16, nx, ny); dumoj[1, 1] = 100; dumoj[2, 2] = 3; dumoj[3, 3] = 1
         pathj = joinpath(dir, "l2_jump.asdf")
         ASDF.save(pathj, OrderedDict("roman" => merge(tree["roman"], OrderedDict("dq" => nd(dqj, "uint32"), "dumo" => nd(dumoj, "float16")))))
-        l2j = load_l2(pathj; ramp_weights = :uniform)
+        l2j = load_l2(pathj; area = nothing, ramp_weights = :uniform)
         @test l2j.data[1, 1] == 11 && l2j.data[2, 2] == 25 && l2j.data[3, 3] == 34      # unflagged (3, 3) keeps its dumo
         @test l2j.n_uniform == (; n_jump = 2, n_replaced = 1)
-        @test load_l2(pathj; ramp_weights = :uniform, uniform_jumps = :keep).data[1, 1] == 111
-        l2d = load_l2(pathj; ramp_weights = :uniform, uniform_jumps = :data)
+        @test load_l2(pathj; area = nothing, ramp_weights = :uniform, uniform_jumps = :keep).data[1, 1] == 111
+        l2d = load_l2(pathj; area = nothing, ramp_weights = :uniform, uniform_jumps = :data)
         @test l2d.data[2, 2] == 22 && l2d.data[3, 3] == 34 && l2d.n_uniform.n_replaced == 2
         @test_throws "uniform_jumps must be :clip, :keep or :data" load_l2(pathj; ramp_weights = :uniform, uniform_jumps = :mask)
         # uniform_delta directly: within 5 err kept, beyond replaced, no usable err replaced, NaN dumo is 0 (kept)
@@ -430,7 +430,7 @@ end
         err_neg[1, 2] = Inf32                                  # (y, x) = (2, 1): an infinite error, a zero weight
         pathn = joinpath(dir, "l2_nan.asdf")
         ASDF.save(pathn, OrderedDict("roman" => merge(tree["roman"], OrderedDict("data" => nd(data_nan, "float32"), "err" => nd(err_neg, "float32")))))
-        l2n = load_l2(pathn)
+        l2n = load_l2(pathn; area = nothing)
         @test l2n.weight[1, 1] == 0 && l2n.data[1, 1] == 0 && l2n.weight[2, 2] == 0 && !l2n.dq[1, 1]
         @test l2n.weight[2, 1] == 0 && l2n.data[2, 1] == 0 && count(iszero, l2n.weight) == 6
         @test all(l2n.data[iszero.(l2n.weight)] .== 0)          # every unusable pixel's data are 0
@@ -459,7 +459,10 @@ end
         @test l2m.start_time == DateTime(2026, 9, 29, 19, 58, 33, 129)
         @test l2m.jy_per_unit ≈ 0.5e6 * 2.0e-13 && l2m.data == masked(permutedims(data) .* permutedims(data))
         @test all(l2m.to_sky(2.0, 2.5) .≈ (268.5, -28.6))        # CRPIX (1-based x, y) is CRVAL
-        @test load_l2(pathm).jy_per_unit === nothing              # it holds only for data times the area map
+        @test load_l2(pathm; area = nothing).jy_per_unit === nothing   # it holds only for data times the area map
+        # the default is area = :wcs; a file without a GWCS or a nominal pixel area needs area = nothing or a map
+        @test load_l2(pathm).data == load_l2(pathm; area = :wcs).data && load_l2(pathm).jy_per_unit ≈ 0.5e6 * 2.0e-13
+        @test_throws "so area = :wcs (the default) is unavailable; give a CRDS area map, or area = nothing" load_l2(path)
         # area = :wcs: each pixel's solid angle from the GWCS, over the nominal pixel area
         A = permutedims(GWCS.pixel_area(GWCS.parse_fits_wcs(h), 1:nx, 1:ny; origin = 1)) ./ 2.0e-13
         l2w = load_l2(pathm; area = :wcs)
@@ -472,16 +475,28 @@ end
         ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => merge(meta, OrderedDict("photometry" => OrderedDict("conversion_megajanskys" => 0.5, "pixel_area" => Inf)))))))
         @test_throws "no meta.photometry.pixel_area" load_l2(pathm; area = :wcs)          # not a usable one
         ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => meta))))
-        # a CRDS area file relative to another nominal pixel area than the L2's: a warning naming both
+        # a CRDS area file relative to another nominal pixel area than the L2's: rescaled to the L2's, with a warning naming both,
+        # so the data times the map are the pixels' solid angles over the L2's nominal area, as with area = :wcs
         area_other = joinpath(dir, "area_other.asdf")
         ASDF.save(area_other, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("photometry" => OrderedDict("pixelarea_steradians" => 2.1e-13)),
                                                                  "data" => nd(ones(Float32, nx, ny), "float32"))))
-        @test_logs (:warn, r"nominal pixel area of 2.1e-13 sr, but .* 2.0e-13 sr .* come out 0.95238 times") load_l2(pathm; area = area_other)
+        l2o = @test_logs (:warn, r"nominal pixel area of 2.1e-13 sr, and .* 2.0e-13 sr .* rescaled by 1.05,") load_l2(pathm; area = area_other)
+        @test l2o.data ≈ masked(permutedims(data) .* 1.05f0) && l2o.err ≈ permutedims(err) .* 1.05f0
         ASDF.save(area_other, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("photometry" => OrderedDict("pixelarea_steradians" => 2.00001e-13)),
                                                                  "data" => nd(ones(Float32, nx, ny), "float32"))))
-        @test_logs load_l2(pathm; area = area_other)                # within 1e-4: no warning
+        l2q = @test_logs load_l2(pathm; area = area_other)          # within 1e-4: rescaled without a warning
+        @test l2q.data ≈ masked(permutedims(data) .* Float32(1.000005))
+        ASDF.save(area_other, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("photometry" => OrderedDict()),
+                                                                 "data" => nd(ones(Float32, nx, ny), "float32"))))
+        @test load_l2(pathm; area = area_other).data == masked(permutedims(data))      # no nominal area of its own: as it is
+        # an infinite nominal area in the L2 is not a ratio to rescale by (it would zero the map): the map as it is
+        ASDF.save(area_other, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("photometry" => OrderedDict("pixelarea_steradians" => 2.1e-13)),
+                                                                 "data" => nd(ones(Float32, nx, ny), "float32"))))
+        pathinf = joinpath(dir, "l2_inf.asdf")
+        ASDF.save(pathinf, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => merge(meta, OrderedDict("photometry" => OrderedDict("conversion_megajanskys" => 0.5, "pixel_area" => Inf)))))))
+        @test load_l2(pathinf; area = area_other).data == masked(permutedims(data))
         # start times: a space for the T and any number of fractional digits; an offset or other text is an error
-        with_time(t) = (ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => merge(meta, OrderedDict("exposure" => OrderedDict("start_time" => t))))))); load_l2(pathm).start_time)
+        with_time(t) = (ASDF.save(pathm, OrderedDict("roman" => merge(tree["roman"], OrderedDict("meta" => merge(meta, OrderedDict("exposure" => OrderedDict("start_time" => t))))))); load_l2(pathm; area = nothing).start_time)
         @test with_time("2026-09-29 19:58:33.1") == DateTime(2026, 9, 29, 19, 58, 33, 100)
         @test with_time("2026-09-29T19:58:33") == DateTime(2026, 9, 29, 19, 58, 33)
         for t in ("yesterday", "2026-09-29T19:58:33.129-05:00", "2026-09-29T19:58:33Z", "2026-09-29T19:58:33.129 UTC")
