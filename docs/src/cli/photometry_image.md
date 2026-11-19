@@ -54,7 +54,41 @@ the stage.
 A process uses one device: run one process per GPU (see [Backend and precision](@ref cli_backend)). Any of these can be
 run again after some images failed or were cut short: finished images are skipped, and only the rest are fitted.
 
-**On a SLURM cluster.** SLURM runs a batch script (submitted with `sbatch`) on a cluster's compute nodes. Its *job
+A process uses every CPU available to it unless told otherwise ([Threads](@ref cli_threads)). The examples below give
+each process its threads with `crowdphot -t N -- ...`, since dividing a machine between processes is a choice of how
+many threads each gets.
+
+### On one machine
+
+A fit uses a process's threads well but not perfectly: some of its work runs on one thread (loading an image, writing
+its outputs), and Julia's garbage collector pauses all of a process's threads at once. On a machine with many cores,
+several processes with a few threads each therefore usually finish a long list of images sooner than one process with
+all the cores. Choose the number of processes and the threads of each so that their product is about the machine's
+cores, 4 processes of 4 threads on 16 or 18 cores, say; a trial on a few images shows the best split. Each process
+holds its own images and fit, a few GB for a full Roman detector.
+
+[GNU parallel](https://www.gnu.org/software/parallel/) runs the tasks, here 4 at a time, each with its own log:
+
+```bash
+parallel -j 4 'crowdphot -t 4 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1' ::: 1 2 3 4
+```
+
+`{}` is replaced by each of the values after `:::`, so the four commands are tasks `1/4` to `4/4`. GNU parallel is not
+installed on macOS by default (`brew install parallel`). `xargs`, which every Unix-like system has, does the same:
+
+```bash
+seq 4 | xargs -P 4 -I{} sh -c 'crowdphot -t 4 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1'
+```
+
+`seq 4` gives the values 1 to 4, one per line, for `xargs` to read; `-I{}` puts each in place of `{}`, and `-P 4` runs four
+at a time. `xargs` runs a command without a shell, so `sh -c` starts one for each task, to give each its own log.
+
+On a machine with one GPU, as a Mac has, the processes would compete for it, and so splitting the work into multiple processes
+is not recommended in one-GPU configurations.
+
+### SLURM
+
+SLURM runs a batch script (submitted with `sbatch`) on a cluster's compute nodes. Its *job
 array* option runs the same script many times as separate *tasks*, each with its own number, which the script reads
 from an environment variable. A script that divides `photometry image` between 20 tasks, one GPU each:
 
@@ -68,11 +102,12 @@ from an environment variable. A script that divides `photometry image` between 2
 #SBATCH --time=04:00:00     # each task's time limit
 #SBATCH --signal=TERM@120   # the SIGTERM 120 s before the time limit, not at it, so a task can stop cleanly
 #SBATCH --output=logs/%x_%A_%a.out   # each task's log: job name, array number, task number (make logs/ first)
-srun crowdphot photometry image config.toml --task $SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT
+srun crowdphot -t $SLURM_CPUS_PER_TASK -- photometry image config.toml --task $SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT
 ```
 
 `SLURM_ARRAY_TASK_ID` is the task's number, and `SLURM_ARRAY_TASK_COUNT` the number of tasks, which are the `i` and `n`
-of `--task`. `srun` runs the command as a *job step*, which is what `--signal` sends its early SIGTERM to; a command
+of `--task`, and `SLURM_CPUS_PER_TASK` the CPUs `--cpus-per-task` gave the task, which `-t` makes its threads. `srun`
+runs the command as a *job step*, which is what `--signal` sends its early SIGTERM to; a command
 started by the script without it would not receive that signal. Each task then fits about one twentieth of the images, and pays the start-up cost once. If some tasks fail,
 or run out of time, submitting the same script again fits only the images left.
 

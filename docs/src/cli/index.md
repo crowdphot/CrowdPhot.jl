@@ -72,9 +72,19 @@ pkg> app update CrowdPhotCLI
 
 The app has an environment of its own, with CrowdPhot and the GPU packages (CUDA.jl, AMDGPU.jl and Metal.jl), so it
 does not depend on, or change, any project's. `app update` brings in a newer CrowdPhot within CrowdPhotCLI's compat
-without a new release of the command line. A working copy installs with `pkg> app develop path/to/CrowdPhot.jl/CrowdPhotCLI`.
+without a new release of the command line. A local development clone installs with `pkg> app develop path/to/CrowdPhot.jl/CrowdPhotCLI`.
 Using CrowdPhot from Julia is an ordinary `Pkg.add("CrowdPhot")`, which installs neither the command line nor the GPU
 packages.
+
+### [Threads](@id cli_threads)
+
+By default, `crowdphot` uses every CPU available to it: the app starts Julia with `--threads=auto`, which on Linux and
+Windows counts the CPUs assigned to the process (a SLURM task's allocation, say) and on macOS the machine's CPU threads.
+Arguments before a `--` go to Julia, so `crowdphot -t 4 -- photometry image config.toml` runs with 4 threads.
+`JULIA_NUM_THREADS` has no effect on `crowdphot`, whether it is set in a shell profile or for one command, since
+Julia gives a command-line flag precedence over it. Julia also starts an interactive thread, which the claims' counter
+runs on ([below](@ref cli)), so a thread count of the form `-t N,0`, which starts none, should not be used. Each unit's
+record states the threads it ran with.
 
 ## Configuration
 
@@ -174,7 +184,7 @@ defaulted. Both are run-wide, and a stage may set its own (`[photometry.image].b
 
 | Name | Runs on |
 |:--|:--|
-| `"cpu"` | the CPU, with Julia's threads |
+| `"cpu"` | the CPU, with Julia's threads ([Threads](@ref cli_threads)) |
 | `"gpu"` | a GPU of any vendor: among the vendors present whose package works, the one whose device has the most memory |
 | `"cuda"`, `"amdgpu"`, `"metal"` | that vendor's GPU |
 
@@ -293,7 +303,7 @@ The run's images, how they are named, and the loaders that read them for every s
   shows an unfinished unit in one of three states: failed (a `.failed` file, with its error), running or killed (a
   claim, live or dead), or not started (neither).
 - **Recorded.** Each output folder has a `record.toml`: the format version, the versions of CrowdPhot, the command
-  line and Julia, the host, the backend the unit ran on, the outputs with their sizes and content hashes, the options
+  line and Julia, the host, the backend the unit ran on and its threads, the outputs with their sizes and content hashes, the options
   used (every one, defaults included), the inputs with their content hashes, timings and status, and every warning
   the unit gave (those given before the units started, such as a backend's fallback, included), so that `crowdphot
   report` can list them after the logs are gone.

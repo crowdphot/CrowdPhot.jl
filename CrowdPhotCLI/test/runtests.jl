@@ -395,6 +395,7 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
     @test rec["options"]["placeholder"]["value"] == 2 && rec["options"]["loop"]["max_iter"] == JointLoopOptions().max_iter
     @test rec["inputs"]["image"] == file_hash(joinpath(dir, "data", "r01_cal.asdf")) && rec["warnings"] == ["a warning from r01_cal"]
     @test sort!(collect(keys(rec["outputs"]))) == ["catalog.parquet", "value.txt"] && rec["crowdphot_cli"] == string(pkgversion(CrowdPhotCLI))
+    @test rec["threads"] == Dict("default" => Threads.nthreads(:default), "interactive" => Threads.nthreads(:interactive))
     @test !isfile(claim_file(outs[1])) && isdir(joinpath(dir, "run", ".cache", "pocl")) || haskey(ENV, "POCL_CACHE_DIR")
 
     # finished units are skipped

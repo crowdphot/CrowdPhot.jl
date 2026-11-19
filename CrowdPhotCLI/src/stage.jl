@@ -93,6 +93,7 @@ function _record(ctx::Context, u::Unit, inputs, started, seconds, warnings)
     rec = Dict{String, Any}("stage" => ctx.stage.name, "unit" => u.name, "status" => "finished",
                             "crowdphot" => string(pkgversion(CrowdPhot)), "crowdphot_cli" => string(pkgversion(@__MODULE__)),
                             "julia" => string(VERSION), "host" => gethostname(), "started" => _iso(started), "seconds" => seconds,
+                            "threads" => Dict{String, Any}("default" => Threads.nthreads(:default), "interactive" => Threads.nthreads(:interactive)),
                             "options" => ctx.options, "inputs" => inputs, "warnings" => warnings)
     d = device!(ctx)
     d === nothing || (rec["backend"] = device_record(d))

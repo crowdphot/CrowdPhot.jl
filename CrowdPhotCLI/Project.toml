@@ -37,6 +37,9 @@ Test = "1"
 julia = "1.12"
 
 [apps.crowdphot]
+# every CPU the process may use by default (docs: "Threads"); a later `crowdphot -t N -- ...` overrides it, and
+# JULIA_NUM_THREADS does not, since a command-line flag takes precedence over it
+julia_flags = ["--threads=auto"]
 
 [extras]
 FITSIO = "525bcba6-941b-5504-bd06-fd0dc1a4d2eb"
