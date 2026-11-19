@@ -110,6 +110,7 @@ a warning (`:keep`).
 """
 function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :default, claim_interval::Real = CLAIM_INTERVAL)
     mode in (:default, :rerun, :keep) || throw(ArgumentError("mode must be :default, :rerun or :keep"))
+    stage.parallel && check_interactive()
     rd = run_dir(cfg)
     setup = RecordingLogger(current_logger())       # warnings before any unit starts belong to every unit's record
     ctx = with_logger(setup) do

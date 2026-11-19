@@ -48,6 +48,18 @@ function seen_interval(seen::ClaimSeen, default::Real)
     return i isa Real && !(i isa Bool) && i > 0 ? Float64(i) : Float64(default)
 end
 
+"""
+    check_interactive(n = Threads.nthreads(:interactive))
+
+Stop with an error unless this process has an interactive thread, which a claim's counter runs on.  Without one the
+counter can stall while a unit computes, and another process would take the unit for dead and take over its claim.
+"""
+function check_interactive(n::Integer = Threads.nthreads(:interactive))
+    n > 0 || cli_error("this stage shares its units with other processes through claims, which need Julia's interactive " *
+                       "thread; start crowdphot with one, as `crowdphot -t 4,1 -- ...` (`-t 1` and `-t N,0` start none)")
+    return nothing
+end
+
 # The claims this process holds, released on exit (SIGTERM and SIGINT run atexit hooks, not `finally` blocks).
 const HELD = Set{Claim}()
 const HELD_LOCK = ReentrantLock()

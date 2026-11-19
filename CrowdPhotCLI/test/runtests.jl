@@ -305,6 +305,9 @@ end
 end
 
 @testset "claims" begin
+    # a stage that claims needs the interactive thread its claims' counters run on
+    @test_throws "need Julia's interactive thread" CrowdPhotCLI.check_interactive(0)
+    @test CrowdPhotCLI.check_interactive(1) === nothing
     root = mktempdir()
     out = joinpath(root, "tiles", "abc")
     tmp = temp_dir(out)
