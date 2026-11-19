@@ -269,3 +269,47 @@ end
     @test mean(abs.(psf.data .- truth)) < 1e-3
     @test median(hypot.(sources.x[result.used] .- result.x[result.used], sources.y[result.used] .- result.y[result.used])) < 0.075
 end
+
+@testset "broaden" begin
+    using CrowdPhot.PSF: broaden, GriddedPSFModel
+    # A Gaussian stamp (σ = 1 native px) far from its edges, oversampled 4 in x and 8 in y, so an axis mix-up shows.
+    sx, sy = 4, 8
+    stamp(σ) = [exp(-((i - 81)^2 / sy^2 + (j - 81)^2 / sx^2) / (2σ^2)) for i in 1:161, j in 1:161]
+    p = ImagePSF(stamp(1.0); oversampling = (sx, sy), y = 3.0, x = 4.0, flux = 2.0, bkg = 0.5, fill_value = 0.1)
+    # second moments (native px²) about the stamp's center, rows y and columns x
+    moments(d) = (w = d ./ sum(d); (sum(w[i, j] * ((i - 81) / sy)^2 for i in axes(d, 1), j in axes(d, 2)),
+                                    sum(w[i, j] * ((j - 81) / sx)^2 for i in axes(d, 1), j in axes(d, 2))))
+    vy0, vx0 = moments(p.data)
+    b = broaden(p, (0.3, 0.5))
+    vy, vx = moments(b.data)
+    @test vy - vy0 ≈ 0.3^2 atol = 1e-4
+    @test vx - vx0 ≈ 0.5^2 atol = 1e-4
+    @test sum(b.data) ≈ sum(p.data) rtol = 1e-10            # nothing carried past the edges here
+    @test size(b.data) == size(p.data) && b.origin == p.origin && b.oversampling == p.oversampling && b.fill_value == p.fill_value
+    @test (b.y, b.x, b.flux, b.bkg) == (p.y, p.x, p.flux, p.bkg)
+    # a number is the same σ in both directions, and equals the pair
+    @test broaden(p, 0.4).data ≈ broaden(p, (0.4, 0.4)).data
+    @test broaden(p, [0.3, 0.5]).data ≈ b.data
+    # zero is the identity, and a tiny σ (whose square underflows) leaves the stamp as it is
+    @test broaden(p, 0) === p && broaden(p, (0.0, 0.0)) === p
+    tiny = ImagePSF(rand(StableRNG(1), Float32, 9, 9) .+ 0.5f0)
+    @test broaden(tiny, 1e-30).data == tiny.data
+    # broadening by a Gaussian is a Gaussian of the summed variances: σ = 1 broadened by 0.6 is σ = sqrt(1.36)
+    q = broaden(ImagePSF(stamp(1.0); oversampling = (sx, sy)), 0.6)
+    @test q.data ./ sum(q.data) ≈ stamp(sqrt(1.36)) ./ sum(stamp(sqrt(1.36))) atol = 1e-5
+    # light carried past the stamp's edge is lost: a stamp with light at its edge loses some of its sum
+    e = ImagePSF(ones(12, 12); oversampling = 4)
+    @test sum(broaden(e, 0.5).data) < sum(e.data)
+    @test_throws "`σ` must be a finite non-negative number or a pair (σy, σx) of them" broaden(p, -0.1)
+    @test_throws "`σ` must be a finite non-negative number" broaden(p, NaN)
+    @test_throws "`σ` must be a finite non-negative number" broaden(p, (0.1, 0.2, 0.3))
+    @test_throws "`σ` must be a finite non-negative number" broaden(p, (0.1, Inf))
+
+    # a gridded model: each node broadened, grid and fit parameters kept
+    nodes = [ImagePSF(stamp(f); oversampling = (sx, sy)) for f in (1.0, 1.2, 1.4, 1.6)]
+    g = GriddedPSFModel(nodes, [1.0, 1.0, 100.0, 100.0], [1.0, 100.0, 1.0, 100.0]; y = 5.0, x = 6.0, flux = 3.0)
+    gb = broaden(g, (0.3, 0.5))
+    @test all(gb.psfs[k].data ≈ broaden(nodes[k], (0.3, 0.5)).data for k in 1:4)
+    @test gb.grid_y == g.grid_y && gb.grid_x == g.grid_x && (gb.y, gb.x, gb.flux, gb.bkg) == (g.y, g.x, g.flux, g.bkg)
+    @test broaden(g, 0) === g
+end

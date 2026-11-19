@@ -143,6 +143,10 @@ function GriddedPSFModel(
     return GriddedPSFModel{T, M}(psfs_owned, gy, gx, ygrid, xgrid, index_grid, T(y), T(x), T(flux), T(bkg))
 end
 
+# Each node broadened ([`broaden`](@ref)); grid and fit parameters kept.
+broaden(psf::GriddedPSFModel, σ) = _broaden_sigmas(σ) == (0, 0) ? psf :
+    GriddedPSFModel([broaden(n, σ) for n in psf.psfs], psf.grid_y, psf.grid_x; psf.y, psf.x, psf.flux, psf.bkg)
+
 ConstructionBase.getproperties(model::GriddedPSFModel) = (y = model.y, x = model.x, flux = model.flux, bkg = model.bkg)
 
 function ConstructionBase.setproperties(model::GriddedPSFModel{T, M}, patch::NamedTuple) where {T, M}

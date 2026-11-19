@@ -72,13 +72,13 @@ with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
 | `file` | none | the PSF files, in a [PSF format](@ref cli_psf_files): a path, which may name each image's own file (below), or a table of paths by band (`{F606W = "...", F814W = "..."}`) |
 | `format` | detected | overrides the detected format of `file` |
 | `model` | none | an analytic profile to tabulate as an ePSF (below): `{profile = "CircularMoffatPSF", fwhm = 4.2, beta = 2.8}` |
+| `broaden` | `0` | a Gaussian convolved into the starting PSF: σ (native px), `[σy, σx]`, or a table of either by band (below) |
 | `oversampling`, `size`, `nodes` | | the ePSF `model` is tabulated on (below) |
 | `bootstrap` | `"none"` | planned: build a better start from the stars a first pass finds (below) |
 | `spectral_type` | `"G2V"` | Roman, CRDS ePSF: its spectral type |
 | `defocus` | `0` | Roman, CRDS ePSF: its defocus (waves; `0` is in focus) |
 | `ipc` | `true` | Roman, CRDS ePSF: with interpixel capacitance (`psf`), or without (`psf_noipc`) |
 | `pixel_integration` | `"exact"` | Roman, an older CRDS file whose stamps are optical PSFs: the pixel response integrated `"exact"`ly, or as `"box"`, which reproduces romancal |
-| `blur` | `0.0` | Roman, CRDS ePSF: a Gaussian (native px) convolved into it |
 
 Set at most one of `file` and `model`. With neither, a Roman image starts from its CRDS ePSF (the keys marked Roman
 choose which), and a generic image is an error: it has no PSF of its own. A PSF from a file is used as the file
@@ -121,6 +121,20 @@ pass to find good stars; PSF refinement then makes the PSF.
   of CrowdPhot's looks like one of STPSF's; a single node sits at the image's center.
 
 The analytic profiles are also available in Julia, tabulated with `CrowdPhot.PSF.tabulate_epsf` (planned).
+
+**Broadening the start** (`broaden`). The starting PSF, whichever it is (the CRDS ePSF, a file's, or a tabulated
+`model`), convolved with a normalized Gaussian, for a start known to be narrower than the stars.
+The Gaussian's σ is in native pixels, given as
+- a number: the same σ for every image, in both directions;
+- a pair `[σy, σx]`: one σ per axis, for every image;
+- a table by band, each value a number or a pair: `broaden = {F087 = [0.4, 0.25], F146 = 0.3}`. A band the table
+  lacks is not broadened, and a key that names none of the run's bands is an error.
+
+`0`, the default, leaves the PSF as it is. The Gaussian is truncated at 4σ and the stamps keep their size, so the
+light it carries past a stamp's edge is lost, which is negligible for a σ well below the stamp's half-width.
+Broadening a PSF that a run has already refined (a `file` naming another run's `psf.fits`) widens it again, which is
+typically undesirable. Each image's σ is in its record, so changing `broaden` makes stale only the images whose σ it changes.
+In Julia, the same is [`CrowdPhot.PSF.broaden`](@ref)`(psf, σ)`, with `σ` a number or `(σy, σx)`.
 
 **`bootstrap`** (planned). `"empirical"`: the starting PSF serves only the first detection pass; from the stars it
 finds, the bright and isolated ones build an empirical ePSF (CrowdPhot.PSF's ePSF builder), which the fit and

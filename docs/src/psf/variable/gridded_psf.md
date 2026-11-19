@@ -126,6 +126,8 @@ true
 GriddedPSFModel
 ```
 
+A gridded model of [`ImagePSF`](@ref) nodes is broadened node by node with [`broaden`](@ref).
+
 ## Supporting Methods
 
 The following methods are part of the `AbstractPSFModel` interface and work

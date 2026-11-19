@@ -144,6 +144,63 @@ ImagePSF(data::AbstractMatrix, y, x, flux, bkg; kwargs...) =
 
 ConstructionBase.getproperties(model::ImagePSF) = (y = model.y, x = model.x, flux = model.flux, bkg = model.bkg)
 
+"""
+    broaden(psf, σ) -> psf
+
+`psf` convolved with a normalized Gaussian of standard deviation `σ` native pixels: a number, the same in both
+directions, or `(σy, σx)`.  For a PSF known to be narrower than the stars: its second moments grow by `σy²` in y and
+`σx²` in x.  `psf` is an [`ImagePSF`](@ref) or a [`GriddedPSFModel`](@ref) of them (each node broadened); `σ = 0`
+returns `psf` itself.
+
+The Gaussian is sampled on the stamp's oversampled grid, truncated at 4σ and normalized to sum to 1, and the
+convolution is separable.  Sampled, it adds slightly less variance than `σ²` when it is narrower than about one
+sample (`σ × oversampling < 1`): 2% less at 0.6 samples, under 1e-4 at 1.2 (`σ = 0.3` at an oversampling of 4).  The stamp keeps its size, `origin`, `oversampling` and `fill_value`, so the light the
+Gaussian carries past the stamp's edge is lost and the stamp's sum drops by that much, which is negligible for a `σ`
+well below the stamp's half-width.  The fit parameters (`y`, `x`, `flux`, `bkg`) are kept.
+
+```jldoctest
+julia> using CrowdPhot.PSF: ImagePSF, broaden
+
+julia> p = ImagePSF([exp(-((i - 31)^2 + (j - 31)^2) / 32) for i in 1:61, j in 1:61]; oversampling = 4);   # σ = 1 px, to 7.5σ
+
+julia> b = broaden(p, 0.3); size(b.data) == size(p.data) && isapprox(sum(b.data), sum(p.data); rtol = 1e-8)
+true
+
+julia> broaden(p, 0) === p
+true
+```
+"""
+function broaden(psf::ImagePSF, σ)
+    σy, σx = _broaden_sigmas(σ)
+    (σy == 0 && σx == 0) && return psf
+    sx, sy = psf.oversampling          # data rows are y, columns x
+    data = _gauss_conv(_gauss_conv(psf.data, σy * sy, 1), σx * sx, 2)
+    return ImagePSF(data; psf.y, psf.x, psf.flux, psf.bkg, psf.origin, psf.oversampling, psf.fill_value)
+end
+
+function _broaden_sigmas(σ)
+    s = σ isa Real ? (σ, σ) : (σ isa Union{Tuple, AbstractVector} && length(σ) == 2) ? Tuple(σ) : nothing
+    (s !== nothing && all(x -> x isa Real && isfinite(x) && x >= 0, s)) ||
+        throw(ArgumentError("`σ` must be a finite non-negative number or a pair (σy, σx) of them, got $(repr(σ))"))
+    return s
+end
+
+# `a` convolved along dimension `dim` with a normalized Gaussian of `s` samples, truncated at 4s, zero outside `a`.
+function _gauss_conv(a::AbstractMatrix{T}, s, dim) where {T}
+    s == 0 && return a
+    h = ceil(Int, 4s)
+    k = [T(exp(-(j / Float64(s))^2 / 2)) for j in -h:h]; k ./= sum(k)    # as (j / s)², so a tiny s gives 1 at the center, not 0 / 0
+    n = size(a, dim); out = zeros(T, size(a))
+    for c in axes(a, 3 - dim), i in 1:n
+        acc = zero(T)
+        for j in max(-h, i - n):min(h, i - 1)
+            acc += k[j + h + 1] * (dim == 1 ? a[i - j, c] : a[c, i - j])
+        end
+        dim == 1 ? (out[i, c] = acc) : (out[c, i] = acc)
+    end
+    return out
+end
+
 function ConstructionBase.setproperties(model::ImagePSF{T, S}, patch::NamedTuple) where {T, S}
     # Only fit parameters can change; PSF data stay fixed.
     x = haskey(patch, :x) ? T(patch.x) : model.x

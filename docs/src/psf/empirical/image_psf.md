@@ -47,6 +47,12 @@ ImagePSF
 ImagePSFBuildResult
 ```
 
+### Broadening an ePSF
+
+```@docs
+broaden
+```
+
 ---
 
 ## Supporting Methods
