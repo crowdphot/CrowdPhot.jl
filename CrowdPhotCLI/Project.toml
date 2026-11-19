@@ -37,7 +37,7 @@ Test = "1"
 julia = "1.12"
 
 [apps.crowdphot]
-# every CPU the process may use by default (docs: "Threads"); a later `crowdphot -t N -- ...` overrides it, and
+# Julia's automatic thread count by default (docs: "Threads"); a later `crowdphot -t N,1 -- ...` overrides it, and
 # JULIA_NUM_THREADS does not, since a command-line flag takes precedence over it
 julia_flags = ["--threads=auto"]
 

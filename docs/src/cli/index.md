@@ -78,13 +78,15 @@ packages.
 
 ### [Threads](@id cli_threads)
 
-By default, `crowdphot` uses every CPU available to it: the app starts Julia with `--threads=auto`, which on Linux and
-Windows counts the CPUs assigned to the process (a SLURM task's allocation, say) and on macOS the machine's CPU threads.
-Arguments before a `--` go to Julia, so `crowdphot -t 4 -- photometry image config.toml` runs with 4 threads.
-`JULIA_NUM_THREADS` has no effect on `crowdphot`, whether it is set in a shell profile or for one command, since
-Julia gives a command-line flag precedence over it. Julia also starts an interactive thread, which the claims' counter
-runs on ([below](@ref cli)), so a thread count of the form `-t N,0`, which starts none, should not be used. Each unit's
-record states the threads it ran with.
+By default, `crowdphot` starts Julia with `--threads=auto`, Julia's own choice of how many threads to use: on Linux and
+Windows, the CPUs assigned to the process (a SLURM task's allocation, say); on macOS, the CPU threads it finds, though
+which ones can depend on the Julia version (on one Apple-chip Mac, Julia 1.12 used 6 of its 18 and Julia 1.13 all 18).
+Arguments before a `--` go to Julia, so `crowdphot -t 4,1 -- photometry image config.toml` runs with 4 threads for the
+work and 1 interactive thread. `JULIA_NUM_THREADS` has no effect on `crowdphot`, whether it is set in a shell profile or
+for one command, since Julia gives a command-line flag precedence over it. The interactive thread is what the claims'
+counter runs on ([below](@ref cli)), so that a busy unit is not taken for dead. Give it explicitly, as `,1`: `-t 1`
+starts no interactive thread (nor does `-t N,0`), and a unit then computing may be taken for dead by another process,
+which takes its claim over. Each unit's record states the threads it ran with.
 
 ## Configuration
 

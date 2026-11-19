@@ -54,8 +54,8 @@ the stage.
 A process uses one device: run one process per GPU (see [Backend and precision](@ref cli_backend)). Any of these can be
 run again after some images failed or were cut short: finished images are skipped, and only the rest are fitted.
 
-A process uses every CPU available to it unless told otherwise ([Threads](@ref cli_threads)). The examples below give
-each process its threads with `crowdphot -t N -- ...`, since dividing a machine between processes is a choice of how
+A process uses Julia's automatically chosen number of threads unless told otherwise ([Threads](@ref cli_threads)). The examples below give
+each process its threads with `crowdphot -t N,1 -- ...`, `N` for the work and the interactive thread, since dividing a machine between processes is a choice of how
 many threads each gets.
 
 ### On one machine
@@ -70,14 +70,14 @@ holds its own images and fit, a few GB for a full Roman detector.
 [GNU parallel](https://www.gnu.org/software/parallel/) runs the tasks, here 4 at a time, each with its own log:
 
 ```bash
-parallel -j 4 'crowdphot -t 4 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1' ::: 1 2 3 4
+parallel -j 4 'crowdphot -t 4,1 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1' ::: 1 2 3 4
 ```
 
 `{}` is replaced by each of the values after `:::`, so the four commands are tasks `1/4` to `4/4`. GNU parallel is not
 installed on macOS by default (`brew install parallel`). `xargs`, which every Unix-like system has, does the same:
 
 ```bash
-seq 4 | xargs -P 4 -I{} sh -c 'crowdphot -t 4 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1'
+seq 4 | xargs -P 4 -I{} sh -c 'crowdphot -t 4,1 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1'
 ```
 
 `seq 4` gives the values 1 to 4, one per line, for `xargs` to read; `-I{}` puts each in place of `{}`, and `-P 4` runs four
@@ -102,7 +102,7 @@ from an environment variable. A script that divides `photometry image` between 2
 #SBATCH --time=04:00:00     # each task's time limit
 #SBATCH --signal=TERM@120   # the SIGTERM 120 s before the time limit, not at it, so a task can stop cleanly
 #SBATCH --output=logs/%x_%A_%a.out   # each task's log: job name, array number, task number (make logs/ first)
-srun crowdphot -t $SLURM_CPUS_PER_TASK -- photometry image config.toml --task $SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT
+srun crowdphot -t $SLURM_CPUS_PER_TASK,1 -- photometry image config.toml --task $SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT
 ```
 
 `SLURM_ARRAY_TASK_ID` is the task's number, and `SLURM_ARRAY_TASK_COUNT` the number of tasks, which are the `i` and `n`
