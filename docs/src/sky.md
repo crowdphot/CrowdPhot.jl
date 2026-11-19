@@ -36,7 +36,7 @@ sky_vector
 
 An image's footprint is its size and its map from pixels to the sky, `(; ny, nx, to_sky)`, with
 `to_sky(y, x) -> (ra, dec)` on 1-based pixels. [`CrowdPhot.Roman.load_footprint`](@ref) reads a Roman L2 file's,
-and [`load_fits_footprint`](@ref) a FITS image's (with FITSIO.jl loaded).
+and [`load_fits_footprint`](@ref) a FITS image's.
 
 ```@docs
 footprint_polygon

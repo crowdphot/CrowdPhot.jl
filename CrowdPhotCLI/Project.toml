@@ -8,7 +8,6 @@ AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 CrowdPhot = "ad925fdb-984f-459a-854d-8ffe66f81286"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
-FITSIO = "525bcba6-941b-5504-bd06-fd0dc1a4d2eb"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
@@ -40,8 +39,9 @@ julia = "1.12"
 [apps.crowdphot]
 
 [extras]
+FITSIO = "525bcba6-941b-5504-bd06-fd0dc1a4d2eb"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["TOML", "Test"]
+test = ["FITSIO", "TOML", "Test"]

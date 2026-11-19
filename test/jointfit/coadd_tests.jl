@@ -279,21 +279,34 @@ end
         dec = rad2deg(atan((sin(δ0) + η * cos(δ0)) * cos(deg2rad(ra - h["CRVAL1"])), cos(δ0) - η * sin(δ0)))
         @test all(isapprox.((mod(ra, 360), dec), grid_to_world(G, p2, p1); atol = 1e-10))
     end
-    # write(f, A, g) puts the column on axis 1 with the header; permutedims(read(...)) reads A back
-    hdr = FITSIO.FITSHeader(G)
-    @test hdr["CTYPE1"] == "RA---TAN" && hdr["CD1_1"] ≈ -G.scale / 3600 && hdr["CRPIX1"] == G.cx
+    # write_fits puts the column on axis 1 with the header, each array in its own type; permutedims(read(...)) reads it back
     g = TanGrid(G.ra0, G.dec0, G.scale, 7, 5, 3.2, 2.6)     # non-square: a transpose cannot pass
-    A = reshape(Float32.(1:35), 7, 5)
+    A = reshape(Float32.(1:35), 7, 5); B = reshape(collect(1:35), 7, 5)
     mktempdir() do dir
         f = joinpath(dir, "coadd.fits")
-        FITSIO.FITS(f, "w") do io
-            write(io, A, g; name = "SCI")
-            @test_throws "a 5 x 7 matrix is not on a 7 x 5 TanGrid" write(io, permutedims(A), g)
-        end
+        @test write_fits(f, g, ("SCI" => A, "COUNT" => B)) == f       # a tuple keeps each matrix's type
         FITSIO.FITS(f) do io
-            h2 = FITSIO.read_header(io["SCI"])
-            @test (h2["NAXIS1"], h2["NAXIS2"]) == (5, 7) && h2["CRPIX1"] == 2.6 && h2["CRPIX2"] == 3.2
-            @test permutedims(read(io["SCI"])) == A
+            @test length(io) == 2
+            for (name, X) in (("SCI", A), ("COUNT", B))
+                h2 = FITSIO.read_header(io[name])
+                @test (h2["NAXIS1"], h2["NAXIS2"]) == (5, 7) && h2["CRPIX1"] == 2.6 && h2["CRPIX2"] == 3.2
+                @test h2["CTYPE1"] == "RA---TAN" && h2["CD1_1"] ≈ -g.scale / 3600 && isapprox(h2["CRVAL1"], g.ra0; atol = 1e-12)  # ~15 digits written
+                @test permutedims(read(io[name])) == X && eltype(read(io[name])) == eltype(X)
+            end
         end
+        # a NamedTuple names the HDUs by its keys, and a second write replaces the file
+        write_fits(f, g, (; NU = 2A))
+        FITSIO.FITS(f) do io
+            @test length(io) == 1 && permutedims(read(io["NU"])) == 2A
+        end
+        @test_throws "HDU \"SCI\": a 5 x 7 matrix is not on a 7 x 5 TanGrid" write_fits(f, g, ["SCI" => permutedims(A)])
+        @test_throws "HDU \"SCI\": a matrix of real numbers" write_fits(f, g, ["SCI" => fill("a", 7, 5)])
+        @test_throws "no arrays to write" write_fits(f, g, Pair{String, Matrix{Float32}}[])
+        # a single pair is one HDU; a dictionary, whose order is not the caller's, is an error
+        write_fits(f, g, "WHT" => B)
+        FITSIO.FITS(f) do io
+            @test length(io) == 1 && permutedims(read(io["WHT"])) == B
+        end
+        @test_throws "hdus is a dictionary" write_fits(f, g, Dict("SCI" => A, "WHT" => B))
     end
 end

@@ -11,6 +11,7 @@ ConstructionBase = "187b0558-2788-49d3-abe0-74a17ed4e7c9"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 Downloads = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 FillArrays = "1a297f60-69ca-5386-bcde-b61e274b549b"
+FITSIO = "525bcba6-941b-5504-bd06-fd0dc1a4d2eb"
 GWCS = "17a4e446-17b6-4e6e-99b0-ac92d3d7deb5"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 Krylov = "ba0b0d4f-ebba-5204-a429-3ac8c609bfb7"
@@ -35,12 +36,10 @@ XML = "72c71f33-b9b6-44de-8c94-c961784809e2"
 projects = ["CrowdPhotCLI"]
 
 [weakdeps]
-FITSIO = "525bcba6-941b-5504-bd06-fd0dc1a4d2eb"
 Parquet2 = "98572fba-bba0-415d-956f-fa77e587d26d"
 Tables = "bd369af6-aec1-5ad0-b16a-f7cc5008161c"
 
 [extensions]
-CrowdPhotFITSIOExt = "FITSIO"
 CrowdPhotParquet2Ext = ["Parquet2", "Tables"]
 
 [compat]
