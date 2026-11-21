@@ -185,95 +185,104 @@ function _bc_estimate(st, θh, o, h)
     return bands, eps2, H, (; t_cross = tc[1], t_single = tc[2], t_noise = tc[3])
 end
 
-# The cross-image estimate of band (images `es`), a strip of cell rows at a time: each image's residual resampled to the
-# strip with its inverse variance ω, per cell and lag the ω-weighted sums over ordered image pairs (Σ ω_p ω_q r_p r_q and
-# the cross terms the window means need) held for the 2k + 1 cell rows a window spans, and each cell fitted once its
-# window is complete.  A cell where some lag has no pair gets il = 0.
+# The cross-image estimate of band (images `es`): each image's residual resampled to the frame by drizzle a strip of
+# cell rows at a time, with its inverse variance ω, and centered by its ω-weighted mean over the window of cells about
+# the pixel's cell (a first pass gives the means).  Per cell and lag, the ω-weighted sum over ordered pairs of distinct
+# images, Σ_{i≠j} ω_i ω_j' r_i r_j' (' the lagged pixel), and likewise the weights, are accumulated image by image
+# against the running sums of the images before it: linear in the images, and with no total-minus-self difference to
+# cancel (the weights' sum is exactly 0 where no pair exists).  Each cell is fitted to its window's pooled covariance; a
+# cell where some lag has no pair gets il = 0.
 function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k, ::Type{TC} = Float64, ωs = 1.0) where {TC}
     be = sc.backend; T = eltype(sc); ny, nx = sc.frame.ny, sc.frame.nx; ncy, ncx = size(a)
     n = length(es); nl = length(lags); Lf = maximum(first, lags)
-    fp = sc.footprints
-    near(e, f) = fp[e][1] - Lf <= fp[f][2] && fp[f][1] - Lf <= fp[e][2] && fp[e][3] - Lf <= fp[f][4] && fp[f][3] - Lf <= fp[e][4]
-    pairs = [(i, j) for i in 1:n for j in 1:n if i != j && near(es[i], es[j])]; np = length(pairs)
-    np == 0 && return nothing
-    Rg = 2k + 1
-    # per cell, the sums in TC (a GPU reduction's precision); the windows pool them in Float64
-    S = zeros(TC, nl, ncx, np, Rg); A1 = zero(S); A2 = zero(S); NP = zero(S)
-    SR = zeros(TC, ncx, n, Rg); NV = zeros(TC, ncx, n, Rg)
     # strips of `per` cell rows (about 2^19 frame nodes per image), resampled at once: few kernel launches and copies
     per = clamp(fld(2^19, box * nx), 1, ncy)
     rows = per * box + Lf
     vd = [KA.allocate(be, T, rows, nx) for _ in 1:n]; od = [KA.allocate(be, T, rows, nx) for _ in 1:n]
     vh = is_cpu(be) ? vd : [Matrix{T}(undef, rows, nx) for _ in 1:n]; oh = is_cpu(be) ? od : [Matrix{T}(undef, rows, nx) for _ in 1:n]
-    for c0 in 1:per:ncy
+    function strip!(c0)
         r0 = (c0 - 1) * box + 1; nr = min(rows, ny - r0 + 1)
         for (i, e) in enumerate(es)
             launch!(bc_strip_kernel!, be, nr * nx, vd[i], od[i], sc.dev, inp, Int32(e), r0, nr, one(T), T(ωs))
             is_cpu(be) || (copyto!(vh[i], vd[i]); copyto!(oh[i], od[i]))
         end
-        for cr in c0:min(ncy, c0 + per - 1)
-            slot = mod1(cr, Rg)
-            for x in (S, A1, A2, NP); fill!(view(x, :, :, :, slot), 0.0); end
-            fill!(view(SR, :, :, slot), 0.0); fill!(view(NV, :, :, slot), 0.0)
-            i0 = (cr - c0) * box                       # the cell row's first strip row, less one
-            nrc = min(box, nr - i0)
-            for (i, _) in enumerate(es), j in 1:nx
-                cj = fld(j - 1, box) + 1
-                for ii in (i0 + 1):(i0 + nrc)
-                    w1 = TC(oh[i][ii, j]); w1 > 0 || continue
-                    SR[cj, i, slot] += w1 * TC(vh[i][ii, j]); NV[cj, i, slot] += w1
-                end
+        return nr
+    end
+    # pass 1: per image and cell Σ ω r and Σ ω (the strip's own cell rows), then the window means
+    SR = zeros(ncy, ncx, n); NV = zeros(ncy, ncx, n)
+    for c0 in 1:per:ncy
+        nr = strip!(c0); nown = min(per * box, nr)
+        Threads.@threads for i in 1:n
+            v = vh[i]; w = oh[i]
+            @inbounds for j in 1:nx, ii in 1:nown
+                ci = c0 + fld(ii - 1, box); cj = fld(j - 1, box) + 1
+                SR[ci, cj, i] += w[ii, j] * v[ii, j]; NV[ci, cj, i] += w[ii, j]
             end
-            Threads.@threads for ip in 1:np
-                i1, i2 = pairs[ip]; v1 = vh[i1]; w1 = oh[i1]; v2 = vh[i2]; w2 = oh[i2]
-                # a pixel without data has ω = 0 and value 0, so the sums need no branch; per column, local sums over its rows
-                @inbounds for (l, (dy, dx)) in enumerate(lags), j in max(1, 1 - dx):min(nx, nx - dx)
-                    cj = fld(j - 1, box) + 1
-                    ss = sa = sb = sn = zero(TC)
-                    @simd for ii in (i0 + 1):(i0 + min(nrc, nr - i0 - dy))
-                        ww = TC(w1[ii, j]) * TC(w2[ii + dy, j + dx])
-                        wp = ww * TC(v1[ii, j]); rq = TC(v2[ii + dy, j + dx])
-                        ss += wp * rq; sa += wp; sb += ww * rq; sn += ww
-                    end
-                    S[l, cj, ip, slot] += ss; A1[l, cj, ip, slot] += sa; A2[l, cj, ip, slot] += sb; NP[l, cj, ip, slot] += sn
-                end
-            end
-            cr > k && _bc_fit_row!(a, bb, il, cr - k, S, A1, A2, NP, SR, NV, pairs, k, Rg, Ab, Gb)
         end
     end
-    for ci in max(1, ncy - k + 1):ncy
-        _bc_fit_row!(a, bb, il, ci, S, A1, A2, NP, SR, NV, pairs, k, Rg, Ab, Gb)
+    μ = zeros(T, ncy, ncx, n)
+    Threads.@threads for i in 1:n
+        @inbounds for cj in 1:ncx, ci in 1:ncy
+            sr = sw = 0.0
+            for c in max(1, cj - k):min(ncx, cj + k), r in max(1, ci - k):min(ncy, ci + k); sr += SR[r, c, i]; sw += NV[r, c, i]; end
+            μ[ci, cj, i] = sw > 0 ? T(sr / sw) : zero(T)
+        end
+    end
+    # pass 2: the centered residuals, then per lag and cell the pair sums (per column local sums in TC over the cell's
+    # rows; the cells pool in Float64)
+    num = zeros(nl, ncy, ncx); den = zeros(nl, ncy, ncx)
+    for c0 in 1:per:ncy
+        nr = strip!(c0)
+        Threads.@threads for i in 1:n
+            v = vh[i]; w = oh[i]
+            @inbounds for j in 1:nx, ii in 1:nr
+                ci = min(ncy, c0 + fld(ii - 1, box)); cj = fld(j - 1, box) + 1
+                v[ii, j] = w[ii, j] > 0 ? v[ii, j] - μ[ci, cj, i] : zero(T)
+            end
+        end
+        Threads.@threads for l in 1:nl
+            dy, dx = lags[l]
+            # the running sums over the images so far, per row of the cell: ω r and ω at the pixel and at its lagged pixel
+            Pa = zeros(TC, box); Pb = zeros(TC, box); Ua = zeros(TC, box); Ub = zeros(TC, box)
+            @inbounds for cr in c0:min(ncy, c0 + per - 1)
+                i0 = (cr - c0) * box; nrow = min(box, nr - i0, nr - i0 - dy)
+                nrow > 0 || continue
+                for j in max(1, 1 - dx):min(nx, nx - dx)
+                    cj = fld(j - 1, box) + 1; j2 = j + dx
+                    fill!(Pa, zero(TC)); fill!(Pb, zero(TC)); fill!(Ua, zero(TC)); fill!(Ub, zero(TC))
+                    sp = sq = zero(TC)
+                    for i in 1:n
+                        v = vh[i]; w = oh[i]
+                        @simd for t in 1:nrow
+                            ii = i0 + t
+                            wa = TC(w[ii, j]); wb = TC(w[ii + dy, j2]); fa = wa * TC(v[ii, j]); fb = wb * TC(v[ii + dy, j2])
+                            sp += fa * Pb[t] + Pa[t] * fb; sq += wa * Ub[t] + Ua[t] * wb
+                            Pa[t] += fa; Pb[t] += fb; Ua[t] += wa; Ub[t] += wb
+                        end
+                    end
+                    num[l, cr, cj] += sp; den[l, cr, cj] += sq
+                end
+            end
+        end
     end
     is_cpu(be) || foreach(KA.unsafe_free!, vcat(vd, od))
+    _bc_fit_cells!(a, bb, il, num, den, k, Ab, Gb)
     return nothing
 end
 
-# Cell row ci's fits: per cell, the pooled covariance over its window and the ordered pairs at each lag (ω-weighted, the
-# ω-weighted window means subtracted), fitted by nonnegative least squares to a A + b G_ℓ for each ℓ of the grid, keeping the best.
-function _bc_fit_row!(a, bb, il, ci, S, A1, A2, NP, SR, NV, pairs, k, Rg, Ab, Gb)
-    ncy, ncx = size(a); nl = size(S, 1)
-    wy = max(1, ci - k):min(ncy, ci + k); slots = [mod1(r, Rg) for r in wy]
+# Each cell's fit: the covariance pooled over its window of cells, per lag, fitted by nonnegative least squares to
+# a A + b G_ℓ for each ℓ of the grid, keeping the best.
+function _bc_fit_cells!(a, bb, il, num, den, k, Ab, Gb)
+    ncy, ncx = size(a); nl = size(num, 1)
     Threads.@threads for cj in 1:ncx
-        wx = max(1, cj - k):min(ncx, cj + k)
-        num = zeros(nl); den = zeros(nl)
-        for (ip, (i1, i2)) in enumerate(pairs)
-            n1 = n2 = s1 = s2 = 0.0
-            for sl in slots, c in wx
-                n1 += NV[c, i1, sl]; n2 += NV[c, i2, sl]; s1 += SR[c, i1, sl]; s2 += SR[c, i2, sl]
+        C = zeros(nl); dn = zeros(nl); w = ones(nl)
+        for ci in 1:ncy
+            fill!(C, 0.0); fill!(dn, 0.0)
+            for c in max(1, cj - k):min(ncx, cj + k), r in max(1, ci - k):min(ncy, ci + k), l in 1:nl
+                C[l] += num[l, r, c]; dn[l] += den[l, r, c]
             end
-            (n1 > 0 && n2 > 0) || continue
-            μ1 = s1 / n1; μ2 = s2 / n2
-            for l in 1:nl
-                ss = sa = sb = sn = 0.0
-                for sl in slots, c in wx
-                    ss += S[l, c, ip, sl]; sa += A1[l, c, ip, sl]; sb += A2[l, c, ip, sl]; sn += NP[l, c, ip, sl]
-                end
-                sn > 0 || continue
-                num[l] += ss - μ2 * sa - μ1 * sb + μ1 * μ2 * sn; den[l] += sn
-            end
-        end
-        if all(>(0), den)
-            C = num ./ den; w = ones(nl)
+            all(>(0), dn) || continue
+            C ./= dn
             best = (Inf, 0.0, 0.0, 0)
             for (j, G) in enumerate(Gb)
                 f = CrowdPhot.Background._nnls2(Ab, G, C, w)
