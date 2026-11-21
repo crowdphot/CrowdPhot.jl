@@ -69,14 +69,11 @@
   estimated per `bkg_box_size` mesh cell (in frame pixels) from the covariances between each band's images, as a
   PSF-shaped (confusion) term plus a smooth one. Cells too few images cover use the images' own estimates.  Each
   source then gets one Gauss-Newton step of its position and fluxes, with its neighbors held fixed, against the final
-  residual weighted by the pixel noise plus that covariance, and its errors gain the variance the covariance adds.
+  residual weighted by the pixel noise plus that covariance and a PSF-model error (a per-band fraction of the sources'
+  models, fitted from the residual where they are bright), and its errors gain the variance these add.
   The catalog gains `bkg_struct_b` and `bkg_flag_b` with this option enabled, and on request `bkg_err_ratio_b`
-  and `bkg_shift_b` (see `fit_joint_multipass`'s `columns`).  Runs on the host, on any backend.
-  Requires `fit.grad_support = :fit`
-- `psf_model_error = false`: add to each pixel's variance a per-band fractional PSF-model error,
-  `ε_b² Σ_j (f_j P_j)²` over the sources' models, with `ε_b²` fitted from the final residual where the models are
-  bright; the finalize step then refits each source's position and fluxes with those weights (as above, and with
-  `background_covariance` in the same step), and its errors include the term.  Needs `fit.grad_support = :fit`
+  and `bkg_shift_b` (see `fit_joint_multipass`'s `columns`).  Runs on the host, on any backend.  The estimate's time
+  grows in proportion to the number of images per band.  Requires `fit.grad_support = :fit`
 - `background_covariance_tol = 0.01`: how close to the best this background model allows each flux error is
   certified to be (relative excess); it states the result's accuracy and rarely needs changing
 """
@@ -102,7 +99,6 @@ Base.@kwdef struct JointLoopOptions
     device_background::Bool = true
     psf_refine::Union{Nothing, PSFRefineOptions} = nothing
     background_covariance::Bool = false
-    psf_model_error::Bool = false
     background_covariance_tol::Float64 = 0.01
 end
 
@@ -341,8 +337,8 @@ at the solution with `dof` (pixels - 3); and `maps`, the frame-to-image maps the
 image `e`'s parent's pixels (1-based, as its `to_sky` takes them: a window's own indices plus its `origin`)
 and the Jacobian `[dy/du dy/dv; dx/du dx/dv]`, which carries the position covariance to the image,
 `J * [u_err² uv_cov; uv_cov v_err²] * J'`.  The maps are Float64 on the host; the fit evaluated them in `T`.
-`background_covariance` is `nothing` unless `options.background_covariance` or `options.psf_model_error` is on;
-then it summarizes the model: per band the frame mesh's (`box` frame px) covariance parameters `a`, `b` and `ell`
+`background_covariance` is `nothing` unless `options.background_covariance` is on; then it summarizes the model:
+per band the frame mesh's (`box` frame px) covariance parameters `a`, `b` and `ell`
 (NaN where no cell estimate), the PSF-model error's `eps2`, `mean_columns` (the solve's mean size), the counts of
 the catalog's `bkg_flag` values 1 (`n_capped`), 2 (`n_unavailable`) and of sources with flag 3 (`n_failed`), and the
 times `t_estimate`, `t_solve` and `t_steps`.
@@ -353,7 +349,7 @@ statistic with an error also gives the error.  With `options.background_covarian
 - `bkg_struct_b` (Float32): the smooth background structure's standard deviation per frame pixel at the source's mesh
   cell over the median pixel noise there; above about 1 the structure exceeds the noise;
 - `bkg_flag_b` (Int8): 0 corrected, 1 corrected approximately (the flux error may be slightly too large), 2 no
-  background covariance estimate at the source (only the PSF-model error, if on, is applied), 3 not corrected (the
+  background covariance estimate at the source (only the PSF-model error is applied), 3 not corrected (the
   fit's values are kept), -1 no data in the band;
 and `columns` may add `:bkg_err_ratio` (the band's flux error over the one without the background covariance) and
 `:bkg_shift` (the flux change from it, in units of the final error).  The statistics are NaN where the flag is not 0
@@ -508,8 +504,8 @@ function _check_run_args(o::JointLoopOptions, products, coadd_options)
         throw(ArgumentError("background_covariance_tol must be in (0, 1), got $(o.background_covariance_tol)"))
     # the finalize step's increment compares its stamps' information with the fit's own block, which then also holds
     # model-wing pixels
-    (o.background_covariance || o.psf_model_error) && o.fit.grad_support === :model &&
-        throw(ArgumentError("background_covariance and psf_model_error need fit.grad_support = :fit"))
+    o.background_covariance && o.fit.grad_support === :model &&
+        throw(ArgumentError("background_covariance needs fit.grad_support = :fit"))
     products = Tuple(unique(Iterators.flatten(p === :coadd ? _COADD_DEFAULT : (p,) for p in products)))
     avail = (_IMAGE_PRODUCTS..., _MAP_PRODUCTS..., _COADD_PRODUCTS...)
     bad = setdiff(products, avail)
@@ -570,7 +566,7 @@ end
 
 """
 The terminal pass (background, refit, no detection or pruning), finalize (with the background covariance and PSF-model
-error when on) and the requested products; the sources kept; and the background covariance's summary (`nothing` when
+error when `background_covariance` is on) and the requested products; the sources kept; and the background covariance's summary (`nothing` when
 off).  `request`: the optional catalog statistics (`_catalog_request`).
 """
 function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, products, coadd_options, product_eltype, request)
@@ -592,7 +588,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         θd = to_device(be, T, θh)
         lin = linearize(sc, θd, st.rt, st.work; f.fit_rad, f.stamp_budget, f.grad_support)
         Σ = marginal_covariances(HostH(lin); k = o.error_neighbors)
-        if o.background_covariance || o.psf_model_error
+        if o.background_covariance
             # θh's positions and fluxes and Σ updated in place
             (; stats, summary) = _bkgcov!(θh, Σ, st, lin, θd, o)
             bkgcov = summary

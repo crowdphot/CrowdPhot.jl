@@ -98,7 +98,7 @@ struct RenderOp{TH, D}
 end
 Adapt.@adapt_structure RenderOp
 
-"Add each source's model at `θ` squared, `(f P)²`: the shape of a per-pixel PSF-model error's variance (`psf_model_error`)."
+"Add each source's model at `θ` squared, `(f P)²`: the shape of a per-pixel PSF-model error's variance (`background_covariance`'s)."
 struct RenderSqOp{TH, D}
     θ::TH
     d::D

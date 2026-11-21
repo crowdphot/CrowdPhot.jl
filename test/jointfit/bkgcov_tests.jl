@@ -52,8 +52,8 @@ end
     @test_throws "unknown columns bkg_foo; available: bkg_struct, bkg_flag, bkg_err_ratio, bkg_shift" J._catalog_request((:bkg_foo,), on)
     @test_throws "column bkg_shift needs options.background_covariance = true" J._catalog_request((:bkg_shift,), JointLoopOptions())
     @test_throws "background_covariance_tol must be in (0, 1), got 0.0" J.check_options(JointLoopOptions(background_covariance_tol = 0))
-    @test_throws "background_covariance and psf_model_error need fit.grad_support = :fit" J.check_options(
-        JointLoopOptions(psf_model_error = true, fit = JointFitOptions(grad_support = :model)))
+    @test_throws "background_covariance needs fit.grad_support = :fit" J.check_options(
+        JointLoopOptions(background_covariance = true, fit = JointFitOptions(grad_support = :model)))
     # the schema: core columns first, then the statistics, per band in band order, typed
     sch = J._catalog_schema([:A, :B], (:bkg_struct, :bkg_flag))
     @test [x.name for x in sch[(end - 3):end]] == [:bkg_struct_A, :bkg_struct_B, :bkg_flag_A, :bkg_flag_B]
@@ -179,7 +179,7 @@ end
     @test R0.background_covariance === nothing
     @test propertynames(R0.catalog) == (:u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, :flux_A, :flux_B, :flux_err_A, :flux_err_B, :significance,
                                         :significance_A, :significance_B, :nimg, :pass_number)
-    o = JointLoopOptions(background_covariance = true, psf_model_error = true)
+    o = JointLoopOptions(background_covariance = true)
     R1 = fit_joint_multipass(F.imgs, F.frame; options = o, columns = (:bkg_shift, :bkg_err_ratio))
     c0 = R0.catalog; c1 = R1.catalog
     @test propertynames(c1)[1:16] == propertynames(c0)
@@ -195,9 +195,6 @@ end
     @test pull_width(c1, F.θt, :B, 2) < pull_width(c0, F.θt, :B, 2)
     bc = R1.background_covariance
     @test bc.n_failed == 0 && length(bc.eps2) == 2 && all(>=(0), bc.eps2) && size(bc.a[1]) == size(bc.b[1])
-    # the PSF-model error alone: a diagonal reweighting, no background columns
-    R2 = fit_joint_multipass(F.imgs, F.frame; options = JointLoopOptions(psf_model_error = true))
-    @test propertynames(R2.catalog) == propertynames(c0) && R2.background_covariance.a === nothing
     @test_throws "column bkg_shift needs options.background_covariance = true" fit_joint_multipass(F.imgs, F.frame; columns = (:bkg_shift,))
     # a Float32 scene solves in Float32: the same correction, within Float32 rounding of the fit
     R3 = fit_joint_multipass(F.imgs, F.frame; options = o, T = Float32)

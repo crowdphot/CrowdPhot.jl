@@ -1,5 +1,5 @@
-# Background covariance and PSF-model error in the finalize step (`JointLoopOptions`' `background_covariance` and
-# `psf_model_error`).  After the final linearization, each source gets one Gauss-Newton step of its position and fluxes,
+# Background covariance and PSF-model error in the finalize step (`JointLoopOptions`' `background_covariance`).  After
+# the final linearization, each source gets one Gauss-Newton step of its position and fluxes,
 # with its neighbors held fixed, against the final residual weighted by the pixel noise plus these terms, and its
 # covariance gains what they add.  Design and validation: the background-covariance report
 # (experiments/multi-image/background_covariance).  Everything here runs on the host, whatever the backend.
@@ -22,7 +22,9 @@
 # results combined over bands, their inversions and the certificate's 3x3 algebra are Float64.
 #
 # PSF-model error.  ε_b² Σ_j (f_j P_j)² added to each pixel's variance, ε_b² regressed from the residual where the models
-# are bright: a diagonal term, so it only reweights the pixels.
+# are bright: a diagonal term, so it only reweights the pixels.  Alone it barely changes the errors' calibration (the
+# missing background covariance dominates) and its reweighting moves fluxes more; with it, it calibrates bright cores
+# and their neighbors, so the two come together.
 
 const _BC_KCAP = 30                                  # Krylov columns per band at most; a band stopping there is flagged 1
 const _BC_PRANK = 8                                 # eigenmodes per node template in the solve's preconditioner, at most
@@ -110,38 +112,34 @@ end
 """
     _bc_estimate(st, θh, o, h) -> (bands, eps2, H)
 
-The covariance model: per band a `BandCovariance` (`nothing` without `background_covariance`) and `ε²` (zeros without
-`psf_model_error`), and the node grid's half-size `H`.  `h` holds the host arrays (see `_bkgcov!`).
+The covariance model: per band a `BandCovariance` and `ε²`, and the node grid's half-size `H`.  `h` holds the host arrays (see `_bkgcov!`).
 """
 function _bc_estimate(st, θh, o, h)
     sc = st.sc; d = h.d; E = nimages(sc); B = nbands(sc); T = eltype(sc); R = o.fit.fit_rad
     band = Array(d.band)
     eps2 = zeros(B)
-    if o.psf_model_error
-        # E[r²w - 1] = ε² x with x = w Σ(fP)², by least squares over the pixels with x > 1, pixels beyond 6σ of the noise
-        # rejected.  shortcut: the rejection censors model errors above 6σ, so ε² is low where ε² x ≫ 36; standardizing
-        # it by 1 + ε² x instead ran away on the real M13 data (ε² from 5e-4 to 0.07, worse precision), and robust
-        # estimators find the same large values: the diagonal form, not the estimator, is the limit.
-        sxy = zeros(E); sxx = zeros(E)                 # per image, then per band
-        Threads.@threads for e in 1:E
-            a = 0.0; c = 0.0
-            for q in (sc.offsets[e] + 1):sc.offsets[e + 1]
-                w = Float64(h.w[q]); (w > 0 && isfinite(h.r[q])) || continue
-                x = w * h.m2[q]; x > 1 || continue
-                z2 = Float64(h.r[q])^2 * w; z2 < 36 || continue
-                a += x * (z2 - 1); c += x^2
-            end
-            sxy[e] = a; sxx[e] = c
+    # E[r²w - 1] = ε² x with x = w Σ(fP)², by least squares over the pixels with x > 1, pixels beyond 6σ of the noise
+    # rejected.  shortcut: the rejection censors model errors above 6σ, so ε² is low where ε² x ≫ 36; standardizing
+    # it by 1 + ε² x instead ran away on the real M13 data (ε² from 5e-4 to 0.07, worse precision), and robust
+    # estimators find the same large values: the diagonal form, not the estimator, is the limit.
+    sxy = zeros(E); sxx = zeros(E)                 # per image, then per band
+    Threads.@threads for e in 1:E
+        a = 0.0; c = 0.0
+        for q in (sc.offsets[e] + 1):sc.offsets[e + 1]
+            w = Float64(h.w[q]); (w > 0 && isfinite(h.r[q])) || continue
+            x = w * h.m2[q]; x > 1 || continue
+            z2 = Float64(h.r[q])^2 * w; z2 < 36 || continue
+            a += x * (z2 - 1); c += x^2
         end
-        for b in 1:B
-            sy = sum(sxy[e] for e in 1:E if band[e] == b; init = 0.0); sx = sum(sxx[e] for e in 1:E if band[e] == b; init = 0.0)
-            eps2[b] = sx > 0 ? max(sy / sx, 0.0) : 0.0
-        end
+        sxy[e] = a; sxx[e] = c
+    end
+    for b in 1:B
+        sy = sum(sxy[e] for e in 1:E if band[e] == b; init = 0.0); sx = sum(sxx[e] for e in 1:E if band[e] == b; init = 0.0)
+        eps2[b] = sx > 0 ? max(sy / sx, 0.0) : 0.0
     end
     # the node grid: about the source, reaching every stamp pixel (rotated and at the coarsest image scale) and the taps
     jmax = pair_reach(sc, R) / ((2R + 1) * 1.01)
     H = ceil(Int, sqrt(2) * (R + 0.5) * jmax) + 2
-    o.background_covariance || return nothing, eps2, H, (;)
     # per image: its geometry at its center, its PSF's width and autocorrelation
     geo = Vector{Any}(undef, E)
     Threads.@threads for e in 1:E
@@ -703,12 +701,10 @@ function _bc_solve!(w::BCWork, bands, eps2, h, s_uv, n, tol, H)
             t = 0.0; for p in 1:nb; t += B[p, i] * y[p]; end; w.gD[ci] += t
             for (j, cj) in enumerate(cols); w.HD[ci, cj] += HDb[i, j]; end
         end
-        bc = bands === nothing ? nothing : bands[b]
-        a = bb = 0.0; il = 0
-        if bc !== nothing
-            ci = clamp(fld(n0[1] - 1, bc.box) + 1, 1, size(bc.a, 1)); cj = clamp(fld(n0[2] - 1, bc.box) + 1, 1, size(bc.a, 2))
-            il = Int(bc.il[ci, cj]); il > 0 && (a = bc.a[ci, cj]; bb = bc.b[ci, cj]; w.avail[b] = true)
-        end
+        bc = bands[b]
+        a = bb = 0.0
+        ci = clamp(fld(n0[1] - 1, bc.box) + 1, 1, size(bc.a, 1)); cj = clamp(fld(n0[2] - 1, bc.box) + 1, 1, size(bc.a, 2))
+        il = Int(bc.il[ci, cj]); il > 0 && (a = bc.a[ci, cj]; bb = bc.b[ci, cj]; w.avail[b] = true)
         if il == 0 || a + bb <= 0
             # no covariance here: the diagonal solve
             for (i, ci) in enumerate(cols)
@@ -759,16 +755,13 @@ function _bkgcov!(θh, Σ, st, lin, θd, o)
         launch!(post_background_kernel!, be, length(sc.data), st.det_data, st.det_iv, sc.data, st.bkg, st.work.model, st.rms, sc.weight)
         d = is_cpu(be) ? sc.dev : Adapt.adapt(Array, sc.dev)
         wh = _host(sc.weight); rh = _host(st.det_data)
-        m2 = nothing
-        if o.psf_model_error
-            fill!(st.tmp, zero(T)); box_apply!(RenderSqOp(θd, sc.dev), st.tmp, sc, lin.fp); m2 = _host(st.tmp)
-        end
+        fill!(st.tmp, zero(T)); box_apply!(RenderSqOp(θd, sc.dev), st.tmp, sc, lin.fp); m2 = _host(st.tmp)
         h = (; d, w = wh, r = rh, m2, model = st.work.model, ay = _host(lin.fp.ay), ax = _host(lin.fp.ax), mR = _host(lin.fp.mR))
         end
         bands, eps2, H, tparts = _bc_estimate(st, θh, o, h)
     end
     # sources in mesh order (the cells' templates and the stamps' pixels stay in cache)
-    box = bands === nothing ? 20 : bands[1].box
+    box = bands[1].box
     order_s = sortperm(collect(1:N); by = s -> (fld(round(Int, θh[1, s]) - 1, box), fld(round(Int, θh[2, s]) - 1, box)))
     order_e = sortperm(collect(1:E); by = e -> h.d.band[e])
     flag = fill(Int8(-1), N, B); ratio = fill(NaN32, N, B); shift = fill(NaN32, N, B); strct = fill(NaN32, N, B)
@@ -814,8 +807,8 @@ function _bkgcov!(θh, Σ, st, lin, θd, o)
                         for p in act
                             p > 2 || continue
                             b = p - 2
-                            if bands === nothing || !w.avail[b]
-                                flag[s, b] = bands === nothing ? Int8(0) : Int8(2)
+                            if !w.avail[b]
+                                flag[s, b] = Int8(2)
                             else
                                 flag[s, b] = w.capped[b] ? Int8(1) : Int8(0)
                                 Threads.atomic_add!(counts, 1); Threads.atomic_add!(kcols, w.kb[b])
@@ -836,9 +829,8 @@ function _bkgcov!(θh, Σ, st, lin, θd, o)
     end
     stats = Dict{Symbol, Any}(:bkg_struct => strct, :bkg_flag => flag, :bkg_err_ratio => ratio, :bkg_shift => shift)
     ellmat(bc) = [bc.il[i] > 0 ? bc.ells[bc.il[i]] : NaN for i in CartesianIndices(bc.il)]
-    summary = (; box = bands === nothing ? nothing : bands[1].box, node_half_size = H, eps2,
-               a = bands === nothing ? nothing : [bc.a for bc in bands], b = bands === nothing ? nothing : [bc.b for bc in bands],
-               ell = bands === nothing ? nothing : [ellmat(bc) for bc in bands],
+    summary = (; box = bands[1].box, node_half_size = H, eps2, a = [bc.a for bc in bands], b = [bc.b for bc in bands],
+               ell = [ellmat(bc) for bc in bands],
                mean_columns = counts[] > 0 ? kcols[] / counts[] : 0.0, n_capped = count(==(Int8(1)), flag), n_unavailable = count(==(Int8(2)), flag),
                n_failed = nfail[], t_estimate = t_est, t_solve, t_steps = merge((; t_prepare), tparts))
     return (; stats, summary)
