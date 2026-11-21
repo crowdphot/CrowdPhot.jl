@@ -82,9 +82,11 @@ _bc_blurred(f, lags) = [sum(wa * wb * f(hypot(dy + qa, dx + qb)) for (qa, wa) in
     W, S, V, _, _, _, _, _ = _drop_sums(d, e, T(row0 + i - 1), T(j), one(T), p, inp, Val(:input), Val((:residual,)), Val(false), nothing, nothing)
     ok = (W > 0) & (V > 0)
     # the resampled value's inverse variance (its variance is V/W²), as W (W/V): W² alone can leave Float32's range
-    q = ok ? W * (W / V) : zero(T)
-    @inbounds val[i, j] = ok ? S[1] / W : zero(T)
-    @inbounds om[i, j] = isfinite(q) ? q : zero(T)
+    q = ok ? W * (W / V) : zero(T); x = ok ? S[1] / W : zero(T)
+    # both zero where either is unusable: the pair sums multiply them without a branch
+    good = isfinite(q) & isfinite(x)
+    @inbounds val[i, j] = good ? x : zero(T)
+    @inbounds om[i, j] = good ? q : zero(T)
 end
 
 # Image e's geometry at its center and its PSF's width and autocorrelation: frame px per native px (js), the loading
@@ -213,13 +215,16 @@ function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
             end
             Threads.@threads for ip in 1:np
                 i1, i2 = pairs[ip]; v1 = vh[i1]; w1 = oh[i1]; v2 = vh[i2]; w2 = oh[i2]
+                # a pixel without data has ω = 0 and value 0, so the sums need no branch; per column, local sums over its rows
                 @inbounds for (l, (dy, dx)) in enumerate(lags), j in max(1, 1 - dx):min(nx, nx - dx)
                     cj = fld(j - 1, box) + 1
-                    for ii in (i0 + 1):(i0 + min(nrc, nr - i0 - dy))
-                        ww = Float64(w1[ii, j]) * Float64(w2[ii + dy, j + dx]); ww > 0 || continue
-                        rp = Float64(v1[ii, j]); rq = Float64(v2[ii + dy, j + dx])
-                        S[l, cj, ip, slot] += ww * rp * rq; A1[l, cj, ip, slot] += ww * rp; A2[l, cj, ip, slot] += ww * rq; NP[l, cj, ip, slot] += ww
+                    ss = sa = sb = sn = 0.0
+                    @simd for ii in (i0 + 1):(i0 + min(nrc, nr - i0 - dy))
+                        ww = Float64(w1[ii, j]) * Float64(w2[ii + dy, j + dx])
+                        wp = ww * Float64(v1[ii, j]); rq = Float64(v2[ii + dy, j + dx])
+                        ss += wp * rq; sa += wp; sb += ww * rq; sn += ww
                     end
+                    S[l, cj, ip, slot] += ss; A1[l, cj, ip, slot] += sa; A2[l, cj, ip, slot] += sb; NP[l, cj, ip, slot] += sn
                 end
             end
             cr > k && _bc_fit_row!(a, bb, il, cr - k, S, A1, A2, NP, SR, NV, pairs, k, Rg, Ab, Gb)
@@ -406,7 +411,8 @@ function _bc_stamps!(w::BCWork, h, sc, θh, s, order, R)
     return n
 end
 
-# The Catmull-Rom taps of pixels `rng` onto the nodes about n0: weights √w × loading × tap / √d.
+# The Catmull-Rom taps of pixels `rng` onto the nodes about n0: weights √w × loading × tap / √d (a tap outside the node
+# grid: node 1, weight 0; with no tap inside, m = 0).
 function _bc_nodes!(w::BCWork, rng, n0, H)
     nn = 2H + 1; fill!(w.slot, 0); empty!(w.nodes)
     @inbounds for (p, i) in enumerate(rng)
@@ -419,29 +425,34 @@ function _bc_nodes!(w::BCWork, rng, n0, H)
                 w.slot[row] == 0 && (push!(w.nodes, row); w.slot[row] = length(w.nodes))
                 w.tq[k, p] = w.slot[row]; w.tw[k, p] = sc * wu[ai] * wv[bj]
             else
-                w.tq[k, p] = 0; w.tw[k, p] = 0.0
+                w.tq[k, p] = 1; w.tw[k, p] = 0.0      # node 1 with weight 0: the tap loops need no branch
             end
         end
     end
     return length(w.nodes)
 end
 
-# Z = T̃'X (active nodes x k) for the band's pixel block X, and Y = T̃Z: each pixel's 16 taps read once for all columns.
+# Z = T̃'X (active nodes x k) for the band's pixel block X, and Y = T̃Z: each pixel's 16 taps read once for all columns,
+# without branches (outside taps have weight 0).
 function _bc_tt!(Z, w::BCWork, X)
     fill!(Z, 0.0)
-    @inbounds for p in axes(X, 1), t in 1:16
-        q = w.tq[t, p]; q == 0 && continue
-        wt = w.tw[t, p]
-        for k in axes(X, 2); Z[q, k] += wt * X[p, k]; end
+    @inbounds for p in axes(X, 1)
+        q = ntuple(t -> w.tq[t, p], Val(16)); wt = ntuple(t -> w.tw[t, p], Val(16))
+        for k in axes(X, 2)
+            x = X[p, k]
+            for t in 1:16; Z[q[t], k] += wt[t] * x; end
+        end
     end
     return Z
 end
 function _bc_tn!(Y, w::BCWork, Z)
-    fill!(Y, 0.0)
-    @inbounds for p in axes(Y, 1), t in 1:16
-        q = w.tq[t, p]; q == 0 && continue
-        wt = w.tw[t, p]
-        for k in axes(Z, 2); Y[p, k] += wt * Z[q, k]; end
+    @inbounds for p in axes(Y, 1)
+        q = ntuple(t -> w.tq[t, p], Val(16)); wt = ntuple(t -> w.tw[t, p], Val(16))
+        for k in axes(Z, 2)
+            acc = 0.0
+            for t in 1:16; acc += wt[t] * Z[q[t], k]; end
+            Y[p, k] = acc
+        end
     end
     return Y
 end
@@ -449,7 +460,8 @@ end
 # Small products in plain loops (many tasks issuing tiny BLAS calls contend): C = A B, C = A'B, C += A B.
 function _bc_mul!(C, A, B)
     fill!(C, 0.0)
-    @inbounds for j in axes(B, 2), q in axes(A, 2)
+    # A swept once: each of its columns updates every column of C while it is in cache
+    @inbounds for q in axes(A, 2), j in axes(B, 2)
         bq = B[q, j]
         @simd for p in axes(A, 1); C[p, j] += A[p, q] * bq; end
     end
@@ -468,18 +480,18 @@ end
 # `tol` times the block's largest column norm before projection.
 function _bc_orth!(Q, k, W, kmax; tol = 1e-8)
     nb = size(W, 1); w0 = 0.0
-    @inbounds for j in axes(W, 2); s = 0.0; for p in 1:nb; s += W[p, j]^2; end; w0 = max(w0, sqrt(s)); end
+    @inbounds for j in axes(W, 2); s = 0.0; @simd for p in 1:nb; s += W[p, j]^2; end; w0 = max(w0, sqrt(s)); end
     w0 > 0 || return k
     @inbounds for j in axes(W, 2)
         k >= kmax && break
         for _ in 1:2, i in 1:k
-            c = 0.0; for p in 1:nb; c += Q[p, i] * W[p, j]; end
-            for p in 1:nb; W[p, j] -= c * Q[p, i]; end
+            c = 0.0; @simd for p in 1:nb; c += Q[p, i] * W[p, j]; end
+            @simd for p in 1:nb; W[p, j] -= c * Q[p, i]; end
         end
-        s = 0.0; for p in 1:nb; s += W[p, j]^2; end; nw = sqrt(s)
+        s = 0.0; @simd for p in 1:nb; s += W[p, j]^2; end; nw = sqrt(s)
         nw > tol * w0 || continue
         k += 1
-        for p in 1:nb; Q[p, k] = W[p, j] / nw; end
+        @simd for p in 1:nb; Q[p, k] = W[p, j] / nw; end
     end
     return k
 end
@@ -504,14 +516,17 @@ function _bc_project!(w::BCWork, nb, m, k, B, y, r)
     M = view(w.M, 1:k, 1:k); _bc_tmul!(M, Zs, KZ); for i in 1:k; M[i, i] += 1; end
     _chol_upper!(M, k) || return false
     Rk = _bc_tmul!(view(w.Rk, 1:k, :), Q, B); z = view(w.z, 1:k)
-    @inbounds for i in 1:k; t = 0.0; for p in 1:nb; t += Q[p, i] * y[p]; end; z[i] = t; end
+    @inbounds for i in 1:k; t = 0.0; @simd for p in 1:nb; t += Q[p, i] * y[p]; end; z[i] = t; end
     MR = view(w.MR, 1:k, :); MR .= Rk; _bc_chol_solve!(MR, M, k)
     _bc_tmul!(w.Hb, Rk, MR)
     @inbounds for i in 1:3; t = 0.0; for j in 1:k; t += MR[j, i] * z[j]; end; w.gb[i] = t; end
     # E = B̃ - A X_k, A X_k = Q MR + T̃ (Kn T̃'Q) MR
     E = view(w.Eb, 1:nb, :)
     _bc_tn!(E, w, _bc_mul!(view(w.KZ3, 1:m, :), KZ, MR))
-    @inbounds for c in 1:3, j in 1:k, p in 1:nb; E[p, c] += Q[p, j] * MR[j, c]; end
+    @inbounds for c in 1:3, j in 1:k
+        qm = MR[j, c]
+        @simd for p in 1:nb; E[p, c] += Q[p, j] * qm; end
+    end
     E .= B .- E
     _bc_tmul!(w.EE, E, E)
     # E'P⁻¹E = E'E - (L'E)' C⁻¹ (L'E), with C = I + L'L (Woodbury)
@@ -665,6 +680,13 @@ function _bc_solve!(w::BCWork, bands, eps2, h, s_uv, n, tol, H)
             continue
         end
         m = _bc_nodes!(w, rng, n0, H)
+        if m == 0
+            for (i, ci) in enumerate(cols)
+                t = 0.0; for p in 1:nb; t += B[p, i] * y[p]; end; w.g[ci] += t
+                for (j, cj) in enumerate(cols); w.H[ci, cj] += HDb[i, j]; end
+            end
+            continue
+        end
         Kn = view(w.Kn, 1:m, 1:m); G = bc.G[il]; An = bc.A
         for q in 1:m
             nq = w.nodes[q]
