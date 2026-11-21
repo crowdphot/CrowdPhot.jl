@@ -8,8 +8,10 @@
 # K(r) = a A(r) + b exp(-r²/2ℓ²) in band flux per frame pixel, with A the band's mean PSF autocorrelation and (a, b, ℓ)
 # per frame mesh cell.  A native pixel of image e sees the field times its loading s_e Ω_e/Ω_frame (flux scale and pixel
 # area).  The estimate uses the covariances between a band's images, resampled to the frame by drizzle a strip of cell
-# rows at a time: their pixel noise is independent, so they measure the field alone.  Cells too few image pairs cover
-# take the covering images' own single-image estimates.  The per-source solve represents the field at frame nodes about
+# rows at a time: their pixel noise is independent, and so is any PSF-model error the images do not share, so they
+# measure the field without a mask; each pixel pair counts by the inverse variances of its two resampled residuals, so
+# the noisy pixels of bright stars count little.  Cells too few image pairs cover take the covering images' own
+# single-image estimates, which keep that estimator's mask.  The per-source solve represents the field at frame nodes about
 # the source (Catmull-Rom taps) and solves a Galerkin projection on a Krylov subspace grown from the source's
 # derivatives, adding blocks until each band's flux error is certified within `background_covariance_tol` of full GLS:
 # with A = I + C̃ ⪰ I and E = B̃ - A X_k, H_k ⪯ H ⪯ H_k + E'E.  Its covariance is H_k⁻¹ exactly, whatever k.
@@ -59,15 +61,18 @@ end
 
 _bc_blurred(f, lags) = [sum(wa * wb * f(hypot(dy + qa, dx + qb)) for (qa, wa) in _BC_BLUR, (qb, wb) in _BC_BLUR) for (dy, dx) in lags]
 
-# One image's masked residual resampled by drizzle onto rows row0:row0 + nr - 1 of the frame: band flux per frame pixel
-# (value) and the drops' total weight (0 where no usable input pixel reaches the node).
-@kernel function bc_strip_kernel!(val, wt, d, inp, e, row0, nr, p)
+# One image's residual resampled by drizzle onto rows row0:row0 + nr - 1 of the frame: band flux per frame pixel
+# (value) and its inverse variance (0 where no usable input pixel reaches the node).
+@kernel function bc_strip_kernel!(val, om, d, inp, e, row0, nr, p)
     t = @index(Global)
     T = eltype(val)
     i = (t - 1) % nr + 1; j = (t - 1) ÷ nr + 1
-    W, S, _, _, _, _, _, _ = _drop_sums(d, e, T(row0 + i - 1), T(j), one(T), p, inp, Val(:input), Val((:residual,)), Val(false), nothing, nothing)
-    @inbounds val[i, j] = W > 0 ? S[1] / W : zero(T)
-    @inbounds wt[i, j] = W
+    W, S, V, _, _, _, _, _ = _drop_sums(d, e, T(row0 + i - 1), T(j), one(T), p, inp, Val(:input), Val((:residual,)), Val(false), nothing, nothing)
+    ok = (W > 0) & (V > 0)
+    # the resampled value's inverse variance (its variance is V/W²), as W (W/V): W² alone can leave Float32's range
+    q = ok ? W * (W / V) : zero(T)
+    @inbounds val[i, j] = ok ? S[1] / W : zero(T)
+    @inbounds om[i, j] = isfinite(q) ? q : zero(T)
 end
 
 # Image e's geometry at its center and its PSF's width and autocorrelation: frame px per native px (js), the loading
@@ -83,29 +88,6 @@ function _bc_geometry(st, d, e, R, ::Type{T}) where {T}
     (; js = 1 / sqrt(dt), load = Float64(d.ip[IP_SCALE, e]) / dt, Lf, prep, oy, ox, acf = PSF._psf_acf_at(prep, Float64(y) + oy, Float64(x) + ox))
 end
 
-# The PSF-model error per band: E[r²w - 1] = ε² x with x = w Σ(fP)², by least squares over the pixels with x > 1,
-# pixels beyond 6σ of the noise rejected.  shortcut: the rejection censors model errors above 6σ, so ε² is low where
-# ε² x ≫ 36; standardizing it by 1 + ε² x instead ran away on the real M13 data (ε² from 5e-4 to 0.07, worse precision),
-# so a robust estimator is needed before changing it.
-function _bc_eps2(sc, h, band)
-    E = nimages(sc); B = nbands(sc)
-    sxy = zeros(E); sxx = zeros(E)                 # per image, then per band
-    Threads.@threads for e in 1:E
-        a = 0.0; c = 0.0
-        for q in (sc.offsets[e] + 1):sc.offsets[e + 1]
-            w = Float64(h.w[q]); (w > 0 && isfinite(h.r[q])) || continue
-            x = w * h.m2[q]; x > 1 || continue
-            z2 = Float64(h.r[q])^2 * w; z2 < 36 || continue
-            a += x * (z2 - 1); c += x^2
-        end
-        sxy[e] = a; sxx[e] = c
-    end
-    return map(1:B) do b
-        sy = sum(sxy[e] for e in 1:E if band[e] == b; init = 0.0); sx = sum(sxx[e] for e in 1:E if band[e] == b; init = 0.0)
-        sx > 0 ? max(sy / sx, 0.0) : 0.0
-    end
-end
-
 """
     _bc_estimate(st, θh, o, h) -> (bands, eps2, H)
 
@@ -115,7 +97,28 @@ The covariance model: per band a `BandCovariance` (`nothing` without `background
 function _bc_estimate(st, θh, o, h)
     sc = st.sc; d = h.d; E = nimages(sc); B = nbands(sc); T = eltype(sc); R = o.fit.fit_rad
     band = Array(d.band)
-    eps2 = o.psf_model_error ? _bc_eps2(sc, h, band) : zeros(B)
+    eps2 = zeros(B)
+    if o.psf_model_error
+        # E[r²w - 1] = ε² x with x = w Σ(fP)², by least squares over the pixels with x > 1, pixels beyond 6σ of the noise
+        # rejected.  shortcut: the rejection censors model errors above 6σ, so ε² is low where ε² x ≫ 36; standardizing
+        # it by 1 + ε² x instead ran away on the real M13 data (ε² from 5e-4 to 0.07, worse precision), and robust
+        # estimators find the same large values: the diagonal form, not the estimator, is the limit.
+        sxy = zeros(E); sxx = zeros(E)                 # per image, then per band
+        Threads.@threads for e in 1:E
+            a = 0.0; c = 0.0
+            for q in (sc.offsets[e] + 1):sc.offsets[e + 1]
+                w = Float64(h.w[q]); (w > 0 && isfinite(h.r[q])) || continue
+                x = w * h.m2[q]; x > 1 || continue
+                z2 = Float64(h.r[q])^2 * w; z2 < 36 || continue
+                a += x * (z2 - 1); c += x^2
+            end
+            sxy[e] = a; sxx[e] = c
+        end
+        for b in 1:B
+            sy = sum(sxy[e] for e in 1:E if band[e] == b; init = 0.0); sx = sum(sxx[e] for e in 1:E if band[e] == b; init = 0.0)
+            eps2[b] = sx > 0 ? max(sy / sx, 0.0) : 0.0
+        end
+    end
     # the node grid: about the source, reaching every stamp pixel (rotated and at the coarsest image scale) and the taps
     jmax = pair_reach(sc, R) / ((2R + 1) * 1.01)
     H = ceil(Int, sqrt(2) * (R + 0.5) * jmax) + 2
@@ -127,8 +130,8 @@ function _bc_estimate(st, θh, o, h)
     end
     bx = _box_dims(o); box = max(2, round(Int, sqrt(bx[1] * bx[2])))
     ny, nx = sc.frame.ny, sc.frame.nx; ncy, ncx = cld(ny, box), cld(nx, box)
-    # the estimation's inputs: masked weights in st.det_iv (the drizzle's weights), the residual's arrays
-    inp = (; data = sc.data, weight = st.det_iv, bkg = st.bkg, rms = nothing, model = st.work.model)
+    # the estimation's inputs: the residual's arrays, with the fit's weights
+    inp = (; data = sc.data, weight = sc.weight, bkg = st.bkg, rms = nothing, model = st.work.model)
     nn = 2H + 1
     tc = zeros(3)
     bands = map(1:B) do b
@@ -156,10 +159,10 @@ function _bc_estimate(st, θh, o, h)
     return bands, eps2, H, (; t_cross = tc[1], t_single = tc[2], t_noise = tc[3])
 end
 
-# The cross-image estimate of band (images `es`), a strip of cell rows at a time: each image's masked residual
-# resampled to the strip, per cell and lag the sums over ordered image pairs (Σ r_p r_q and the cross terms the window
-# means need) held for the 2k + 1 cell rows a window spans, and each cell fitted once its window is complete.  A cell
-# where some lag has no pair gets il = 0.
+# The cross-image estimate of band (images `es`), a strip of cell rows at a time: each image's residual resampled to the
+# strip with its inverse variance ω, per cell and lag the ω-weighted sums over ordered image pairs (Σ ω_p ω_q r_p r_q and
+# the cross terms the window means need) held for the 2k + 1 cell rows a window spans, and each cell fitted once its
+# window is complete.  A cell where some lag has no pair gets il = 0.
 function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
     be = sc.backend; T = eltype(sc); ny, nx = sc.frame.ny, sc.frame.nx; ncy, ncx = size(a)
     n = length(es); nl = length(lags); Lf = maximum(first, lags)
@@ -173,13 +176,13 @@ function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
     # strips of `per` cell rows (about 2^19 frame nodes per image), resampled at once: few kernel launches and copies
     per = clamp(fld(2^19, box * nx), 1, ncy)
     rows = per * box + Lf
-    vd = [KA.allocate(be, T, rows, nx) for _ in 1:n]; wd = [KA.allocate(be, T, rows, nx) for _ in 1:n]
-    vh = is_cpu(be) ? vd : [Matrix{T}(undef, rows, nx) for _ in 1:n]; wh = is_cpu(be) ? wd : [Matrix{T}(undef, rows, nx) for _ in 1:n]
+    vd = [KA.allocate(be, T, rows, nx) for _ in 1:n]; od = [KA.allocate(be, T, rows, nx) for _ in 1:n]
+    vh = is_cpu(be) ? vd : [Matrix{T}(undef, rows, nx) for _ in 1:n]; oh = is_cpu(be) ? od : [Matrix{T}(undef, rows, nx) for _ in 1:n]
     for c0 in 1:per:ncy
         r0 = (c0 - 1) * box + 1; nr = min(rows, ny - r0 + 1)
         for (i, e) in enumerate(es)
-            launch!(bc_strip_kernel!, be, nr * nx, vd[i], wd[i], sc.dev, inp, Int32(e), r0, nr, one(T))
-            is_cpu(be) || (copyto!(vh[i], vd[i]); copyto!(wh[i], wd[i]))
+            launch!(bc_strip_kernel!, be, nr * nx, vd[i], od[i], sc.dev, inp, Int32(e), r0, nr, one(T))
+            is_cpu(be) || (copyto!(vh[i], vd[i]); copyto!(oh[i], od[i]))
         end
         for cr in c0:min(ncy, c0 + per - 1)
             slot = mod1(cr, Rg)
@@ -190,19 +193,18 @@ function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
             for (i, _) in enumerate(es), j in 1:nx
                 cj = fld(j - 1, box) + 1
                 for ii in (i0 + 1):(i0 + nrc)
-                    wh[i][ii, j] > 0 || continue
-                    SR[cj, i, slot] += vh[i][ii, j]; NV[cj, i, slot] += 1
+                    w1 = Float64(oh[i][ii, j]); w1 > 0 || continue
+                    SR[cj, i, slot] += w1 * vh[i][ii, j]; NV[cj, i, slot] += w1
                 end
             end
             Threads.@threads for ip in 1:np
-                i1, i2 = pairs[ip]; v1 = vh[i1]; w1 = wh[i1]; v2 = vh[i2]; w2 = wh[i2]
+                i1, i2 = pairs[ip]; v1 = vh[i1]; w1 = oh[i1]; v2 = vh[i2]; w2 = oh[i2]
                 @inbounds for (l, (dy, dx)) in enumerate(lags), j in max(1, 1 - dx):min(nx, nx - dx)
                     cj = fld(j - 1, box) + 1
                     for ii in (i0 + 1):(i0 + min(nrc, nr - i0 - dy))
-                        po = w1[ii, j] > 0; qo = w2[ii + dy, j + dx] > 0
-                        (po | qo) || continue
-                        rp = po ? Float64(v1[ii, j]) : 0.0; rq = qo ? Float64(v2[ii + dy, j + dx]) : 0.0
-                        S[l, cj, ip, slot] += rp * rq; A1[l, cj, ip, slot] += rp * qo; A2[l, cj, ip, slot] += po * rq; NP[l, cj, ip, slot] += po * qo
+                        ww = Float64(w1[ii, j]) * Float64(w2[ii + dy, j + dx]); ww > 0 || continue
+                        rp = Float64(v1[ii, j]); rq = Float64(v2[ii + dy, j + dx])
+                        S[l, cj, ip, slot] += ww * rp * rq; A1[l, cj, ip, slot] += ww * rp; A2[l, cj, ip, slot] += ww * rq; NP[l, cj, ip, slot] += ww
                     end
                 end
             end
@@ -212,12 +214,12 @@ function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
     for ci in max(1, ncy - k + 1):ncy
         _bc_fit_row!(a, bb, il, ci, S, A1, A2, NP, SR, NV, pairs, k, Rg, Ab, Gb)
     end
-    is_cpu(be) || foreach(KA.unsafe_free!, vcat(vd, wd))
+    is_cpu(be) || foreach(KA.unsafe_free!, vcat(vd, od))
     return nothing
 end
 
-# Cell row ci's fits: per cell, the pooled covariance over its window and the ordered pairs at each lag (window means
-# subtracted), fitted by nonnegative least squares to a A + b G_ℓ for each ℓ of the grid, keeping the best.
+# Cell row ci's fits: per cell, the pooled covariance over its window and the ordered pairs at each lag (ω-weighted, the
+# ω-weighted window means subtracted), fitted by nonnegative least squares to a A + b G_ℓ for each ℓ of the grid, keeping the best.
 function _bc_fit_row!(a, bb, il, ci, S, A1, A2, NP, SR, NV, pairs, k, Rg, Ab, Gb)
     ncy, ncx = size(a); nl = size(S, 1)
     wy = max(1, ci - k):min(ncy, ci + k); slots = [mod1(r, Rg) for r in wy]
@@ -255,7 +257,9 @@ end
 
 # Cells without a cross-image estimate (every cell of a band with one image): the single-image estimate of each image
 # covering the cell's center, on its native grid (the noise variance taken off its zero lag), carried to the frame in
-# band units per frame pixel and averaged over those images; ℓ to the nearest of the band's grid.
+# band units per frame pixel and averaged over those images; ℓ to the nearest of the band's grid.  The single-image
+# estimator keeps its mask (no pixel within 1 px of a model above half the noise): an image's PSF-model error enters
+# its own autocovariance.
 function _bc_single!(a, bb, il, es, sc, h, geo, ells, box)
     any(==(0), il) || return nothing
     T = eltype(sc); d = h.d; ny, nx = sc.frame.ny, sc.frame.nx; ncy, ncx = size(a)
@@ -277,7 +281,10 @@ function _bc_single!(a, bb, il, es, sc, h, geo, ells, box)
         g = geo[e]; rng = (sc.offsets[e] + 1):sc.offsets[e + 1]
         boxe = max(2, round(Int, box / g.js))
         acf = (y, x) -> PSF._psf_acf_at(g.prep, y + g.oy, x + g.ox)   # at the PSF's own (detector) position: the window's plus its origin
-        bc = CrowdPhot.Background._background_covariance(reshape(view(h.r, rng), nye, nxe), h.valid[e], reshape(view(h.w, rng), nye, nxe),
+        # the mask, from this image's model (a host copy of one image at a time)
+        valid = CrowdPhot._covariance_valid(reshape(_host(view(h.model, rng)), nye, nxe), view(h.w, rng), T(0.5))
+        valid .&= isfinite.(reshape(view(h.r, rng), nye, nxe))
+        bc = CrowdPhot.Background._background_covariance(reshape(view(h.r, rng), nye, nxe), valid, reshape(view(h.w, rng), nye, nxe),
                                                          boxe, g.Lf, acf; half_width = max(1.5boxe, 2.5g.Lf))
         for (c, y, x, load, js) in hits
             ci = clamp(fld(round(Int, y) - 1, boxe) + 1, 1, size(bc.a, 1)); cj = clamp(fld(round(Int, x) - 1, boxe) + 1, 1, size(bc.a, 2))
@@ -293,23 +300,23 @@ function _bc_single!(a, bb, il, es, sc, h, geo, ells, box)
     return nothing
 end
 
-# Per frame cell: the background's noise per frame pixel in band units, the median over the images covering the cell's
-# center of the median 1/√w (data units per native pixel) over the estimation mask's pixels in the image's native cell,
-# divided by the loading.
+# Per frame cell: the pixel noise per frame pixel in band units, the median over the images covering the cell's center of
+# the median 1/√w (data units per native pixel) over the weighted pixels of the image's native cell, divided by the
+# loading.  (Stars' Poisson noise raises it where they cover most of a cell.)
 function _bc_noise(es, sc, h, geo, box, ncy, ncx)
     T = eltype(sc); d = h.d; ny, nx = sc.frame.ny, sc.frame.nx
     vals = [Float64[] for _ in 1:ncy, _ in 1:ncx]
     for e in es
         nye, nxe = sc.dims[e]; g = geo[e]; rng = (sc.offsets[e] + 1):sc.offsets[e + 1]
         boxe = max(2, round(Int, box / g.js)); my, mx = cld(nye, boxe), cld(nxe, boxe)
-        w = reshape(view(h.w, rng), nye, nxe); valid = h.valid[e]
+        w = reshape(view(h.w, rng), nye, nxe)
         med = fill(NaN, my, mx)
         Threads.@threads for cj in 1:mx
             buf = Float64[]
             for ci in 1:my
                 empty!(buf)
                 for x in ((cj - 1) * boxe + 1):min(nxe, cj * boxe), y in ((ci - 1) * boxe + 1):min(nye, ci * boxe)
-                    valid[y, x] && push!(buf, 1 / sqrt(Float64(w[y, x])))
+                    w[y, x] > 0 && push!(buf, 1 / sqrt(Float64(w[y, x])))
                 end
                 isempty(buf) || (med[ci, cj] = median!(buf))
             end
@@ -341,7 +348,7 @@ struct BCWork
     KZ3::Matrix{Float64}; Eb::Matrix{Float64}; Hb::Matrix{Float64}; gb::Vector{Float64}; EE::Matrix{Float64}
     H::Matrix{Float64}; g::Vector{Float64}; H0::Matrix{Float64}; HD::Matrix{Float64}; gD::Vector{Float64}
     Vi::Matrix{Float64}; V0::Matrix{Float64}; VD::Matrix{Float64}; Ms::Matrix{Float64}; Vs::Matrix{Float64}; sP::Vector{Float64}
-    kb::Vector{Int}; avail::Vector{Bool}
+    kb::Vector{Int}; avail::Vector{Bool}; capped::Vector{Bool}
 end
 function BCWork(nmax, P, H)
     nn2 = (2H + 1)^2; K = _BC_KCAP; z(a...) = zeros(a...); B = P - 2
@@ -349,7 +356,7 @@ function BCWork(nmax, P, H)
            UnitRange{Int}[], Int[], zeros(Int, nn2), Int[], zeros(Int, 16, nmax), z(16, nmax),
            z(nn2, nn2), z(nmax, 3), z(nmax), z(nmax, K), z(nmax, K), z(nn2, K), z(nn2, K), z(K, K), z(K, 3), z(K), z(K, 3),
            z(nn2, 3), z(nmax, 3), z(3, 3), z(3), z(3, 3), z(P, P), z(P), z(P, P), z(P, P), z(P),
-           z(P, P), z(P, P), z(P, P), z(P, P), z(P, P), z(P), zeros(Int, B), zeros(Bool, B))
+           z(P, P), z(P, P), z(P, P), z(P, P), z(P, P), z(P), zeros(Int, B), zeros(Bool, B), zeros(Bool, B))
 end
 
 # Source s's fit stamps into `w`, image by image in `order` (grouped by band): weighted derivatives (u, v, band flux),
@@ -535,8 +542,8 @@ end
 """
 The band's Krylov solve on its `m` active nodes (`Kn` filled, `B`, `y` its whitened derivatives and residual): blocks
 added until the certified excess of its flux error over full GLS's is below `tol`, at the cap, or when the space is
-exhausted (the projection is then full GLS).  `w.Hb`, `w.gb` and `w.EE` hold the projection; returns the columns used,
-or 0 if a projection is not positive definite.
+exhausted (the projection is then full GLS).  `w.Hb`, `w.gb` and `w.EE` hold the projection; returns the columns used
+and whether the certificate holds (false only at the cap), or (0, false) if a projection is not positive definite.
 """
 function _bc_krylov!(w::BCWork, Kn, m, nb, B, y, tol)
     # the first block, the derivatives scaled to unit columns so that units do not decide the rank
@@ -552,21 +559,21 @@ function _bc_krylov!(w::BCWork, Kn, m, nb, B, y, tol)
             r_ = (done + 1):k
             _bc_tt!(view(w.Zn, 1:m, r_), w, view(w.Q, 1:nb, r_)); _bc_mul!(view(w.KZ, 1:m, r_), Kn, view(w.Zn, 1:m, r_)); done = k
         end
-        _bc_project!(w, nb, m, k, B, y) || return 0
-        (k >= _BC_KCAP || _bc_cert(w.Hb, w.EE) <= tol) && break
+        _bc_project!(w, nb, m, k, B, y) || return 0, false
+        _bc_cert(w.Hb, w.EE) <= tol && return k, true
+        k >= _BC_KCAP && return k, false
         Wn = _bc_tn!(view(w.W, 1:nb, 1:(k - lo + 1)), w, view(w.KZ, 1:m, lo:k))
         k2 = _bc_orth!(w.Q, k, Wn, _BC_KCAP)
-        k2 == k && break                                  # the Krylov space is exhausted: the projection is full GLS
+        k2 == k && return k, true                         # the Krylov space is exhausted: the projection is full GLS
         lo = k + 1; k = k2
     end
-    return k
 end
 
 # One source's step: per band its 3x3 blocks (the Krylov projection where the band has a covariance, the diagonal
 # solve otherwise), summed into w.H, w.g (GLS), w.HD, w.gD (diagonal: the noise and the PSF-model error only) and w.H0
 # (the stamps' own Gram matrix).  false if a projection is not positive definite.
 function _bc_solve!(w::BCWork, bands, eps2, h, s_uv, n, tol, H)
-    fill!(w.H, 0.0); fill!(w.g, 0.0); fill!(w.H0, 0.0); fill!(w.HD, 0.0); fill!(w.gD, 0.0); fill!(w.kb, 0); fill!(w.avail, false)
+    fill!(w.H, 0.0); fill!(w.g, 0.0); fill!(w.H0, 0.0); fill!(w.HD, 0.0); fill!(w.gD, 0.0); fill!(w.kb, 0); fill!(w.avail, false); fill!(w.capped, false)
     n0 = (round(Int, s_uv[1]), round(Int, s_uv[2]))
     for i in 1:n
         w.dg[i] = 1.0
@@ -604,28 +611,15 @@ function _bc_solve!(w::BCWork, bands, eps2, h, s_uv, n, tol, H)
             nq = w.nodes[q]
             for p in 1:q; v = a * An[w.nodes[p], nq] + bb * G[w.nodes[p], nq]; Kn[p, q] = v; Kn[q, p] = v; end
         end
-        k = _bc_krylov!(w, Kn, m, nb, B, y, tol)
+        k, cert = _bc_krylov!(w, Kn, m, nb, B, y, tol)
         k == 0 && return false
-        w.kb[b] = k
+        w.kb[b] = k; w.capped[b] = !cert
         for (i, ci) in enumerate(cols)
             w.g[ci] += w.gb[i]
             for (j, cj) in enumerate(cols); w.H[ci, cj] += w.Hb[i, j]; end
         end
     end
     return true
-end
-
-# The estimation mask per image: weight > 0, finite residual, at least a pixel from any model above half the noise.
-function _bc_valid(sc, mh, wh, rh)
-    E = nimages(sc); T = eltype(sc)
-    valid = Vector{BitMatrix}(undef, E)
-    Threads.@threads for e in 1:E
-        rng = (sc.offsets[e] + 1):sc.offsets[e + 1]; ny, nx = sc.dims[e]
-        v = CrowdPhot._covariance_valid(reshape(view(mh, rng), ny, nx), view(wh, rng), T(0.5))
-        v .&= isfinite.(reshape(view(rh, rng), ny, nx))
-        valid[e] = v
-    end
-    return valid
 end
 
 """
@@ -644,23 +638,12 @@ function _bkgcov!(θh, Σ, st, lin, θd, o)
         # the residual raw - bkg - model (work.model holds the model at θh after the final linearization)
         launch!(post_background_kernel!, be, length(sc.data), st.det_data, st.det_iv, sc.data, st.bkg, st.work.model, st.rms, sc.weight)
         d = is_cpu(be) ? sc.dev : Adapt.adapt(Array, sc.dev)
-        wh = _host(sc.weight); rh = _host(st.det_data); mh = _host(st.work.model)
-        valid = _bc_valid(sc, mh, wh, rh)
+        wh = _host(sc.weight); rh = _host(st.det_data)
         m2 = nothing
         if o.psf_model_error
             fill!(st.tmp, zero(T)); box_apply!(RenderSqOp(θd, sc.dev), st.tmp, sc, lin.fp); m2 = _host(st.tmp)
         end
-        if o.background_covariance
-            # the drizzle's input weights: the fit's, zero off the estimation mask (on a GPU in the model's host copy,
-            # which only the mask needed)
-            mw = is_cpu(be) ? st.det_iv : mh
-            Threads.@threads for e in 1:E
-                rng = (sc.offsets[e] + 1):sc.offsets[e + 1]
-                for (i, q) in enumerate(rng); mw[q] = valid[e][i] ? wh[q] : zero(T); end
-            end
-            is_cpu(be) || copyto!(st.det_iv, mw)
-        end
-        h = (; d, w = wh, r = rh, m2, valid, ay = _host(lin.fp.ay), ax = _host(lin.fp.ax), mR = _host(lin.fp.mR))
+        h = (; d, w = wh, r = rh, m2, model = st.work.model, ay = _host(lin.fp.ay), ax = _host(lin.fp.ax), mR = _host(lin.fp.mR))
         end
         bands, eps2, H, tparts = _bc_estimate(st, θh, o, h)
     end
@@ -714,7 +697,7 @@ function _bkgcov!(θh, Σ, st, lin, θd, o)
                             if bands === nothing || !w.avail[b]
                                 flag[s, b] = bands === nothing ? Int8(0) : Int8(2)
                             else
-                                flag[s, b] = w.kb[b] >= _BC_KCAP ? Int8(1) : Int8(0)
+                                flag[s, b] = w.capped[b] ? Int8(1) : Int8(0)
                                 Threads.atomic_add!(counts, 1); Threads.atomic_add!(kcols, w.kb[b])
                                 bc = bands[b]
                                 ci = clamp(fld(round(Int, θ0[1, s]) - 1, bc.box) + 1, 1, size(bc.a, 1)); cj = clamp(fld(round(Int, θ0[2, s]) - 1, bc.box) + 1, 1, size(bc.a, 2))

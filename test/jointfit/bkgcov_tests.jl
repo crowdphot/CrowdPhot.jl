@@ -75,9 +75,10 @@ end
     A = I + T * Kn * T'
     Hf = B' * (A \ B); gf = B' * (A \ y)
     @test m < J._BC_KCAP
-    k = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 1e-14)
-    @test k > 3 && isapprox(w.Hb, Hf; rtol = 1e-8) && isapprox(w.gb, gf; rtol = 1e-8)
-    k = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 0.01)
+    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 1e-14)
+    @test cert && k > 3 && isapprox(w.Hb, Hf; rtol = 1e-8) && isapprox(w.gb, gf; rtol = 1e-8)
+    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 0.01)
+    @test cert
     Hk = copy(w.Hb); EE = copy(w.EE)
     # H_k ⪯ H ⪯ H_k + E'E, and the certificate bounds the true excess of the flux error
     @test eigmin(Symmetric(Hf - Hk)) > -1e-9 * maximum(abs, Hf) && eigmin(Symmetric(Hk + EE - Hf)) > -1e-9 * maximum(abs, Hf)

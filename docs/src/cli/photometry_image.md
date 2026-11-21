@@ -290,8 +290,8 @@ catalog with one band, so catalogs of different bands stacked together keep each
 | `significance_<band>` | | the detection significance in the band |
 | `significance` | | the source's detection significance (for one band, equal to `significance_<band>`) |
 | `pass_number` | | the detection pass that found it |
-| `bkg_struct_<band>` | | with `background_covariance`: the smooth background structure's standard deviation per frame pixel at the source's mesh cell divided by the background's pixel noise there; above about 1 the structure exceeds the noise |
-| `bkg_flag_<band>` | | with `background_covariance` (Int8): 0 corrected, 1 corrected at the solve's column cap, 2 no covariance estimate at the source, 3 the solve failed, -1 no data in the band |
+| `bkg_struct_<band>` | | with `background_covariance`: the smooth background structure's standard deviation per frame pixel at the source's mesh cell divided by the median pixel noise there; above about 1 the structure exceeds the noise |
+| `bkg_flag_<band>` | | with `background_covariance` (Int8): 0 corrected, 1 corrected approximately (the flux error may be slightly too large), 2 no background covariance estimate at the source, 3 not corrected, -1 no data in the band |
 
 The positions come from the fit's frame through the same polynomial map from frame to pixels that the fit used, so
 `x, y` are where the model was evaluated (to 1e-4 px). The position errors are carried through its Jacobian

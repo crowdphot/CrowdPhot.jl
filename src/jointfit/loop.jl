@@ -343,18 +343,18 @@ and the Jacobian `[dy/du dy/dv; dx/du dx/dv]`, which carries the position covari
 `J * [u_err² uv_cov; uv_cov v_err²] * J'`.  The maps are Float64 on the host; the fit evaluated them in `T`.
 `background_covariance` is `nothing` unless `options.background_covariance` or `options.psf_model_error` is on;
 then it summarizes the model: per band the frame mesh's (`box` frame px) covariance parameters `a`, `b` and `ell`
-(NaN where no cell estimate), the PSF-model error's `eps2`, the solve's mean Krylov columns per band, the
-source-bands at its column cap (`n_capped`) or without an estimate (`n_unavailable`), the sources whose solve
-failed (`n_failed`), and the times `t_estimate`, `t_solve` and `t_steps`.
+(NaN where no cell estimate), the PSF-model error's `eps2`, `mean_columns` (the solve's mean size), the counts of
+the catalog's `bkg_flag` values 1 (`n_capped`), 2 (`n_unavailable`) and of sources with flag 3 (`n_failed`), and the
+times `t_estimate`, `t_solve` and `t_steps`.
 
 `columns` adds optional statistics to the catalog, by name (Symbols or strings), after the core columns and those its
 options turn on: a per-band statistic gives one column per band, named with the band (`bkg_shift_F158`), and a
 statistic with an error also gives the error.  With `options.background_covariance` the catalog always has
 - `bkg_struct_b` (Float32): the smooth background structure's standard deviation per frame pixel at the source's mesh
-  cell over the background's pixel noise there; above about 1 the structure exceeds the noise;
-- `bkg_flag_b` (Int8): 0 corrected and certified, 1 corrected at the solve's column cap (calibrated, possibly less
-  precise), 2 no covariance estimate at the source (only the PSF-model error, if on, is applied), 3 the solve failed
-  (the fit's values are kept), -1 no data in the band;
+  cell over the median pixel noise there; above about 1 the structure exceeds the noise;
+- `bkg_flag_b` (Int8): 0 corrected, 1 corrected approximately (the flux error may be slightly too large), 2 no
+  background covariance estimate at the source (only the PSF-model error, if on, is applied), 3 not corrected (the
+  fit's values are kept), -1 no data in the band;
 and `columns` may add `:bkg_err_ratio` (the band's flux error over the one without the background covariance) and
 `:bkg_shift` (the flux change from it, in units of the final error).  The statistics are NaN where the flag is not 0
 or 1.  An unknown name, or one whose option is off, throws.
