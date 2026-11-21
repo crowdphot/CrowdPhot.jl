@@ -13,13 +13,15 @@
 # the noisy pixels of bright stars count little.  Cells too few image pairs cover take the covering images' own
 # single-image estimates, which keep that estimator's mask.  The per-source solve represents the field at frame nodes about
 # the source (Catmull-Rom taps) and solves a Galerkin projection on a Krylov subspace grown from the source's
-# derivatives, adding blocks until each band's flux error is certified within `background_covariance_tol` of full GLS:
-# with A = I + C̃ ⪰ I and E = B̃ - A X_k, H_k ⪯ H ⪯ H_k + E'E.  Its covariance is H_k⁻¹ exactly, whatever k.
+# derivatives and their preconditioned images, adding the preconditioned residual until each band's flux error is
+# certified within `background_covariance_tol` of full GLS: with A = I + C̃, P = I + LL' ⪯ A built from the templates'
+# leading eigenmodes, and E = B̃ - A X_k, H_k ⪯ H ⪯ H_k + E'P⁻¹E.  Its covariance is H_k⁻¹ exactly, whatever k.
 #
 # PSF-model error.  ε_b² Σ_j (f_j P_j)² added to each pixel's variance, ε_b² regressed from the residual where the models
 # are bright: a diagonal term, so it only reweights the pixels.
 
 const _BC_KCAP = 30                                  # Krylov columns per band at most; a band stopping there is flagged 1
+const _BC_PRANK = 8                                 # eigenmodes per node template in the solve's preconditioner, at most
 const _BC_ELLS = (1 / 3, 2 / 3, 4 / 3, 8 / 3, 16 / 3)    # the smooth term's ℓ grid, in units of 2 L_f (the single-image grid)
 const _BC_LAGDIRS = ((1, 0), (0, 1), (1, 1), (1, -1))    # lags measured: along the axes and diagonals
 # The difference of two images' drizzle position errors, per axis: each is the sum of two uniforms over a pixel
@@ -36,6 +38,16 @@ struct BandCovariance
     ells::Vector{Float64}
     A::Matrix{Float64}              # PSF-ACF term on the (2H+1)² node grid, clipped positive semidefinite
     G::Vector{Matrix{Float64}}      # smooth term at each ℓ
+    UA::Matrix{Float64}             # leading eigenmodes of A, scaled by √eigenvalue: UA UA' ⪯ A (the preconditioner)
+    UG::Vector{Matrix{Float64}}     # the same for each G
+end
+
+# The leading eigenmodes of a positive semidefinite template (at most _BC_PRANK, those above 1e-3 of the largest), scaled by
+# √eigenvalue: U U' ⪯ M, since the modes left out are nonnegative.
+function _bc_lowrank(vals, vecs)
+    idx = sortperm(vals; rev = true); top = max(vals[idx[1]], 0.0)
+    keep = [i for i in idx[1:min(end, _BC_PRANK)] if vals[i] > 1e-3 * top]
+    return vecs[:, keep] .* sqrt.(vals[keep])'
 end
 
 _host(x) = x isa Array ? x : Array(x)
@@ -154,7 +166,9 @@ function _bc_estimate(st, θh, o, h)
         An = [A(dist(p, q)) for p in 1:nn^2, q in 1:nn^2]
         ev = eigen(Symmetric(An)); An = Matrix(Symmetric(ev.vectors * Diagonal(max.(ev.values, 0.0)) * ev.vectors'))
         Gn = [[exp(-dist(p, q)^2 / (2ℓ^2)) for p in 1:nn^2, q in 1:nn^2] for ℓ in ells]
-        BandCovariance(box, a, bb, il, σpix, ells, An, Gn)
+        UA = _bc_lowrank(max.(ev.values, 0.0), ev.vectors)
+        UG = [(eg = eigen(Symmetric(G)); _bc_lowrank(eg.values, eg.vectors)) for G in Gn]
+        BandCovariance(box, a, bb, il, σpix, ells, An, Gn, UA, UG)
     end
     return bands, eps2, H, (; t_cross = tc[1], t_single = tc[2], t_noise = tc[3])
 end
@@ -349,6 +363,7 @@ struct BCWork
     H::Matrix{Float64}; g::Vector{Float64}; H0::Matrix{Float64}; HD::Matrix{Float64}; gD::Vector{Float64}
     Vi::Matrix{Float64}; V0::Matrix{Float64}; VD::Matrix{Float64}; Ms::Matrix{Float64}; Vs::Matrix{Float64}; sP::Vector{Float64}
     kb::Vector{Int}; avail::Vector{Bool}; capped::Vector{Bool}
+    Ln::Matrix{Float64}; Lb::Matrix{Float64}; C::Matrix{Float64}; LX::Matrix{Float64}    # the preconditioner's factors
 end
 function BCWork(nmax, P, H)
     nn2 = (2H + 1)^2; K = _BC_KCAP; z(a...) = zeros(a...); B = P - 2
@@ -356,7 +371,8 @@ function BCWork(nmax, P, H)
            UnitRange{Int}[], Int[], zeros(Int, nn2), Int[], zeros(Int, 16, nmax), z(16, nmax),
            z(nn2, nn2), z(nmax, 3), z(nmax), z(nmax, K), z(nmax, K), z(nn2, K), z(nn2, K), z(K, K), z(K, 3), z(K), z(K, 3),
            z(nn2, 3), z(nmax, 3), z(3, 3), z(3), z(3, 3), z(P, P), z(P), z(P, P), z(P, P), z(P),
-           z(P, P), z(P, P), z(P, P), z(P, P), z(P, P), z(P), zeros(Int, B), zeros(Bool, B), zeros(Bool, B))
+           z(P, P), z(P, P), z(P, P), z(P, P), z(P, P), z(P), zeros(Int, B), zeros(Bool, B), zeros(Bool, B),
+           z(nn2, 2_BC_PRANK), z(nmax, 2_BC_PRANK), z(2_BC_PRANK, 2_BC_PRANK), z(2_BC_PRANK, 6))
 end
 
 # Source s's fit stamps into `w`, image by image in `order` (grouped by band): weighted derivatives (u, v, band flux),
@@ -410,20 +426,22 @@ function _bc_nodes!(w::BCWork, rng, n0, H)
     return length(w.nodes)
 end
 
-# Z = T̃'X (active nodes x k) for the band's pixel block X, and Y = T̃Z.
+# Z = T̃'X (active nodes x k) for the band's pixel block X, and Y = T̃Z: each pixel's 16 taps read once for all columns.
 function _bc_tt!(Z, w::BCWork, X)
     fill!(Z, 0.0)
-    @inbounds for k in axes(X, 2), p in axes(X, 1)
-        x = X[p, k]
-        for t in 1:16; q = w.tq[t, p]; q == 0 || (Z[q, k] += w.tw[t, p] * x); end
+    @inbounds for p in axes(X, 1), t in 1:16
+        q = w.tq[t, p]; q == 0 && continue
+        wt = w.tw[t, p]
+        for k in axes(X, 2); Z[q, k] += wt * X[p, k]; end
     end
     return Z
 end
 function _bc_tn!(Y, w::BCWork, Z)
-    @inbounds for k in axes(Z, 2), p in axes(Y, 1)
-        acc = 0.0
-        for t in 1:16; q = w.tq[t, p]; q == 0 || (acc += w.tw[t, p] * Z[q, k]); end
-        Y[p, k] = acc
+    fill!(Y, 0.0)
+    @inbounds for p in axes(Y, 1), t in 1:16
+        q = w.tq[t, p]; q == 0 && continue
+        wt = w.tw[t, p]
+        for k in axes(Z, 2); Y[p, k] += wt * Z[q, k]; end
     end
     return Y
 end
@@ -479,8 +497,9 @@ function _bc_chol_solve!(X, M, k)
     return X
 end
 
-# The Krylov projection on Q's first k columns (Zn, KZ holding T̃'Q and Kn T̃'Q): the band's H_k, g_k and E'E.
-function _bc_project!(w::BCWork, nb, m, k, B, y)
+# The projection on Q's first k columns (Zn, KZ holding T̃'Q and Kn T̃'Q): the band's H_k, g_k and E'P⁻¹E (P = I + LL' with
+# the band's r preconditioner columns, P = I if r = 0).
+function _bc_project!(w::BCWork, nb, m, k, B, y, r)
     Q = view(w.Q, 1:nb, 1:k); Zs = view(w.Zn, 1:m, 1:k); KZ = view(w.KZ, 1:m, 1:k)
     M = view(w.M, 1:k, 1:k); _bc_tmul!(M, Zs, KZ); for i in 1:k; M[i, i] += 1; end
     _chol_upper!(M, k) || return false
@@ -495,7 +514,42 @@ function _bc_project!(w::BCWork, nb, m, k, B, y)
     @inbounds for c in 1:3, j in 1:k, p in 1:nb; E[p, c] += Q[p, j] * MR[j, c]; end
     E .= B .- E
     _bc_tmul!(w.EE, E, E)
+    # E'P⁻¹E = E'E - (L'E)' C⁻¹ (L'E), with C = I + L'L (Woodbury)
+    if r > 0
+        LE = _bc_tmul!(view(w.LX, 1:r, 1:3), view(w.Lb, 1:nb, 1:r), E); CL = view(w.LX, 1:r, 4:6); CL .= LE
+        _bc_chol_solve!(CL, w.C, r)
+        @inbounds for j in 1:3, i in 1:3; t = 0.0; for l in 1:r; t += LE[l, i] * CL[l, j]; end; w.EE[i, j] -= t; end
+    end
     return true
+end
+
+# The preconditioner P = I + LL' of the band's A = I + T̃ Kn T̃' (whitened): L = T̃ S [√a UA, √b UG], S the active nodes,
+# so LL' ⪯ T̃ Kn T̃' and P ⪯ A.  Fills w.Lb (nb x r) and the upper Cholesky factor of C = I + L'L in w.C; returns r.
+function _bc_precond!(w::BCWork, m, nb, a, bb, UA, UG)
+    r = 0; Ln = w.Ln
+    @inbounds for (U, s) in ((UA, sqrt(a)), (UG, sqrt(bb)))
+        s > 0 || continue
+        for j in axes(U, 2)
+            r += 1
+            for q in 1:m; Ln[q, r] = s * U[w.nodes[q], j]; end
+        end
+    end
+    r == 0 && return 0
+    Lb = _bc_tn!(view(w.Lb, 1:nb, 1:r), w, view(Ln, 1:m, 1:r))
+    C = view(w.C, 1:r, 1:r); _bc_tmul!(C, Lb, Lb); for i in 1:r; C[i, i] += 1; end
+    return _chol_upper!(C, r) ? r : 0
+end
+
+# X ← P⁻¹ X = X - L C⁻¹ L'X.
+function _bc_pinv!(X, w::BCWork, nb, r)
+    r == 0 && return X
+    Lb = view(w.Lb, 1:nb, 1:r); Y = view(w.LX, 1:r, 1:size(X, 2))
+    _bc_tmul!(Y, Lb, X); _bc_chol_solve!(Y, w.C, r)
+    @inbounds for c in axes(X, 2), l in 1:r
+        y = Y[l, c]
+        @simd for p in 1:nb; X[p, c] -= Lb[p, l] * y; end
+    end
+    return X
 end
 
 # The certified bound on the excess of the band's flux error over full GLS's, whatever the other bands add to the
@@ -540,32 +594,37 @@ function _bc_inv!(Ai, A, act, w::BCWork)
 end
 
 """
-The band's Krylov solve on its `m` active nodes (`Kn` filled, `B`, `y` its whitened derivatives and residual): blocks
-added until the certified excess of its flux error over full GLS's is below `tol`, at the cap, or when the space is
-exhausted (the projection is then full GLS).  `w.Hb`, `w.gb` and `w.EE` hold the projection; returns the columns used
-and whether the certificate holds (false only at the cap), or (0, false) if a projection is not positive definite.
+The band's Krylov solve on its `m` active nodes (`Kn` filled, `B`, `y` its whitened derivatives and residual, `r` the
+preconditioner's columns from `_bc_precond!`, 0 for none): from the derivatives and their preconditioned images, the
+preconditioned residual P⁻¹E added until the certified excess of the band's flux error over full GLS's is below `tol` or
+at the cap.  `w.Hb`, `w.gb` and `w.EE` hold the projection; returns the columns used and whether the certificate holds
+(false at the cap, or if no new direction remains short of it), or (0, false) if a projection is not positive definite.
+(E is orthogonal to the basis, so P⁻¹E adds nothing only when E'P⁻¹E = 0 and the projection is full GLS, which the
+certificate has already accepted, up to rounding.)
 """
-function _bc_krylov!(w::BCWork, Kn, m, nb, B, y, tol)
-    # the first block, the derivatives scaled to unit columns so that units do not decide the rank
-    W0 = view(w.W, 1:nb, 1:3)
+function _bc_krylov!(w::BCWork, Kn, m, nb, B, y, tol, r)
+    # the first block: the derivatives scaled to unit columns (so that units do not decide the rank), and P⁻¹ of them
+    W0 = view(w.W, 1:nb, 1:6)
     for c in 1:3
         s2 = 0.0; for p in 1:nb; s2 += B[p, c]^2; end; sc = 1 / max(sqrt(s2), eps())
-        for p in 1:nb; W0[p, c] = B[p, c] * sc; end
+        for p in 1:nb; W0[p, c] = B[p, c] * sc; W0[p, 3 + c] = W0[p, c]; end
     end
+    _bc_pinv!(view(W0, :, 4:6), w, nb, r)
     k = _bc_orth!(w.Q, 0, W0, _BC_KCAP)
-    lo = 1; done = 0
+    done = 0
     while true
         if done < k
             r_ = (done + 1):k
             _bc_tt!(view(w.Zn, 1:m, r_), w, view(w.Q, 1:nb, r_)); _bc_mul!(view(w.KZ, 1:m, r_), Kn, view(w.Zn, 1:m, r_)); done = k
         end
-        _bc_project!(w, nb, m, k, B, y) || return 0, false
-        _bc_cert(w.Hb, w.EE) <= tol && return k, true
+        _bc_project!(w, nb, m, k, B, y, r) || return 0, false
+        c = _bc_cert(w.Hb, w.EE)
+        c <= tol && return k, true
         k >= _BC_KCAP && return k, false
-        Wn = _bc_tn!(view(w.W, 1:nb, 1:(k - lo + 1)), w, view(w.KZ, 1:m, lo:k))
-        k2 = _bc_orth!(w.Q, k, Wn, _BC_KCAP)
-        k2 == k && return k, true                         # the Krylov space is exhausted: the projection is full GLS
-        lo = k + 1; k = k2
+        Wn = view(w.W, 1:nb, 1:3); Wn .= view(w.Eb, 1:nb, :)
+        k2 = _bc_orth!(w.Q, k, _bc_pinv!(Wn, w, nb, r), _BC_KCAP)
+        k2 == k && return k, false                        # no new direction: stuck at rounding
+        k = k2
     end
 end
 
@@ -611,7 +670,8 @@ function _bc_solve!(w::BCWork, bands, eps2, h, s_uv, n, tol, H)
             nq = w.nodes[q]
             for p in 1:q; v = a * An[w.nodes[p], nq] + bb * G[w.nodes[p], nq]; Kn[p, q] = v; Kn[q, p] = v; end
         end
-        k, cert = _bc_krylov!(w, Kn, m, nb, B, y, tol)
+        r = _bc_precond!(w, m, nb, a, bb, bc.UA, bc.UG[il])
+        k, cert = _bc_krylov!(w, Kn, m, nb, B, y, tol, r)
         k == 0 && return false
         w.kb[b] = k; w.capped[b] = !cert
         for (i, ci) in enumerate(cols)

@@ -2,7 +2,7 @@ using CrowdPhot
 using CrowdPhot.Joint
 using CrowdPhot.PSF: CircularGaussianPRF
 using StableRNGs: StableRNG
-using LinearAlgebra: eigmin, Symmetric, I
+using LinearAlgebra: eigmin, eigen, Symmetric, I
 using Statistics: quantile
 using Test
 
@@ -75,9 +75,9 @@ end
     A = I + T * Kn * T'
     Hf = B' * (A \ B); gf = B' * (A \ y)
     @test m < J._BC_KCAP
-    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 1e-14)
+    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 1e-14, 0)
     @test cert && k > 3 && isapprox(w.Hb, Hf; rtol = 1e-8) && isapprox(w.gb, gf; rtol = 1e-8)
-    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 0.01)
+    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 0.01, 0)
     @test cert
     Hk = copy(w.Hb); EE = copy(w.EE)
     # H_k ⪯ H ⪯ H_k + E'E, and the certificate bounds the true excess of the flux error
@@ -90,6 +90,16 @@ end
         @test sqrt(inv(Hk + D)[3, 3] / inv(Hf + D)[3, 3]) - 1 <= cert + 1e-10
     end
     @test J._bc_cert([1.0 2 0; 2 1 0; 0 0 1], zeros(3, 3)) == Inf     # not positive definite
+    # preconditioned by Kn's leading eigenmodes (P ⪯ A): full GLS at a tight tolerance, and H ⪯ H_k + E'P⁻¹E at 1%
+    ev = eigen(Symmetric(Kn)); top = sortperm(ev.values; rev = true)[1:8]
+    U = zeros((2H + 1)^2, 8); for q in 1:m; U[w.nodes[q], :] .= ev.vectors[q, top] .* sqrt.(ev.values[top]); end
+    r = J._bc_precond!(w, m, nb, 1.0, 0.0, U, zeros((2H + 1)^2, 0))
+    @test r == 8
+    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 1e-14, r)
+    @test cert && isapprox(w.Hb, Hf; rtol = 1e-8) && isapprox(w.gb, gf; rtol = 1e-8)
+    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 0.01, r)
+    @test cert && eigmin(Symmetric(Hf - w.Hb)) > -1e-9 * maximum(abs, Hf) && eigmin(Symmetric(w.Hb + w.EE - Hf)) > -1e-9 * maximum(abs, Hf)
+    @test J._bc_cert(w.Hb, w.EE) <= 0.01
 end
 
 @testset "background covariance end to end" begin
