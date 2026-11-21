@@ -17,6 +17,10 @@
 # certified within `background_covariance_tol` of full GLS: with A = I + C̃, P = I + LL' ⪯ A built from the templates'
 # leading eigenmodes, and E = B̃ - A X_k, H_k ⪯ H ⪯ H_k + E'P⁻¹E.  Its covariance is H_k⁻¹ exactly, whatever k.
 #
+# Precision.  The solve's working arrays and the cross-image estimate's per-cell sums are in the scene's element type
+# (Float32 was validated against Float64 and dense GLS on real problems: the report's Float32 appendix); the per-source
+# results combined over bands, their inversions and the certificate's 3x3 algebra are Float64.
+#
 # PSF-model error.  ε_b² Σ_j (f_j P_j)² added to each pixel's variance, ε_b² regressed from the residual where the models
 # are bright: a diagonal term, so it only reweights the pixels.
 
@@ -75,14 +79,15 @@ _bc_blurred(f, lags) = [sum(wa * wb * f(hypot(dy + qa, dx + qb)) for (qa, wa) in
 
 # One image's residual resampled by drizzle onto rows row0:row0 + nr - 1 of the frame: band flux per frame pixel
 # (value) and its inverse variance (0 where no usable input pixel reaches the node).
-@kernel function bc_strip_kernel!(val, om, d, inp, e, row0, nr, p)
+@kernel function bc_strip_kernel!(val, om, d, inp, e, row0, nr, p, ωs)
     t = @index(Global)
     T = eltype(val)
     i = (t - 1) % nr + 1; j = (t - 1) ÷ nr + 1
     W, S, V, _, _, _, _, _ = _drop_sums(d, e, T(row0 + i - 1), T(j), one(T), p, inp, Val(:input), Val((:residual,)), Val(false), nothing, nothing)
     ok = (W > 0) & (V > 0)
     # the resampled value's inverse variance (its variance is V/W²), as W (W/V): W² alone can leave Float32's range
-    q = ok ? W * (W / V) : zero(T); x = ok ? S[1] / W : zero(T)
+    # ωs: the band's 1/ω_ref, so that products of two ω and their cell sums stay within Float32's range
+    q = ok ? (W * ωs) * (W / V) : zero(T); x = ok ? S[1] / W : zero(T)
     # both zero where either is unusable: the pair sums multiply them without a branch
     good = isfinite(q) & isfinite(x)
     @inbounds val[i, j] = good ? x : zero(T)
@@ -159,7 +164,12 @@ function _bc_estimate(st, θh, o, h)
         Ab = _bc_blurred(A, lags); Gb = [_bc_blurred(r -> exp(-r^2 / (2ℓ^2)), lags) for ℓ in ells]
         k = max(1, ceil(Int, (max(1.5box, 2.5Lf) - box / 2) / box))
         a = zeros(ncy, ncx); bb = zeros(ncy, ncx); il = zeros(Int8, ncy, ncx)
-        tc[1] += @elapsed length(es) >= 2 && _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
+        # a typical resampled pixel's inverse variance in band units (w load², the median over the band's images of a
+        # pixel subsample): the pair weights are scaled by its inverse, a common factor that cancels in the covariance
+        refs = filter(x -> isfinite(x) && x > 0, [(ws = filter(>(0), Float64.(view(h.w, (sc.offsets[e] + 1):97:sc.offsets[e + 1])));
+                                                     isempty(ws) ? NaN : median(ws) * geo[e].load^2) for e in es])
+        ωs = isempty(refs) ? 1.0 : 1 / median(refs)
+        tc[1] += @elapsed length(es) >= 2 && _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k, T, ωs)
         tc[2] += @elapsed _bc_single!(a, bb, il, es, sc, h, geo, ells, box)
         tc[3] += @elapsed σpix = _bc_noise(es, sc, h, geo, box, ncy, ncx)
         # node templates: the covariance at node separations (no resampling blur: the solve's pixels are native)
@@ -179,7 +189,7 @@ end
 # strip with its inverse variance ω, per cell and lag the ω-weighted sums over ordered image pairs (Σ ω_p ω_q r_p r_q and
 # the cross terms the window means need) held for the 2k + 1 cell rows a window spans, and each cell fitted once its
 # window is complete.  A cell where some lag has no pair gets il = 0.
-function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
+function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k, ::Type{TC} = Float64, ωs = 1.0) where {TC}
     be = sc.backend; T = eltype(sc); ny, nx = sc.frame.ny, sc.frame.nx; ncy, ncx = size(a)
     n = length(es); nl = length(lags); Lf = maximum(first, lags)
     fp = sc.footprints
@@ -187,8 +197,9 @@ function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
     pairs = [(i, j) for i in 1:n for j in 1:n if i != j && near(es[i], es[j])]; np = length(pairs)
     np == 0 && return nothing
     Rg = 2k + 1
-    S = zeros(nl, ncx, np, Rg); A1 = zero(S); A2 = zero(S); NP = zero(S)
-    SR = zeros(ncx, n, Rg); NV = zeros(ncx, n, Rg)
+    # per cell, the sums in TC (a GPU reduction's precision); the windows pool them in Float64
+    S = zeros(TC, nl, ncx, np, Rg); A1 = zero(S); A2 = zero(S); NP = zero(S)
+    SR = zeros(TC, ncx, n, Rg); NV = zeros(TC, ncx, n, Rg)
     # strips of `per` cell rows (about 2^19 frame nodes per image), resampled at once: few kernel launches and copies
     per = clamp(fld(2^19, box * nx), 1, ncy)
     rows = per * box + Lf
@@ -197,7 +208,7 @@ function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
     for c0 in 1:per:ncy
         r0 = (c0 - 1) * box + 1; nr = min(rows, ny - r0 + 1)
         for (i, e) in enumerate(es)
-            launch!(bc_strip_kernel!, be, nr * nx, vd[i], od[i], sc.dev, inp, Int32(e), r0, nr, one(T))
+            launch!(bc_strip_kernel!, be, nr * nx, vd[i], od[i], sc.dev, inp, Int32(e), r0, nr, one(T), T(ωs))
             is_cpu(be) || (copyto!(vh[i], vd[i]); copyto!(oh[i], od[i]))
         end
         for cr in c0:min(ncy, c0 + per - 1)
@@ -209,8 +220,8 @@ function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
             for (i, _) in enumerate(es), j in 1:nx
                 cj = fld(j - 1, box) + 1
                 for ii in (i0 + 1):(i0 + nrc)
-                    w1 = Float64(oh[i][ii, j]); w1 > 0 || continue
-                    SR[cj, i, slot] += w1 * vh[i][ii, j]; NV[cj, i, slot] += w1
+                    w1 = TC(oh[i][ii, j]); w1 > 0 || continue
+                    SR[cj, i, slot] += w1 * TC(vh[i][ii, j]); NV[cj, i, slot] += w1
                 end
             end
             Threads.@threads for ip in 1:np
@@ -218,10 +229,10 @@ function _bc_cross!(a, bb, il, es, sc, inp, lags, Ab, Gb, box, k)
                 # a pixel without data has ω = 0 and value 0, so the sums need no branch; per column, local sums over its rows
                 @inbounds for (l, (dy, dx)) in enumerate(lags), j in max(1, 1 - dx):min(nx, nx - dx)
                     cj = fld(j - 1, box) + 1
-                    ss = sa = sb = sn = 0.0
+                    ss = sa = sb = sn = zero(TC)
                     @simd for ii in (i0 + 1):(i0 + min(nrc, nr - i0 - dy))
-                        ww = Float64(w1[ii, j]) * Float64(w2[ii + dy, j + dx])
-                        wp = ww * Float64(v1[ii, j]); rq = Float64(v2[ii + dy, j + dx])
+                        ww = TC(w1[ii, j]) * TC(w2[ii + dy, j + dx])
+                        wp = ww * TC(v1[ii, j]); rq = TC(v2[ii + dy, j + dx])
                         ss += wp * rq; sa += wp; sb += ww * rq; sn += ww
                     end
                     S[l, cj, ip, slot] += ss; A1[l, cj, ip, slot] += sa; A2[l, cj, ip, slot] += sb; NP[l, cj, ip, slot] += sn
@@ -357,26 +368,29 @@ end
 # The per-source solve
 # ------------------------------------------------------------------------------------------
 
-"Scratch for one worker task: the source's stamps (grouped by band), the node map, and the solve's buffers."
-struct BCWork
+"""
+Scratch for one worker task: the source's stamps (grouped by band), the node map, and the solve's buffers, of element
+type `T` (the per-source results combined over bands, `H` to `sP`, are Float64).
+"""
+struct BCWork{T}
     e::Vector{Int}; gy::Vector{Int}; gx::Vector{Int}; sw::Vector{Float64}; ld::Vector{Float64}; su::Vector{Float64}; sv::Vector{Float64}
-    Jb::Matrix{Float64}; rt::Vector{Float64}; dg::Vector{Float64}; brng::Vector{UnitRange{Int}}; bnd::Vector{Int}
-    slot::Vector{Int}; nodes::Vector{Int}; tq::Matrix{Int}; tw::Matrix{Float64}
-    Kn::Matrix{Float64}; Bw::Matrix{Float64}; yw::Vector{Float64}; Q::Matrix{Float64}; W::Matrix{Float64}
-    Zn::Matrix{Float64}; KZ::Matrix{Float64}; M::Matrix{Float64}; Rk::Matrix{Float64}; z::Vector{Float64}; MR::Matrix{Float64}
-    KZ3::Matrix{Float64}; Eb::Matrix{Float64}; Hb::Matrix{Float64}; gb::Vector{Float64}; EE::Matrix{Float64}
+    Jb::Matrix{T}; rt::Vector{T}; dg::Vector{T}; brng::Vector{UnitRange{Int}}; bnd::Vector{Int}
+    slot::Vector{Int}; nodes::Vector{Int}; tq::Matrix{Int}; tw::Matrix{T}
+    Kn::Matrix{T}; Bw::Matrix{T}; yw::Vector{T}; Q::Matrix{T}; W::Matrix{T}
+    Zn::Matrix{T}; KZ::Matrix{T}; M::Matrix{T}; Rk::Matrix{T}; z::Vector{T}; MR::Matrix{T}
+    KZ3::Matrix{T}; Eb::Matrix{T}; Hb::Matrix{T}; gb::Vector{T}; EE::Matrix{T}
     H::Matrix{Float64}; g::Vector{Float64}; H0::Matrix{Float64}; HD::Matrix{Float64}; gD::Vector{Float64}
     Vi::Matrix{Float64}; V0::Matrix{Float64}; VD::Matrix{Float64}; Ms::Matrix{Float64}; Vs::Matrix{Float64}; sP::Vector{Float64}
     kb::Vector{Int}; avail::Vector{Bool}; capped::Vector{Bool}
-    Ln::Matrix{Float64}; Lb::Matrix{Float64}; C::Matrix{Float64}; LX::Matrix{Float64}    # the preconditioner's factors
+    Ln::Matrix{T}; Lb::Matrix{T}; C::Matrix{T}; LX::Matrix{T}    # the preconditioner's factors
 end
-function BCWork(nmax, P, H)
-    nn2 = (2H + 1)^2; K = _BC_KCAP; z(a...) = zeros(a...); B = P - 2
-    BCWork(zeros(Int, nmax), zeros(Int, nmax), zeros(Int, nmax), z(nmax), z(nmax), z(nmax), z(nmax), z(nmax, 3), z(nmax), z(nmax),
+function BCWork(nmax, P, H, ::Type{T} = Float64) where {T}
+    nn2 = (2H + 1)^2; K = _BC_KCAP; z(a...) = zeros(T, a...); d(a...) = zeros(a...); B = P - 2
+    BCWork{T}(zeros(Int, nmax), zeros(Int, nmax), zeros(Int, nmax), d(nmax), d(nmax), d(nmax), d(nmax), z(nmax, 3), z(nmax), z(nmax),
            UnitRange{Int}[], Int[], zeros(Int, nn2), Int[], zeros(Int, 16, nmax), z(16, nmax),
            z(nn2, nn2), z(nmax, 3), z(nmax), z(nmax, K), z(nmax, K), z(nn2, K), z(nn2, K), z(K, K), z(K, 3), z(K), z(K, 3),
-           z(nn2, 3), z(nmax, 3), z(3, 3), z(3), z(3, 3), z(P, P), z(P), z(P, P), z(P, P), z(P),
-           z(P, P), z(P, P), z(P, P), z(P, P), z(P, P), z(P), zeros(Int, B), zeros(Bool, B), zeros(Bool, B),
+           z(nn2, 3), z(nmax, 3), z(3, 3), z(3), z(3, 3), d(P, P), d(P), d(P, P), d(P, P), d(P),
+           d(P, P), d(P, P), d(P, P), d(P, P), d(P, P), d(P), zeros(Int, B), zeros(Bool, B), zeros(Bool, B),
            z(nn2, 2_BC_PRANK), z(nmax, 2_BC_PRANK), z(2_BC_PRANK, 2_BC_PRANK), z(2_BC_PRANK, 6))
 end
 
@@ -425,7 +439,7 @@ function _bc_nodes!(w::BCWork, rng, n0, H)
                 w.slot[row] == 0 && (push!(w.nodes, row); w.slot[row] = length(w.nodes))
                 w.tq[k, p] = w.slot[row]; w.tw[k, p] = sc * wu[ai] * wv[bj]
             else
-                w.tq[k, p] = 1; w.tw[k, p] = 0.0      # node 1 with weight 0: the tap loops need no branch
+                w.tq[k, p] = 1; w.tw[k, p] = 0      # node 1 with weight 0: the tap loops need no branch
             end
         end
     end
@@ -435,7 +449,7 @@ end
 # Z = T̃'X (active nodes x k) for the band's pixel block X, and Y = T̃Z: each pixel's 16 taps read once for all columns,
 # without branches (outside taps have weight 0).
 function _bc_tt!(Z, w::BCWork, X)
-    fill!(Z, 0.0)
+    fill!(Z, zero(eltype(Z)))
     @inbounds for p in axes(X, 1)
         q = ntuple(t -> w.tq[t, p], Val(16)); wt = ntuple(t -> w.tw[t, p], Val(16))
         for k in axes(X, 2)
@@ -449,7 +463,7 @@ function _bc_tn!(Y, w::BCWork, Z)
     @inbounds for p in axes(Y, 1)
         q = ntuple(t -> w.tq[t, p], Val(16)); wt = ntuple(t -> w.tw[t, p], Val(16))
         for k in axes(Z, 2)
-            acc = 0.0
+            acc = zero(eltype(Y))
             for t in 1:16; acc += wt[t] * Z[q[t], k]; end
             Y[p, k] = acc
         end
@@ -459,7 +473,7 @@ end
 
 # Small products in plain loops (many tasks issuing tiny BLAS calls contend): C = A B, C = A'B, C += A B.
 function _bc_mul!(C, A, B)
-    fill!(C, 0.0)
+    fill!(C, zero(eltype(C)))
     # A swept once: each of its columns updates every column of C while it is in cache
     @inbounds for q in axes(A, 2), j in axes(B, 2)
         bq = B[q, j]
@@ -469,7 +483,7 @@ function _bc_mul!(C, A, B)
 end
 function _bc_tmul!(C, A, B)
     @inbounds for j in axes(B, 2), i in axes(A, 2)
-        acc = 0.0
+        acc = zero(eltype(C))
         @simd for p in axes(A, 1); acc += A[p, i] * B[p, j]; end
         C[i, j] = acc
     end
@@ -477,18 +491,19 @@ function _bc_tmul!(C, A, B)
 end
 
 # Append to the first k orthonormal columns of Q the columns of W that survive two Gram-Schmidt passes with a norm above
-# `tol` times the block's largest column norm before projection.
-function _bc_orth!(Q, k, W, kmax; tol = 1e-8)
-    nb = size(W, 1); w0 = 0.0
-    @inbounds for j in axes(W, 2); s = 0.0; @simd for p in 1:nb; s += W[p, j]^2; end; w0 = max(w0, sqrt(s)); end
+# `tol` times the block's largest column norm before projection.  Two passes keep the basis orthonormal to a few ε even
+# for nearly dependent columns (checked in Float32 on real problems), so the threshold only drops columns at rounding level.
+function _bc_orth!(Q, k, W, kmax; tol = max(1e-8, 10 * eps(eltype(Q))))
+    TQ = eltype(Q); nb = size(W, 1); w0 = zero(TQ)
+    @inbounds for j in axes(W, 2); s = zero(TQ); @simd for p in 1:nb; s += W[p, j]^2; end; w0 = max(w0, sqrt(s)); end
     w0 > 0 || return k
     @inbounds for j in axes(W, 2)
         k >= kmax && break
         for _ in 1:2, i in 1:k
-            c = 0.0; @simd for p in 1:nb; c += Q[p, i] * W[p, j]; end
+            c = zero(TQ); @simd for p in 1:nb; c += Q[p, i] * W[p, j]; end
             @simd for p in 1:nb; W[p, j] -= c * Q[p, i]; end
         end
-        s = 0.0; @simd for p in 1:nb; s += W[p, j]^2; end; nw = sqrt(s)
+        s = zero(TQ); @simd for p in 1:nb; s += W[p, j]^2; end; nw = sqrt(s)
         nw > tol * w0 || continue
         k += 1
         @simd for p in 1:nb; Q[p, k] = W[p, j] / nw; end
@@ -516,10 +531,10 @@ function _bc_project!(w::BCWork, nb, m, k, B, y, r)
     M = view(w.M, 1:k, 1:k); _bc_tmul!(M, Zs, KZ); for i in 1:k; M[i, i] += 1; end
     _chol_upper!(M, k) || return false
     Rk = _bc_tmul!(view(w.Rk, 1:k, :), Q, B); z = view(w.z, 1:k)
-    @inbounds for i in 1:k; t = 0.0; @simd for p in 1:nb; t += Q[p, i] * y[p]; end; z[i] = t; end
+    @inbounds for i in 1:k; t = zero(eltype(z)); @simd for p in 1:nb; t += Q[p, i] * y[p]; end; z[i] = t; end
     MR = view(w.MR, 1:k, :); MR .= Rk; _bc_chol_solve!(MR, M, k)
     _bc_tmul!(w.Hb, Rk, MR)
-    @inbounds for i in 1:3; t = 0.0; for j in 1:k; t += MR[j, i] * z[j]; end; w.gb[i] = t; end
+    @inbounds for i in 1:3; t = zero(eltype(z)); for j in 1:k; t += MR[j, i] * z[j]; end; w.gb[i] = t; end
     # E = B̃ - A X_k, A X_k = Q MR + T̃ (Kn T̃'Q) MR
     E = view(w.Eb, 1:nb, :)
     _bc_tn!(E, w, _bc_mul!(view(w.KZ3, 1:m, :), KZ, MR))
@@ -529,13 +544,25 @@ function _bc_project!(w::BCWork, nb, m, k, B, y, r)
     end
     E .= B .- E
     _bc_tmul!(w.EE, E, E)
-    # E'P⁻¹E = E'E - (L'E)' C⁻¹ (L'E), with C = I + L'L (Woodbury)
+    # E'P⁻¹E = E'E - (L'E)' C⁻¹ (L'E), with C = I + L'L (Woodbury); the difference can cancel, so δ E'E is added back,
+    # δ = 10 κ̂(C) ε (κ̂ from C's Cholesky diagonal): still an upper bound, as E'P⁻¹E ⪯ E'E
     if r > 0
         LE = _bc_tmul!(view(w.LX, 1:r, 1:3), view(w.Lb, 1:nb, 1:r), E); CL = view(w.LX, 1:r, 4:6); CL .= LE
         _bc_chol_solve!(CL, w.C, r)
-        @inbounds for j in 1:3, i in 1:3; t = 0.0; for l in 1:r; t += LE[l, i] * CL[l, j]; end; w.EE[i, j] -= t; end
+        δ = min(one(eltype(LE)), 10 * _bc_kappa(w.C, r) * eps(eltype(LE)))
+        @inbounds for j in 1:3, i in 1:3
+            t = zero(eltype(LE)); for l in 1:r; t += LE[l, i] * CL[l, j]; end
+            w.EE[i, j] = w.EE[i, j] - t + δ * w.EE[i, j]
+        end
     end
     return true
+end
+
+# A lower estimate of the condition number of a matrix from its upper Cholesky factor's diagonal (in M[1:k, 1:k]).
+function _bc_kappa(M, k)
+    lo = hi = abs(M[1, 1])
+    @inbounds for i in 2:k; d = abs(M[i, i]); lo = min(lo, d); hi = max(hi, d); end
+    return lo > 0 ? (hi / lo)^2 : oftype(hi, Inf)
 end
 
 # The preconditioner P = I + LL' of the band's A = I + T̃ Kn T̃' (whitened): L = T̃ S [√a UA, √b UG], S the active nodes,
@@ -571,7 +598,7 @@ end
 # source's information: with H_k ⪯ H ⪯ H_k + E'E and E'E ⪯ λ H_k, any added D ⪰ 0 gives H + D ⪯ (1 + λ)(H_k + D), so
 # every error is at most √(1 + λ) times too small (λ the largest eigenvalue of H_k⁻¹E'E).  The bounds at the two
 # limits of the position's information alone are not enough: between them the excess can be larger.
-function _bc_cert(H, EE)
+function _bc_cert(H::AbstractMatrix{T}, EE) where {T}
     Hs = SMatrix{3, 3, Float64}(H); Es = SMatrix{3, 3, Float64}(EE); Hs = (Hs + Hs') / 2; Es = (Es + Es') / 2   # symmetric to rounding
     (all(isfinite, Hs) && all(isfinite, Es) && Hs[1, 1] > 0) || return Inf
     # H_k = L L' by hand: false (Inf) where it is not positive definite, where a library factorization would throw
@@ -582,7 +609,8 @@ function _bc_cert(H, EE)
     Li = inv(SMatrix{3, 3, Float64}(l11, l21, l31, 0, l22, l32, 0, 0, sqrt(d3)))
     X = Li * Es * Li'
     λ = last(eigvals(Symmetric((X + X') / 2)))
-    return λ >= -1e-12 ? sqrt(1 + max(λ, 0.0)) - 1 : Inf
+    # never below what the arithmetic resolves: the projection's rounding is about ε of the element type
+    return λ >= -1e-12 ? max(sqrt(1 + max(λ, 0.0)) - 1, 100 * eps(T)) : Inf
 end
 
 # inv(A[act, act]) into Ai[act, act] through an equilibrated, ridged hand-written Cholesky (as marginal_covariances);
@@ -621,7 +649,7 @@ function _bc_krylov!(w::BCWork, Kn, m, nb, B, y, tol, r)
     # the first block: the derivatives scaled to unit columns (so that units do not decide the rank), and P⁻¹ of them
     W0 = view(w.W, 1:nb, 1:6)
     for c in 1:3
-        s2 = 0.0; for p in 1:nb; s2 += B[p, c]^2; end; sc = 1 / max(sqrt(s2), eps())
+        s2 = zero(eltype(B)); for p in 1:nb; s2 += B[p, c]^2; end; sc = 1 / max(sqrt(s2), eps(eltype(B)))
         for p in 1:nb; W0[p, c] = B[p, c] * sc; W0[p, 3 + c] = W0[p, c]; end
     end
     _bc_pinv!(view(W0, :, 4:6), w, nb, r)
@@ -633,7 +661,8 @@ function _bc_krylov!(w::BCWork, Kn, m, nb, B, y, tol, r)
             _bc_tt!(view(w.Zn, 1:m, r_), w, view(w.Q, 1:nb, r_)); _bc_mul!(view(w.KZ, 1:m, r_), Kn, view(w.Zn, 1:m, r_)); done = k
         end
         _bc_project!(w, nb, m, k, B, y, r) || return 0, false
-        c = _bc_cert(w.Hb, w.EE)
+        # the certificate, and never below the projection's rounding: 10 κ̂(M) ε of the element type (M's factor in w.M)
+        c = max(_bc_cert(w.Hb, w.EE), 10 * _bc_kappa(w.M, k) * eps(eltype(w.M)))
         c <= tol && return k, true
         k >= _BC_KCAP && return k, false
         Wn = view(w.W, 1:nb, 1:3); Wn .= view(w.Eb, 1:nb, :)
@@ -741,7 +770,7 @@ function _bkgcov!(θh, Σ, st, lin, θd, o)
         next = Threads.Atomic{Int}(1); chunk = 32
         @sync for _ in 1:Threads.nthreads()
             Threads.@spawn begin
-                w = BCWork(nmax, P, H); act = Int[]
+                w = BCWork(nmax, P, H, T); act = Int[]
                 while (k0 = Threads.atomic_add!(next, chunk)) <= N
                     for kk in k0:min(k0 + chunk - 1, N)
                         s = order_s[kk]

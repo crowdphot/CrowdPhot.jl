@@ -2,7 +2,7 @@ using CrowdPhot
 using CrowdPhot.Joint
 using CrowdPhot.PSF: CircularGaussianPRF
 using StableRNGs: StableRNG
-using LinearAlgebra: eigmin, eigen, Symmetric, I
+using LinearAlgebra: eigmin, eigen, eigvals, Symmetric, I
 using Statistics: quantile
 using Test
 
@@ -75,8 +75,9 @@ end
     A = I + T * Kn * T'
     Hf = B' * (A \ B); gf = B' * (A \ y)
     @test m < J._BC_KCAP
-    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 1e-14, 0)
-    @test cert && k > 3 && isapprox(w.Hb, Hf; rtol = 1e-8) && isapprox(w.gb, gf; rtol = 1e-8)
+    # a tolerance below the certificate's floor: the basis grows until no new direction remains, the projection full GLS
+    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 1e-15, 0)
+    @test k > 3 && isapprox(w.Hb, Hf; rtol = 1e-8) && isapprox(w.gb, gf; rtol = 1e-8)
     k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 0.01, 0)
     @test cert
     Hk = copy(w.Hb); EE = copy(w.EE)
@@ -95,11 +96,81 @@ end
     U = zeros((2H + 1)^2, 8); for q in 1:m; U[w.nodes[q], :] .= ev.vectors[q, top] .* sqrt.(ev.values[top]); end
     r = J._bc_precond!(w, m, nb, 1.0, 0.0, U, zeros((2H + 1)^2, 0))
     @test r == 8
-    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 1e-14, r)
-    @test cert && isapprox(w.Hb, Hf; rtol = 1e-8) && isapprox(w.gb, gf; rtol = 1e-8)
+    k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 1e-15, r)
+    @test isapprox(w.Hb, Hf; rtol = 1e-8) && isapprox(w.gb, gf; rtol = 1e-8)
     k, cert = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 0.01, r)
     @test cert && eigmin(Symmetric(Hf - w.Hb)) > -1e-9 * maximum(abs, Hf) && eigmin(Symmetric(w.Hb + w.EE - Hf)) > -1e-9 * maximum(abs, Hf)
     @test J._bc_cert(w.Hb, w.EE) <= 0.01
+    # in Float32 (the GPU question): the same columns, the bounds, and the projection within Float32 rounding of Float64's
+    k64, c64 = J._bc_krylov!(w, copy(Kn), m, nb, B, y, 0.01, r); H64 = copy(w.Hb)
+    w32 = J.BCWork(nb, P, H, Float32); w32.tq .= w.tq; w32.tw .= w.tw; append!(empty!(w32.nodes), w.nodes)
+    r32 = J._bc_precond!(w32, m, nb, 1.0, 0.0, U, zeros((2H + 1)^2, 0))
+    k32, c32 = J._bc_krylov!(w32, Float32.(Kn), m, nb, Float32.(B), Float32.(y), 0.01, r32)
+    @test (k32, c32) == (k64, c64) && isapprox(Float64.(w32.Hb), H64; rtol = 1e-4)
+    @test eigmin(Symmetric(Hf - Float64.(w32.Hb))) > -1e-4 * maximum(abs, Hf)
+    @test J._bc_cert(w32.Hb, w32.EE) >= 100eps(Float32)
+end
+
+@testset "Float32 solve: no false certificate when the projection is ill-conditioned" begin
+    # ten aligned exposures (the same pixel positions), a smooth covariance 1e4 times the pixel variance: the projected
+    # matrix is ill-conditioned, and a Float32 certificate must either fail or still bound the true excess
+    rng = StableRNG(11); H = 6; P = 5; nimg = 10; npx = 49; nb = nimg * npx
+    pos = [(0.6 * (i - 4) + 0.05 * randn(rng), 0.6 * (j - 4) + 0.05 * randn(rng)) for i in 1:7 for j in 1:7]
+    for T in (Float64, Float32)
+        w = J.BCWork(nb, P, H, T)
+        for e in 1:nimg, (k, (u, v)) in enumerate(pos)
+            p = (e - 1) * npx + k; w.su[p] = u; w.sv[p] = v; w.sw[p] = 1.0; w.ld[p] = 1.0; w.dg[p] = 1.0
+        end
+        m = J._bc_nodes!(w, 1:nb, (0, 0), H)
+        nodes = [(rem(q - 1, 2H + 1), div(q - 1, 2H + 1)) for q in w.nodes]
+        Kn = [1e4 * exp(-((a[1] - c[1])^2 + (a[2] - c[2])^2) / (2 * 3.0^2)) for a in nodes, c in nodes]
+        x = repeat([exp(-(u^2 + v^2) / 2) for (u, v) in pos], nimg)
+        B = hcat(randn(rng, nb), randn(rng, nb), x); y = randn(rng, nb)
+        Tt = zeros(nb, m); for p in 1:nb, t in 1:16; Tt[p, w.tq[t, p]] += w.tw[t, p]; end
+        A = Symmetric(I + Tt * Kn * Tt'); Hf = Symmetric(B' * (A \ B))
+        k, cert = J._bc_krylov!(w, T.(Kn), m, nb, T.(B), T.(y), 0.003, 0)
+        Hk = Symmetric(Float64.(w.Hb))
+        excess = sqrt(maximum(eigvals(Matrix(Hf), Matrix(Hk)))) - 1
+        @test !cert || excess <= 0.003 + 1e-6
+    end
+end
+
+@testset "Float32 solve: copilot's ill-conditioned case is not certified falsely" begin
+    # ten identical stamps (y, x in -3:3), A(r) = exp(-r²/4), G(r) = exp(-r²/(2·16²)), (a, b) = (1, 1e4), derivative rows
+    # [5000yP, 5000xP, P], both templates' preconditioners, tolerance 0.003
+    H = 4; P = 5; nn = 2H + 1; grid = [(rem(q - 1, nn), div(q - 1, nn)) for q in 1:nn^2]
+    dist(p, q) = hypot(grid[p][1] - grid[q][1], grid[p][2] - grid[q][2])
+    Af = [exp(-dist(p, q)^2 / 4) for p in 1:nn^2, q in 1:nn^2]; Gf = [exp(-dist(p, q)^2 / (2 * 16.0^2)) for p in 1:nn^2, q in 1:nn^2]
+    ea = eigen(Symmetric(Af)); eg = eigen(Symmetric(Gf))
+    UA = J._bc_lowrank(max.(ea.values, 0.0), ea.vectors); UG = J._bc_lowrank(eg.values, eg.vectors)
+    px = [(y, x) for y in -3:3 for x in -3:3]; nb = 10 * length(px)
+    rng = StableRNG(5)
+    for T in (Float64, Float32)
+        w = J.BCWork(nb, P, H, T)
+        for e in 1:10, (k, (yy, xx)) in enumerate(px)
+            p = (e - 1) * length(px) + k; w.su[p] = yy; w.sv[p] = xx; w.sw[p] = 1.0; w.ld[p] = 1.0; w.dg[p] = 1.0
+        end
+        m = J._bc_nodes!(w, 1:nb, (0, 0), H)
+        Kn = [Af[w.nodes[p], w.nodes[q]] + 1e4 * Gf[w.nodes[p], w.nodes[q]] for p in 1:m, q in 1:m]
+        Pv = [exp(-(yy^2 + xx^2) / 2) for (yy, xx) in px]
+        B = repeat(hcat(5000 .* first.(px) .* Pv, 5000 .* last.(px) .* Pv, Pv), 10); y = randn(rng, nb)
+        Tt = zeros(nb, m); for p in 1:nb, t in 1:16; Tt[p, w.tq[t, p]] += w.tw[t, p]; end
+        Hf = Symmetric(B' * (Symmetric(I + Tt * Kn * Tt') \ B))
+        r = J._bc_precond!(w, m, nb, 1.0, 1e4, UA, UG)
+        k, cert = J._bc_krylov!(w, T.(Kn), m, nb, T.(B), T.(y), 0.003, r)
+        excess = sqrt(maximum(eigvals(Matrix(Hf), Matrix(Symmetric(Float64.(w.Hb)))))) - 1
+        @test !cert || excess <= 0.003 + 1e-6
+    end
+end
+
+@testset "Float32 stage in Jy-like units" begin
+    # data 1e-10 times smaller, weights 1e20 larger: the pair weights would overflow Float32 without their band scaling
+    F = nebula_field(; N = 40)
+    s = 1e-10
+    imgs = [JointImage(im.data .* s, im.weight ./ s^2, im.psf, im.to_sky; band = im.band) for im in F.imgs]
+    Rj = fit_joint_multipass(imgs, F.frame; options = JointLoopOptions(background_covariance = true), T = Float32)
+    bc = Rj.background_covariance
+    @test all(L -> count(isfinite, L) > length(L) / 2, bc.ell) && bc.n_failed == 0
 end
 
 @testset "background covariance end to end" begin
@@ -128,6 +199,10 @@ end
     R2 = fit_joint_multipass(F.imgs, F.frame; options = JointLoopOptions(psf_model_error = true))
     @test propertynames(R2.catalog) == propertynames(c0) && R2.background_covariance.a === nothing
     @test_throws "column bkg_shift needs options.background_covariance = true" fit_joint_multipass(F.imgs, F.frame; columns = (:bkg_shift,))
+    # a Float32 scene solves in Float32: the same correction, within Float32 rounding of the fit
+    R3 = fit_joint_multipass(F.imgs, F.frame; options = o, T = Float32)
+    @test R3.background_covariance.n_failed == 0
+    @test abs(pull_width(R3.catalog, F.θt, :A, 1) - pull_width(c1, F.θt, :A, 1)) < 0.05
 end
 
 @testset "columns through plans and tiles" begin
