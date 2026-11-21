@@ -88,7 +88,7 @@ _box_dims(o::JointLoopOptions) = (b = _background_settings(o.background).box; b 
 """
     plan_tiles(images, frame; cores = nothing, tile_size = $TILE_SIZE, max_memory = Inf, density = nothing,
                overlap = :auto, options = JointLoopOptions(), products = (), coadd_options = (;),
-               product_eltype = Float32, exclude = (), backend = KernelAbstractions.CPU(), T = Float64) -> NamedTuple
+               product_eltype = Float32, exclude = (), backend = KernelAbstractions.CPU(), T = Float64, columns = ()) -> NamedTuple
 
 The tiles of a tiled fit ([`fit_joint_tiled`](@ref), or [`fit_tile`](@ref) per tile and
 [`merge_tiles`](@ref) per cell), from the images' sizes and `to_sky` only (no pixel is read): `images`
@@ -131,8 +131,9 @@ cell's tiles column-major; tiles no image reaches are left out) has
   tile, snapped outward to the `bkg_box_size` grid.
 `bands` are the images' bands in order of first appearance, the order of the catalog's columns.
 `options`, `products` (as [`fit_joint_multipass`](@ref) takes them, with `:coadd` expanded),
-`coadd_options` and `product_eltype` are the fit's: `fit_tile` and `merge_tiles` take them from the
-plan, so every tile and cell has the same products in the same element type.  `backend` and `T` are
+`coadd_options`, `product_eltype` and `columns` (the optional catalog statistics, with those `options` turn on) are
+the fit's: `fit_tile` and `merge_tiles` take them from the plan, so every tile and cell has the same products in the
+same element type, and the same columns.  `backend` and `T` are
 where and in what precision a worker runs, so they are not in the plan (here they only set `mem_est`).
 
 `overlap = :auto` is the reach of a core pixel's inputs (the background mesh, three boxes, plus
@@ -145,9 +146,10 @@ plan_tiles(footprints::AbstractVector{<:ImageFootprint}, frame::TanGrid; kw...) 
 
 function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Integer = TILE_SIZE, max_memory::Real = Inf, density = nothing,
         overlap = :auto, options::JointLoopOptions = JointLoopOptions(), products = (), coadd_options::NamedTuple = (;),
-        product_eltype::Type{<:AbstractFloat} = Float32, exclude = (), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
+        product_eltype::Type{<:AbstractFloat} = Float32, exclude = (), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, columns = ())
     isempty(fps) && throw(ArgumentError("no images"))
     prods = _check_run_args(options, products, coadd_options)
+    request = _catalog_request(columns, options)
     # the background and coadd options in their schemas' order and types, by the reader a plan file is read with,
     # so the two can't differ
     copts = _options_from(_COADD_OPTIONS, coadd_options, "coadd_options."; strict = true)
@@ -262,7 +264,7 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
     uncovered = [ic for ic in eachindex(cells) if !any(t -> t.cell == ic, tiles)]
     images = [(; fp.name, fp.dims, fp.band) for fp in fps]
     plan = (; N, M, tile_size = cores === nothing ? Int(tile_size) : nothing, overlap = o, bands = unique(fps[e].band for e in keep), options,
-            products = prods, coadd_options = copts, product_eltype, frame, images, excluded, cells, uncovered, tiles = [t for t in tiles])
+            products = prods, coadd_options = copts, product_eltype, columns = request, frame, images, excluded, cells, uncovered, tiles = [t for t in tiles])
     return plan, lats
 end
 
@@ -284,7 +286,7 @@ end
 """
     fit_joint_tiled(images, frame; tile_size = $TILE_SIZE, overlap = :auto, backend = KernelAbstractions.CPU(),
                     T = Float64, product_eltype = Float32, options = JointLoopOptions(), show_trace = false,
-                    products = (), coadd_options = (;), on_error = :continue) -> NamedTuple
+                    products = (), coadd_options = (;), on_error = :continue, columns = ()) -> NamedTuple
 
 [`fit_joint_multipass`](@ref) on a frame of any size: the frame is split into tiles
 ([`plan_tiles`](@ref)), each fitted independently on cutouts of the images, one tile at a time,
@@ -315,7 +317,8 @@ Returns `(; catalog, bands, plan, tiles, converged, products, t_total)`:
 - `tiles`: per tile, `status` (`:ok`, `:failed`, or `:empty` when every cutout is masked),
   `exception` and `backtrace` (a failed tile's), `history`, `converged`, `n_passes`, `bands`,
   `images` (the parent indices of the cutouts it fitted), `n_reported`, `n_dedup` (its sources removed by the
-  cross-tile dedup) and the timings `t_cutout`, `t_setup`, `t_final`, `t_total`;
+  cross-tile dedup), `background_covariance` (the tile's, as `fit_joint_multipass` returns it) and the timings
+  `t_cutout`, `t_setup`, `t_final`, `t_total`;
 - `converged`: whether every tile's stopping rule fired;
 - `products`: those of `fit_joint_multipass`, assembled as tiles finish: detection-grid products
   on `products.grid` (`oversample(frame, K)`) from each tile's core nodes, per-image products on
@@ -329,21 +332,21 @@ A tile that throws (other than an interrupt) is recorded in `tiles` and the run 
 function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; tile_size::Integer = TILE_SIZE, overlap = :auto,
         backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, product_eltype::Type{<:AbstractFloat} = Float32,
         options::JointLoopOptions = JointLoopOptions(), show_trace::Bool = false, products = (), coadd_options::NamedTuple = (;),
-        on_error::Symbol = :continue)
+        on_error::Symbol = :continue, columns = ())
     on_error in (:continue, :throw) || throw(ArgumentError("on_error must be :continue or :throw"))
     o = options
     t_total = @elapsed begin
         # arguments that would fail every tile throw before any runs (the plan checks products and coadd_options)
         plan, lats = _plan_tiles(_footprints(images), frame, [im.psf for im in images]; tile_size, overlap, options, products, coadd_options,
-                                 product_eltype, backend, T)
+                                 product_eltype, backend, T, columns)
         bands = plan.bands
-        _check_bands(bands)
+        _check_bands(bands, plan.columns)
         K = o.detector.detection_oversampling; grid = oversample(frame, K)
         prods = _assembly(plan.products, images, bands, grid, plan.product_eltype)
         results = []; tiles = []
         for (k, t) in enumerate(plan.tiles)
             entry = (; status = :ok, exception = nothing, backtrace = nothing, history = NamedTuple[], converged = false, n_passes = 0,
-                       bands = Symbol[], images = Int[], n_reported = 0, t_cutout = 0.0, t_setup = 0.0, t_final = 0.0)
+                       bands = Symbol[], images = Int[], n_reported = 0, background_covariance = nothing, t_cutout = 0.0, t_setup = 0.0, t_final = 0.0)
             R = nothing
             tk = @elapsed try
                 R = fit_tile(plan, k, images; backend, T, show_trace)
@@ -359,7 +362,8 @@ function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; t
                 # the catalog only: the products are copied into the full arrays now, so no tile's stay in memory
                 push!(results, (; R.catalog, R.tile, R.hash))
                 _assemble!(prods, R.products, t, R.images, lats, K, (0, 0))
-                entry = merge(entry, (; R.history, R.converged, n_passes = length(R.history), R.bands, R.images, R.t_cutout, R.t_setup, R.t_final))
+                entry = merge(entry, (; R.history, R.converged, n_passes = length(R.history), R.bands, R.images, R.background_covariance, R.t_cutout,
+                                       R.t_setup, R.t_final))
             end
             # an empty tile's time is its cutout reads
             push!(tiles, merge(entry, (; t_total = tk), entry.status === :empty ? (; t_cutout = tk) : (;)))
@@ -423,8 +427,10 @@ function fit_tile(plan, k::Integer, images::Union{AbstractVector{<:JointImage}, 
     end
     t_cutout = @elapsed (cuts, idx) = _cutouts(images, t)
     isempty(cuts) && return nothing
-    R = fit_joint_multipass(cuts, t.frame; backend, T, plan.product_eltype, options = plan.options, show_trace, plan.products, plan.coadd_options)
-    return merge(R, (; catalog = _tile_rows(R.catalog, t, plan.bands, k), tile = k, hash = hasproperty(t, :hash) ? t.hash : nothing, images = idx, t_cutout))
+    R = fit_joint_multipass(cuts, t.frame; backend, T, plan.product_eltype, options = plan.options, show_trace, plan.products, plan.coadd_options,
+                            plan.columns)
+    return merge(R, (; catalog = _tile_rows(R.catalog, t, plan.bands, k, plan.columns), tile = k, hash = hasproperty(t, :hash) ? t.hash : nothing,
+                     images = idx, t_cutout))
 end
 
 """
@@ -511,7 +517,7 @@ function _merge_cell(plan, c, rs)
            (!any(p -> grown(p, r.u[j], r.v[j]), peers) && _depth(core, r.u[j], r.v[j]) >= maximum(p -> _depth(p, r.u[j], r.v[j]), peers) - ε)
            for j in eachindex(r.u)]]
     end
-    cat, n_dedup = _merge_catalogs(cats, plan.bands, length(plan.tiles), ε)
+    cat, n_dedup = _merge_catalogs(cats, plan.bands, length(plan.tiles), ε, plan.columns)
     catalog = StructArray(merge(StructArrays.components(cat), (; depth = [_depth(cell, cat.u[j], cat.v[j]) for j in eachindex(cat.u)])))
     return (; catalog, n_dedup, cell = c, tiles, absent = setdiff(tiles, ks), resolved = ks)
 end
@@ -519,25 +525,25 @@ end
 # Signed distance (frame px) of (u, v) inside the frame rectangle (rows, cols), negative outside.
 _depth((cr, cc), u, v) = min(u - (first(cr) - 0.5), last(cr) + 0.5 - u, v - (first(cc) - 0.5), last(cc) + 0.5 - v)
 
-# The tile's catalog in global columns (`bands` order, NaN for a band the tile lacks; `u, v` on the full
-# frame), with `tile` and `depth` (signed distance inside the core).
-function _tile_rows(c, t, bands, k)
+# The tile's catalog in global columns (the schema of `bands` and the requested statistics `request`; a band the tile
+# lacks gets each column's empty value, NaN or a flag's -1; `u, v` on the full frame), with `tile` and `depth` (signed
+# distance inside the core).
+function _tile_rows(c, t, bands, k, request = ())
     u = c.u .+ t.offset[1]; v = c.v .+ t.offset[2]; n = length(u)
     depth = [_depth(t.core, u[i], v[i]) for i in 1:n]
-    col(name) = hasproperty(c, name) ? getproperty(c, name) : fill(NaN, n)
-    perband(q) = NamedTuple{Tuple(Symbol(q, :_, b) for b in bands)}(Tuple(col(Symbol(q, :_, b)) for b in bands))
-    return StructArray(merge((; u, v, c.ra, c.dec, c.u_err, c.v_err, c.uv_cov), perband(:flux), perband(:flux_err), (; c.significance),
-                             perband(:significance), (; c.nimg, c.pass_number, tile = fill(k, n), depth)))
+    col(x) = x.name === :u ? u : x.name === :v ? v : hasproperty(c, x.name) ? getproperty(c, x.name) : fill(x.empty, n)
+    sch = _catalog_schema(bands, request)
+    return StructArray(merge(NamedTuple{Tuple(x.name for x in sch)}(Tuple(col(x) for x in sch)), (; tile = fill(k, n), depth)))
 end
 
 # Concatenated tile rows less the cross-tile duplicates, and each tile's count of removed rows.
-function _merge_catalogs(cats, bands, ntiles, sep)
-    perband(q) = Tuple(Symbol(q, :_, b) for b in bands)
-    names = (:u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, perband(:flux)..., perband(:flux_err)..., :significance, perband(:significance)..., :nimg,
-             :pass_number, :tile)
+function _merge_catalogs(cats, bands, ntiles, sep, request = ())
+    sch = _catalog_schema(bands, request)
+    names = (Tuple(x.name for x in sch)..., :tile)
+    types = Dict{Symbol, Type}(x.name => x.T for x in sch); types[:tile] = Int; types[:depth] = Float64
     # one allocation per column (Base's reduce(vcat, ::Vector{<:Vector}); with `init` it concatenates
-    # pairwise); without tile rows, empty columns of the catalog's types
-    col(n) = isempty(cats) ? (n === :nimg ? Int32[] : n in (:tile, :pass_number) ? Int[] : Float64[]) : reduce(vcat, [getproperty(c, n) for c in cats])
+    # pairwise); without tile rows, empty columns of the schema's types
+    col(n) = isempty(cats) ? types[n][] : reduce(vcat, [getproperty(c, n) for c in cats])
     cols = NamedTuple{(names..., :depth)}(Tuple(col(n) for n in (names..., :depth)))
     keep = _dedup_keep(cols.u, cols.v, cols.tile, cols.depth, sep)
     n_dedup = [count(i -> !keep[i] && cols.tile[i] == k, eachindex(keep)) for k in 1:ntiles]

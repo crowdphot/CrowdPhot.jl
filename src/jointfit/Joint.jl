@@ -18,9 +18,9 @@ using StructArrays: StructArrays, StructArray
 using SHA: sha256
 import TOML
 import FITSIO
-using LinearAlgebra: opnorm, dot, svd, Diagonal, cross
+using LinearAlgebra: opnorm, dot, svd, Diagonal, cross, eigen, Symmetric, eigvals
 import Random
-using Statistics: median
+using Statistics: median, median!
 
 import ..CrowdPhot
 import ..PSF
@@ -52,7 +52,9 @@ include("background.jl")
 include("finalize.jl")
 include("psfrefine.jl")
 include("loop.jl")
+include("catalog.jl")
 include("coadd.jl")
+include("bkgcov.jl")
 include("tiling.jl")
 include("region.jl")
 include("planfile.jl")

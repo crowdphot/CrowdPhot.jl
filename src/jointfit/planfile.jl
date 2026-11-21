@@ -162,6 +162,7 @@ _range_from(v) = Int(v[1]):Int(v[2])
 # What every tile's result depends on, the same in the index and in each shard (and part of every hash).
 _plan_table(plan) = Dict{String, Any}("version" => PLAN_VERSION, "overlap" => plan.overlap, "bands" => string.(plan.bands),
     "options" => _toml(plan.options), "products" => string.(collect(plan.products)), "coadd_options" => _toml(plan.coadd_options),
+    "columns" => string.(collect(plan.columns)),
     "product_eltype" => string(plan.product_eltype),
     "frame" => Dict{String, Any}(string(f) => getfield(plan.frame, f) for f in fieldnames(TanGrid)))
 
@@ -172,6 +173,7 @@ function _plan_from(p)
     E isa Type && E <: AbstractFloat || throw(ArgumentError("plan: product_eltype $(repr(p["product_eltype"])) is not a floating-point type"))
     return (; overlap = Int(p["overlap"]), bands = Symbol.(p["bands"]), options = _options_from(JointLoopOptions, p["options"], "options."; strict = true),
             products = Tuple(Symbol.(p["products"])), coadd_options = _options_from(_COADD_OPTIONS, p["coadd_options"], "coadd_options."; strict = true), product_eltype = E,
+            columns = Tuple(Symbol.(p["columns"])),
             frame = TanGrid(f["ra0"], f["dec0"], f["scale"], f["ny"], f["nx"], f["cy"], f["cx"]))
 end
 
@@ -300,7 +302,7 @@ function read_plan(dir::AbstractString)
            mem_est = Float64(t["mem_est"]), shard = Int(t["shard"]), hash = String(t["hash"]))
     end
     return (; N = sentinel(d["N"]), M = sentinel(d["M"]), tile_size = sentinel(d["tile_size"]), p.overlap, p.bands, p.options, p.products,
-            p.coadd_options, p.product_eltype, p.frame, images = [_image_from(im) for im in d["images"]],
+            p.coadd_options, p.product_eltype, p.columns, p.frame, images = [_image_from(im) for im in d["images"]],
             excluded = [(; name = String(x["name"]), reason = String(x["reason"])) for x in d["excluded"]],
             cells = [Tuple(_range_from.(c)) for c in d["cells"]], uncovered = Int.(d["uncovered"]), tiles, hash = String(d["hash"]))
 end
@@ -351,5 +353,5 @@ function read_job(dir::AbstractString, j::Integer)
     missed = setdiff(want, keys(tiles))
     isempty(missed) || throw(ArgumentError("job $j's tiles $missed are not in the shards it names"))
     return (; job = Int(j), cells = Int.(job["cells"]), plan_hash = String(jd["plan_hash"]), p.overlap, p.bands, p.options, p.products,
-            p.coadd_options, p.product_eltype, p.frame, images, tiles)
+            p.coadd_options, p.product_eltype, p.columns, p.frame, images, tiles)
 end

@@ -95,7 +95,7 @@ end
     # a source outside a two-tile cell, by its corner, fitted by each tile on the other's side of the line
     # u = 100.5 where their depths cross: one copy stays, whichever side each fit falls
     o = JointLoopOptions()
-    plan = (; options = o, bands = [:A], products = (), product_eltype = Float32, frame = TanGrid(0.0, 0.0, 0.1, 100, 100), cells = [(1:100, 1:100)],
+    plan = (; options = o, bands = [:A], products = (), columns = (), product_eltype = Float32, frame = TanGrid(0.0, 0.0, 0.1, 100, 100), cells = [(1:100, 1:100)],
             tiles = [(; core = (1:50, 1:100), cell = 1), (; core = (51:100, 1:100), cell = 1)])
     # results without a `hash` field, as an in-memory plan's may be
     tr(k, u, v) = (; tile = k, catalog = J.StructArray(rows(k, [u], [v], [J._depth(plan.tiles[k].core, u, v)])))

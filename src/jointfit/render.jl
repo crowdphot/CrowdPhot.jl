@@ -98,9 +98,20 @@ struct RenderOp{TH, D}
 end
 Adapt.@adapt_structure RenderOp
 
-@inline box_radius(::RenderOp, mR, s, e) = mR[s, e]
+"Add each source's model at `θ` squared, `(f P)²`: the shape of a per-pixel PSF-model error's variance (`psf_model_error`)."
+struct RenderSqOp{TH, D}
+    θ::TH
+    d::D
+end
+Adapt.@adapt_structure RenderSqOp
 
-@inline function box_prepare(op::RenderOp, s, e)
+const RenderOps = Union{RenderOp, RenderSqOp}
+_stamp_value(::RenderOp, f, p) = f * p
+_stamp_value(::RenderSqOp, f, p) = (f * p)^2
+
+@inline box_radius(::RenderOps, mR, s, e) = mR[s, e]
+
+@inline function box_prepare(op::RenderOps, s, e)
     d = op.d
     _, y, x = source_pixel(d, e, op.θ[1, s], op.θ[2, s])
     f = d.ip[IP_SCALE, e] * op.θ[2 + d.band[e], s]
@@ -108,9 +119,9 @@ Adapt.@adapt_structure RenderOp
 end
 
 # The CPU row kernel's per-pixel add (the GPU render is `render_tiles!`).
-@inline function box_pixel!(op::RenderOp, out, c, q, gy, gx)
+@inline function box_pixel!(op::RenderOps, out, c, q, gy, gx)
     y, x, f, pc = c
-    @inbounds out[q] += f * psf_value(op.d.psf, pc, gy, gx, y, x)
+    @inbounds out[q] += _stamp_value(op, f, psf_value(op.d.psf, pc, gy, gx, y, x))
     return nothing
 end
 
@@ -448,7 +459,7 @@ end
         while m <= S * S
             gy = a - R + (m - Int32(1)) % S; gx = b - R + (m - Int32(1)) ÷ S
             v = zero(eltype(stamp))
-            ((Int32(1) <= gy <= ny) & (Int32(1) <= gx <= nx)) && (v = f * psf_value(d.psf, c, gy, gx, y, x))
+            ((Int32(1) <= gy <= ny) & (Int32(1) <= gx <= nx)) && (v = _stamp_value(op, f, psf_value(d.psf, c, gy, gx, y, x)))
             stamp[o + m] = v
             m += Int32(RENDER_G)
         end
@@ -497,7 +508,7 @@ Add the model of footprint `fp`'s sources into `out`: per-box stamps evaluated b
 a buffer of `words` (at least the fullest tile column's stamps), then the tile gather (any
 backend; the GPU render).
 """
-function render_tiles!(out, op::RenderOp, sc::JointScene, fp::Footprint; words::Integer = RENDER_WORDS)
+function render_tiles!(out, op::RenderOps, sc::JointScene, fp::Footprint; words::Integer = RENDER_WORDS)
     be = sc.backend; N, E = size(fp.ay); T = eltype(out)
     N == 0 && return out
     t = tile_bins(sc, fp)
@@ -557,7 +568,7 @@ function box_apply!(op, out, sc::JointScene, fp::Footprint)
     elseif is_cpu(be)
         nchunk = max(1, cld(8 * Threads.nthreads(), E))
         launch!(box_rows_kernel!, be, nchunk * E, op, out, fp.ay, fp.ax, fp.mR, sc.dev, nchunk)
-    elseif op isa RenderOp
+    elseif op isa RenderOps                # the box-group kernel's adds would race: only MaskOp's writes are idempotent
         render_tiles!(out, op, sc, fp)
     else
         box_groups_kernel!(be, BOX_GROUP)(op, out, fp.ay, fp.ax, fp.mR, sc.dev, N; ndrange = BOX_GROUP * N * E)

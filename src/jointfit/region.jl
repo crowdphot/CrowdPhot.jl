@@ -4,7 +4,7 @@
 """
     fit_joint_region(images, region; frame = nothing, scale = nothing, overlap = :auto, options = JointLoopOptions(),
                      products = (), coadd_options = (;), product_eltype = Float32, backend = KernelAbstractions.CPU(),
-                     T = Float64, show_trace = false) -> NamedTuple
+                     T = Float64, show_trace = false, columns = ()) -> NamedTuple
 
 [`fit_joint_multipass`](@ref) on the part of `images` (`JointImage`s) around `region`, reporting the sources in it.
 `region` is one of
@@ -37,7 +37,8 @@ A region no image reaches, or whose windows have no usable pixel, throws.  `opti
 """
 function fit_joint_region(images::AbstractVector{<:JointImage}, region; frame::Union{Nothing, TanGrid} = nothing, scale = nothing,
         overlap = :auto, options::JointLoopOptions = JointLoopOptions(), products = (), coadd_options::NamedTuple = (;),
-        product_eltype::Type{<:AbstractFloat} = Float32, backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, show_trace::Bool = false)
+        product_eltype::Type{<:AbstractFloat} = Float32, backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, show_trace::Bool = false,
+        columns = ())
     isempty(images) && throw(ArgumentError("no images"))
     (frame === nothing || scale === nothing) || throw(ArgumentError("give `frame` or `scale`, not both: a frame has its own scale"))
     options.psf_refine === nothing || throw(ArgumentError("psf_refine is not supported by fit_joint_region: refine with fit_joint_multipass on cutouts"))
@@ -63,12 +64,14 @@ function fit_joint_region(images::AbstractVector{<:JointImage}, region; frame::U
     rect = reg.kind === :rect ? reg.rect : _cover_rect(frame, reg.edge)
     # images reaching only the ring would fit sources none of which can be kept
     isempty(reaching(frame, rect)) && noreach()
-    plan, _ = _plan_tiles(fps, frame, [im.psf for im in images]; cores = [rect], overlap, options, products, coadd_options, product_eltype, backend, T)
+    plan, _ = _plan_tiles(fps, frame, [im.psf for im in images]; cores = [rect], overlap, options, products, coadd_options, product_eltype, backend, T,
+                          columns)
     isempty(plan.tiles) && throw(ArgumentError("no image reaches the region $(_describe(region))"))
     t = only(plan.tiles)
     cuts, idx = _cutouts(images, t)
     isempty(cuts) && throw(ArgumentError("no image has a usable pixel (positive finite weight) around the region $(_describe(region))"))
-    R = fit_joint_multipass(cuts, t.frame; backend, T, plan.product_eltype, options = plan.options, show_trace, plan.products, plan.coadd_options)
+    R = fit_joint_multipass(cuts, t.frame; backend, T, plan.product_eltype, options = plan.options, show_trace, plan.products, plan.coadd_options,
+                            plan.columns)
     c = R.catalog
     c = StructArray(merge(StructArrays.components(c), (; u = c.u .+ t.offset[1], v = c.v .+ t.offset[2])))
     inside = _in_region(reg, frame)

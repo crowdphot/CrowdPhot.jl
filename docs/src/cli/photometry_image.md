@@ -290,6 +290,8 @@ catalog with one band, so catalogs of different bands stacked together keep each
 | `significance_<band>` | | the detection significance in the band |
 | `significance` | | the source's detection significance (for one band, equal to `significance_<band>`) |
 | `pass_number` | | the detection pass that found it |
+| `bkg_struct_<band>` | | with `background_covariance`: the smooth background structure's standard deviation per frame pixel at the source's mesh cell divided by the background's pixel noise there; above about 1 the structure exceeds the noise |
+| `bkg_flag_<band>` | | with `background_covariance` (Int8): 0 corrected, 1 corrected at the solve's column cap, 2 no covariance estimate at the source, 3 the solve failed, -1 no data in the band |
 
 The positions come from the fit's frame through the same polynomial map from frame to pixels that the fit used, so
 `x, y` are where the model was evaluated (to 1e-4 px). The position errors are carried through its Jacobian
@@ -308,11 +310,17 @@ file says what it holds without its record. The same values are also written in 
 on their own: `table_meta_yaml` (astropy: each column's unit, and the values as the table's `meta`) and
 `PANDAS_ATTRS` (pandas: the values as `DataFrame.attrs`). The record remains the full statement.
 
+**Optional columns.** `fit_joint_multipass`'s `columns` lists, by statistic name, columns requested beyond the default
+columns; a per-band statistic gives one column per band, and a statistic with an
+error also gives its error. With `background_covariance`, `bkg_err_ratio` (the flux error over the one without the
+background covariance) and `bkg_shift` (the flux change it made, in units of the final error) are available this way.
+The stage option that passes `columns` is not wired yet.
+
 **Open: quality and shape columns** beyond `significance` (fit χ², `qfit_z`, crowding, `spread_model`, sharpness,
-ellipticity, compactness, ...), which the joint fitter does not compute yet. Decided so far: a default set of
-columns, and an option listing by name the extra columns wanted. From the names requested, a stage works out which
-computations they need (one computation may give several columns, as moment-based statistics do from one pass over
-the pixels), runs each once, and writes only the columns requested.
+ellipticity, compactness, ...), which the joint fitter does not compute yet. They will be requested through
+`columns`: from the names requested, the fit works out which computations they need (one computation may give
+several columns, as moment-based statistics do from one pass over the pixels), runs each once, and returns only the
+columns requested.
 
 ### `astrometry.toml`
 
