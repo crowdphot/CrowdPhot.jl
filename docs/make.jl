@@ -43,6 +43,10 @@ makedocs(;
             "register" => "cli/register.md",
             "plan" => "cli/plan.md",
         ],
+        "Joint Photometry" => [
+            "Overview" => "joint/index.md",
+            "Joint Output" => "joint/output.md",
+        ],
         "Background Estimation" => "background.md",
         "Detection" => "detection.md",
         "Centroid Refinement and Morphology" => "morphology.md",
