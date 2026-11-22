@@ -81,16 +81,18 @@ lazy(imgs, reads; fail = 0) = [JointImage(RangeOnly(im.data, reads; fail), Range
 end
 
 @testset "merging tile catalogs" begin
-    rows(k, u, v, depth) = (n = length(u); (; u, v, ra = u, dec = v, u_err = fill(0.1, n), v_err = fill(0.1, n), uv_cov = fill(0.001, n), flux_A = ones(n), flux_err_A = fill(0.1, n),
+    rows(k, u, v, depth) = (n = length(u); (; source_id = Int32.(1:n), u, v, ra = u, dec = v, u_err = fill(0.1, n), v_err = fill(0.1, n), uv_cov = fill(0.001, n), flux_A = ones(n), flux_err_A = fill(0.1, n),
                                            significance = fill(9.0, n), significance_A = fill(9.0, n), nimg = fill(Int32(2), n), pass_number = fill(1, n),
                                            tile = fill(k, n), depth))
     # the second tile's first source duplicates the first tile's second one (within sep), shallower in its own tile
     cats = [rows(1, [10.0, 50.0], [10.0, 50.0], [5.0, 3.0]), rows(2, [50.1, 90.0], [50.0, 90.0], [1.0, 7.0])]
-    cat, n_dedup = J._merge_catalogs(cats, [:A], 2, 0.5)
+    cat, n_dedup, origin = J._merge_catalogs(cats, [:A], 2, 0.5)
     @test length(cat) == 3 && n_dedup == [0, 1] && cat.tile == [1, 1, 2]
+    # the merged catalog's source_id is its row, and each row knows its tile's source_id
+    @test cat.source_id == 1:3 && eltype(cat.source_id) == Int32 && origin == [(1, 1), (1, 2), (2, 2)]
     @test eltype(cat.u) == Float64 && eltype(cat.nimg) == Int32 && eltype(cat.tile) == Int
     # no tile with rows: empty columns of the same types
-    cat0, n0 = J._merge_catalogs([], [:A], 2, 0.5)
+    cat0, n0, _ = J._merge_catalogs([], [:A], 2, 0.5)
     @test isempty(cat0) && n0 == [0, 0] && eltype(cat0.u) == Float64 && eltype(cat0.nimg) == Int32 && eltype(cat0.pass_number) == Int
     # a source outside a two-tile cell, by its corner, fitted by each tile on the other's side of the line
     # u = 100.5 where their depths cross: one copy stays, whichever side each fit falls
@@ -411,7 +413,7 @@ end
     @test R.tiles[1].bands == [:A] && R.tiles[2].bands == [:A, :B] && R.tiles[3].bands == [:B, :A]
     @test R.tiles[1].images == [1, 4] && R.tiles[2].images == [1, 2, 3, 4] && R.tiles[3].images == [2, 3, 4]
     c = R.catalog
-    @test propertynames(c)[8:11] == (:flux_A, :flux_B, :flux_err_A, :flux_err_B)
+    @test propertynames(c)[9:12] == (:flux_A, :flux_B, :flux_err_A, :flux_err_B)       # after source_id and the positions
     l = c.tile .== 1; r = c.tile .== 3
     @test count(l) > 50 && count(r) > 50
     @test all(isnan, c.flux_B[l]) && all(isnan, c.significance_B[l]) && all(isfinite, c.flux_A[l])

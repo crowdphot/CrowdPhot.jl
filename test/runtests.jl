@@ -39,4 +39,5 @@ import CrowdPhot
 @safetestset "Joint PSF refinement" include("jointfit/psfrefine_tests.jl")
 @safetestset "Joint cutouts" include("jointfit/cutout_tests.jl")
 @safetestset "Joint background covariance" include("jointfit/bkgcov_tests.jl")
+@safetestset "Joint statistics" include("jointfit/statistics_tests.jl")
 @safetestset "Doctests" include("doctests.jl")

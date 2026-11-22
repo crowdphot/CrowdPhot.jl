@@ -13,12 +13,12 @@ import Atomix
 using KernelAbstractions
 const KA = KernelAbstractions
 using SpecialFunctions: erf, erfc, gamma_inc_inv
-using StaticArrays: SMatrix, SVector
+using StaticArrays: SMatrix, SVector, MVector
 using StructArrays: StructArrays, StructArray
 using SHA: sha256
 import TOML
 import FITSIO
-using LinearAlgebra: opnorm, dot, svd, Diagonal, cross, eigen, Symmetric, eigvals
+using LinearAlgebra: opnorm, dot, svd, Diagonal, cross, eigen, Symmetric, eigvals, det, tr, pinv
 import Random
 using Statistics: median, median!
 
@@ -55,6 +55,7 @@ include("loop.jl")
 include("catalog.jl")
 include("coadd.jl")
 include("bkgcov.jl")
+include("statistics.jl")
 include("tiling.jl")
 include("region.jl")
 include("planfile.jl")

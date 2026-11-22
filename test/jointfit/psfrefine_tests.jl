@@ -268,7 +268,7 @@ end
     orr = JointLoopOptions(psf_refine = PSFRefineOptions(window = 3, reserve_frac = 0.3, star_nsigma = 5.5))
     Ra = fit_joint_multipass(f.imgs, f.frame; options = orr); Rb = fit_joint_multipass(f.imgs, f.frame; options = orr)
     @test 0 < count(Ra.psf_stars.reserve) < length(Ra.psf_stars)
-    @test Ra.psf_stars == Rb.psf_stars && Ra.catalog == Rb.catalog
+    @test Ra.psf_stars == Rb.psf_stars && isequal(Ra.catalog, Rb.catalog)     # isequal: undefined statistics are NaN
     @test all(h -> only(h.refine).n_reserve > 0 && isfinite(only(h.refine).chi2_reserve), Ra.history)
     @test R.psfs[1] === R.psfs[2]                          # one refined model per group
     # the node the stars constrain (the others lie beyond the star field) moves toward the truth,

@@ -24,7 +24,7 @@
   [`CrowdPhot.fit_all_stars_simultaneous_multipass`](@ref)), based on crowdsource.  A peak
   is kept only if its seed's light (the detector's `joint_point` flux without the local level, as
   the new source starts with) in its own pixel exceeds `t` times the rendered model's there,
-  summed over the images with S/N weights ([`blend_terms`](@ref)); `t = blend_threshold_initial`
+  summed over the images with S/N weights (`blend_terms`); `t = blend_threshold_initial`
   on passes `1:blend_passes`, `blend_threshold` afterwards, and `nothing` does not gate.  It cannot
   gate in pass 1 (the model is empty), so it complements the wing gate.  Peaks whose pixel is
   masked in every image (saturated cores) are not gated, and gated peaks are not logged as
@@ -72,7 +72,7 @@
   residual weighted by the pixel noise plus that covariance and a PSF-model error (a per-band fraction of the sources'
   models, fitted from the residual where they are bright), and its errors gain the variance these add.
   The catalog gains `bkg_struct_b` and `bkg_flag_b` with this option enabled, and on request `bkg_err_ratio_b`
-  and `bkg_shift_b` (see `fit_joint_multipass`'s `columns`).  Runs on the host, on any backend.  The estimate's time
+  and `bkg_shift_b` (see [Joint Output](@ref joint_output)).  Runs on the host, on any backend.  The estimate's time
   grows in proportion to the number of images per band.  Requires `fit.grad_support = :fit`
 - `background_covariance_tol = 0.01`: how close to the best this background model allows each flux error is
   certified to be (relative excess); it states the result's accuracy and rarely needs changing
@@ -319,11 +319,10 @@ Joint multipass photometry of `images` (`JointImage`s) with source positions on 
 Results are reproducible run to run and across thread counts; `backend`, `T` and package versions change
 them at the rounding level, which the multipass loop can grow into catalog differences (see
 "Reproducibility" in the documentation).
-Returns `catalog`, a `StructArray` (a Tables.jl table) with columns `u, v` (positions on
-`frame`), `ra, dec`, `u_err, v_err` and `uv_cov` (the u-v covariance, frame px², so the
-position's covariance is `[u_err² uv_cov; uv_cov v_err²]`), then per band `b` (in `bands` order) `flux_b`, `flux_err_b`,
-the joint final `significance` and per band `significance_b`, `nimg` (images with data, `Int32`) and
-`pass_number` (the pass that first detected the source), then the optional statistics (below); the `bands` order; the per-pass
+Returns `catalog`, a `StructArray` (a Tables.jl table) with one row per source: `source_id`, the position on `frame` and
+the sky with its errors, the band fluxes and their errors, significances, `nimg`, `pass_number` and the statistics
+([Joint Output](@ref joint_output) describes every column); `forced`, the forced-photometry table when `columns`
+includes `:flux_forced` (else `nothing`); the `bands` order (the order of the catalog's per-band columns); the per-pass
 `history` (with PSF refinement, `refine` holds per PSF group the step's star counts, IRLS
 iterations, median χ²/dof of fitting and reserved stars, and their mean residual / flux by ring
 and S/N bin), whose `mem_est` is a rough peak memory in bytes (a warning is logged once on the CPU
@@ -343,17 +342,10 @@ per band the frame mesh's (`box` frame px) covariance parameters `a`, `b` and `e
 the catalog's `bkg_flag` values 1 (`n_capped`), 2 (`n_unavailable`) and of sources with flag 3 (`n_failed`), and the
 times `t_estimate`, `t_solve` and `t_steps`.
 
-`columns` adds optional statistics to the catalog, by name (Symbols or strings), after the core columns and those its
-options turn on: a per-band statistic gives one column per band, named with the band (`bkg_shift_F158`), and a
-statistic with an error also gives the error.  With `options.background_covariance` the catalog always has
-- `bkg_struct_b` (Float32): the smooth background structure's standard deviation per frame pixel at the source's mesh
-  cell over the median pixel noise there; above about 1 the structure exceeds the noise;
-- `bkg_flag_b` (Int8): 0 corrected, 1 corrected approximately (the flux error may be slightly too large), 2 no
-  background covariance estimate at the source (only the PSF-model error is applied), 3 not corrected (the
-  fit's values are kept), -1 no data in the band;
-and `columns` may add `:bkg_err_ratio` (the band's flux error over the one without the background covariance) and
-`:bkg_shift` (the flux change from it, in units of the final error).  The statistics are NaN where the flag is not 0
-or 1.  An unknown name, or one whose option is off, throws.
+`columns` adds statistics to the catalog's default set by name (Symbols or strings), and `:flux_forced` returns the
+`forced` table. [Joint Output](@ref joint_output) lists them, how they are measured, and which are computed together.
+An unknown name, or one whose option is off, throws.  `t_setup`, `t_final` and `t_statistics` (part of `t_final`) are
+the seconds spent.
 
 `products` lists the arrays to return, on the host in `product_eltype` regardless of `T` (the image
 counts `:nimg` and `:coadd_nimg` in `Int32`), at the final catalog (the background and RMS are
@@ -474,7 +466,8 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         end
     end
     t_final = @elapsed begin
-        cat, prods, ok, bkgcov = _terminal_and_finalize(st, θh, born, λ, pass_run + 1, o, products, coadd_options, product_eltype, request)
+        cat, prods, ok, bkgcov, forced, t_statistics = _terminal_and_finalize(st, θh, born, λ, pass_run + 1, o, products, coadd_options,
+                                                                              product_eltype, request)
         psf_stars = _remap_psf_stars(psf_stars, ok)
     end
     # every result is on the host: return the device memory now, since a GPU array's is otherwise held
@@ -485,7 +478,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     psf_stars = psf_stars === nothing ? nothing : StructArray(merge((; row = psf_stars.col), Base.structdiff(psf_stars, (; col = 0))))
     maps = [_shift(m, im.origin) for (m, im) in zip(sc.maps, images)]      # in the parents' pixels
     return (; catalog = cat, bands = sc.bands, history, converged, products = prods, psfs = st.psfs, psf_stars, maps, background_covariance = bkgcov,
-            t_setup, t_final)
+            forced, t_setup, t_final, t_statistics)
 end
 
 # The `coadd_options` `fit_joint_multipass` passes to `coadd`, with the types a plan file reads them as.
@@ -525,13 +518,16 @@ const _IMAGE_PRODUCTS = (:background, :rms, :model, :residual)
 const _MAP_PRODUCTS = (:nu, :snm, :chi2, :nu_residual, :snm_residual, :chi2_residual, :nimg)
 
 "The requested `products` at the final catalog θh, in `product_eltype` (counts `Int32`), plus the detection `grid`."
-function _products(st, θh, products, coadd_options, product_eltype)
+function _products(st, θh, products, coadd_options, product_eltype; rendered = false)
     sc = st.sc; be = sc.backend; T = eltype(sc); model = st.work.model
     isempty(products) && return (; grid = st.jd.grid)
-    θd = to_device(be, T, θh)
-    size(θh, 2) > 0 ? render!(model, sc, θd, footprint(sc, θd, st.rt)) : fill!(model, zero(T))
-    # the final residual raw - bkg - model and detection inverse variance, as each pass forms them
-    launch!(post_background_kernel!, be, length(model), st.det_data, st.det_iv, sc.data, st.bkg, model, st.rms, sc.weight)
+    # the final model and residual raw - bkg - model, and the detection inverse variance, as each pass forms them;
+    # `rendered`: the finalize step formed them at θh already
+    if !rendered
+        θd = to_device(be, T, θh)
+        size(θh, 2) > 0 ? render!(model, sc, θd, footprint(sc, θd, st.rt)) : fill!(model, zero(T))
+        launch!(post_background_kernel!, be, length(model), st.det_data, st.det_iv, sc.data, st.bkg, model, st.rms, sc.weight)
+    end
     host(x) = convert(Array{product_eltype}, Array(x))   # no copy when the fit's `T` is `product_eltype`
     per_image(x) = (h = host(x); [reshape(h[(sc.offsets[e] + 1):sc.offsets[e + 1]], sc.dims[e]) for e in 1:nimages(sc)])
     vals = Dict{Symbol, Any}()
@@ -583,27 +579,38 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
     end
     N = size(θh, 2); B = nbands(sc)
     σ = fill(NaN, 2 + B, N); uv_cov = fill(NaN, N); nimg = zeros(Int32, N)
-    stats = Dict{Symbol, Any}(); bkgcov = nothing
+    stats = Dict{Symbol, Any}(); bkgcov = nothing; forced = nothing; rendered = false; t_statistics = 0.0
     if N > 0
         θd = to_device(be, T, θh)
         lin = linearize(sc, θd, st.rt, st.work; f.fit_rad, f.stamp_budget, f.grad_support)
         Σ = marginal_covariances(HostH(lin); k = o.error_neighbors)
+        fp = lin.fp                       # work.model is the model at θh, on this footprint
         if o.background_covariance
-            # θh's positions and fluxes and Σ updated in place
+            # θh's positions and fluxes and Σ updated in place; the sources moved, so the final model is rendered again
             (; stats, summary) = _bkgcov!(θh, Σ, st, lin, θd, o)
             bkgcov = summary
+            θd = to_device(be, T, θh); fp = footprint(sc, θd, st.rt); render!(st.work.model, sc, θd, fp)
         end
+        # the residual raw - bkg - model at the final positions and fluxes: the statistics measure it, the products share it
+        launch!(post_background_kernel!, be, length(sc.data), st.det_data, st.det_iv, sc.data, st.bkg, st.work.model, st.rms, sc.weight)
+        rendered = true
         σ = Float64.(marginal_errors(Σ)); uv_cov = Float64.(Σ[1, 2, :])
         nimg = Array(lin.nimg)
+        if any(k -> _OPTIONAL_STATS[k].group !== :bkgcov, request)
+            q = _joint_statistics(_statistics_host(st, fp, request), sc, θh, request, o, st.offs)
+            merge!(stats, q.stats); forced = q.forced; t_statistics = q.t
+        end
+        fp === lin.fp || foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
         free!(lin)
     end
     sb, joint = final_significance(θh, σ)
     radec = [grid_to_world(sc.frame, θh[1, s], θh[2, s]) for s in 1:N]
     # one column per band and quantity, named by band symbol
     perband(q, M) = NamedTuple{Tuple(Symbol(q, :_, b) for b in sc.bands)}(Tuple(M[:, k] for k in 1:B))
-    core = merge((; u = θh[1, :], v = θh[2, :], ra = first.(radec), dec = last.(radec), u_err = σ[1, :], v_err = σ[2, :], uv_cov),
+    core = merge((; source_id = Int32.(1:N), u = θh[1, :], v = θh[2, :], ra = first.(radec), dec = last.(radec), u_err = σ[1, :], v_err = σ[2, :], uv_cov),
                  perband(:flux, permutedims(θh[3:end, :])), perband(:flux_err, permutedims(σ[3:end, :])), (; significance = joint),
                  perband(:significance, sb), (; nimg, pass_number = born))
-    st_ = Dict(k => get(() -> fill(_OPTIONAL_STATS[k].empty, N, B), stats, k) for k in request)
-    return _build_catalog(sc.bands, request, core, st_), _products(st, θh, products, coadd_options, product_eltype), ok, bkgcov
+    :flux_forced in request && forced === nothing && (forced = _empty_forced())
+    return (_build_catalog(sc.bands, request, core, stats), _products(st, θh, products, coadd_options, product_eltype; rendered), ok, bkgcov,
+            forced, t_statistics)
 end

@@ -307,7 +307,7 @@ A source belongs to the tile whose core contains its final position (see [`merge
 frame is one cell.  This is [`plan_tiles`](@ref), then [`fit_tile`](@ref) per tile, then
 `merge_tiles`, in one process; those run the same tiles separately.
 
-Returns `(; catalog, bands, plan, tiles, converged, products, t_total)`:
+Returns `(; catalog, bands, plan, tiles, converged, products, forced, t_total)`:
 - `catalog`: `fit_joint_multipass`'s columns, `u, v` on `frame` (the tile's position plus its
   offset), plus `tile` (the index into `tiles`) and `depth` (the signed distance inside the frame,
   frame px).  Errors, significances, `nimg` and `pass_number` are the reporting tile's; a band the
@@ -323,7 +323,9 @@ Returns `(; catalog, bands, plan, tiles, converged, products, t_total)`:
 - `products`: those of `fit_joint_multipass`, assembled as tiles finish: detection-grid products
   on `products.grid` (`oversample(frame, K)`) from each tile's core nodes, per-image products on
   each parent image's grid from each tile's core pixels.  Where no tile reports (off the frame, a
-  failed tile, a band a tile lacks) they are `NaN` (`0` in `:nimg` and `:coadd_nimg`).
+  failed tile, a band a tile lacks) they are `NaN` (`0` in `:nimg` and `:coadd_nimg`);
+- `forced`: with `:flux_forced` in `columns`, the reporting tiles' forced photometry, with `source_id` the merged
+  catalog's and `image` the index in `images` (else `nothing`).
 
 A tile that throws (other than an interrupt) is recorded in `tiles` and the run continues
 (`on_error = :continue`); its core is then empty, and a warning lists the failed tiles at the end.
@@ -360,7 +362,7 @@ function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; t
             end
             if R !== nothing
                 # the catalog only: the products are copied into the full arrays now, so no tile's stay in memory
-                push!(results, (; R.catalog, R.tile, R.hash))
+                push!(results, (; R.catalog, R.tile, R.hash, R.forced))
                 _assemble!(prods, R.products, t, R.images, lats, K, (0, 0))
                 entry = merge(entry, (; R.history, R.converged, n_passes = length(R.history), R.bands, R.images, R.background_covariance, R.t_cutout,
                                        R.t_setup, R.t_final))
@@ -369,7 +371,7 @@ function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; t
             push!(tiles, merge(entry, (; t_total = tk), entry.status === :empty ? (; t_cutout = tk) : (;)))
         end
         # the catalog only: the products are already assembled, per-image ones included
-        (; catalog, n_dedup) = _merge_cell(plan, 1, results)
+        (; catalog, n_dedup, forced) = _merge_cell(plan, 1, results)
         n_reported = zeros(Int, length(tiles))
         for k in catalog.tile; n_reported[k] += 1; end
         tiles = [merge(t, (; n_reported = n_reported[k], n_dedup = n_dedup[k])) for (k, t) in enumerate(tiles)]
@@ -378,7 +380,7 @@ function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; t
     isempty(failed) || @warn "$(length(failed)) of $(length(tiles)) tiles failed ($(join(failed, ", "))); their cores have no sources. See `tiles[k].exception`."
     names = Tuple(p for p in (_IMAGE_PRODUCTS..., _MAP_PRODUCTS..., _COADD_PRODUCTS...) if p in plan.products)
     products = NamedTuple{(names..., :grid)}((map(p -> prods[p], names)..., grid))
-    return (; catalog, bands, plan, tiles, converged = all(t -> t.converged, tiles), products, t_total)
+    return (; catalog, bands, plan, tiles, converged = all(t -> t.converged, tiles), products, forced, t_total)
 end
 
 """
@@ -398,7 +400,8 @@ Returns `fit_joint_multipass`'s result with `tile` (`k`), `images` (the indices 
 fitted), `t_cutout` (the reads' time) and `catalog` replaced by the tile's whole catalog on the
 plan's frame: every source the fit kept, over the padded tile, in `fit_joint_multipass`'s columns for
 the plan's `bands` (`NaN` for a band the tile lacks), `u, v` on the frame, plus `tile` and `depth`,
-the signed distance (frame px) of the source inside the tile's core, negative in the ring.  The
+the signed distance (frame px) of the source inside the tile's core, negative in the ring.  `forced`
+numbers its images as the plan does, and `image_names` names them.  The
 products are the tile's own, on its padded tile.  `hash` is the tile's identity hash when the plan
 was read from a plan folder ([`read_job`](@ref)), else `nothing`; a runner saving results must keep
 it, since [`merge_tiles`](@ref) finds such a result's tile by it.  `merge_tiles` merges a cell's tiles.
@@ -429,8 +432,9 @@ function fit_tile(plan, k::Integer, images::Union{AbstractVector{<:JointImage}, 
     isempty(cuts) && return nothing
     R = fit_joint_multipass(cuts, t.frame; backend, T, plan.product_eltype, options = plan.options, show_trace, plan.products, plan.coadd_options,
                             plan.columns)
+    forced = R.forced === nothing ? nothing : _remap_forced(R.forced, Int32.(1:length(R.catalog)), idx)   # the plan's image numbers
     return merge(R, (; catalog = _tile_rows(R.catalog, t, plan.bands, k, plan.columns), tile = k, hash = hasproperty(t, :hash) ? t.hash : nothing,
-                     images = idx, t_cutout))
+                     images = idx, image_names = [plan.images[i].name for i in idx], t_cutout, forced))
 end
 
 """
@@ -454,9 +458,10 @@ A source belongs to the tile whose core contains its final position.  Each tile 
   distance to its core is within `ε` of the distance to the nearest core (as in the cell, a source
   near the line between two tiles is kept by both and then deduplicated),
 and of each pair of rows from different tiles closer than `ε`, the one deeper inside its own tile's
-core stays.  `catalog` has `fit_tile`'s columns in tile order, with `depth` the signed distance inside
+core stays.  `catalog` has `fit_tile`'s columns in tile order, `source_id` renumbered `1:n`, with `depth` the signed distance inside
 the cell (negative outside it), and `n_dedup[k]` counts tile `k`'s rows removed as duplicates.  A
-cell of one tile is its `fit_tile` catalog.
+cell of one tile is its `fit_tile` catalog.  With `:flux_forced` in the plan's columns, `forced` holds the kept
+sources' rows, renumbered with the catalog (else `nothing`).
 
 `products`: the plan's detection maps and coadds on the cell's detection grid (`products.grid`),
 each tile's core copied at its integer offset; `NaN` (`0` in the counts) where no tile reports, and
@@ -478,7 +483,8 @@ function merge_tiles(plan, c::Integer, results)
     prods = _assembly(names, (), plan.bands, grid, plan.product_eltype)
     # each at the tile it was resolved to, which for a reused result is not its stored number
     isempty(names) || foreach(((r, k),) -> _assemble!(prods, r.products, plan.tiles[k], nothing, nothing, K, K .* off), zip(rs, m.resolved))
-    return (; m.catalog, m.n_dedup, products = NamedTuple{(names..., :grid)}((map(p -> prods[p], names)..., grid)), m.cell, m.tiles, m.absent)
+    return (; m.catalog, m.n_dedup, products = NamedTuple{(names..., :grid)}((map(p -> prods[p], names)..., grid)), m.cell, m.tiles, m.absent,
+            m.forced)
 end
 
 # merge_tiles' catalog of cell c from results `rs` (no `nothing`s): `(; catalog, n_dedup, cell, tiles, absent, resolved)`,
@@ -517,9 +523,28 @@ function _merge_cell(plan, c, rs)
            (!any(p -> grown(p, r.u[j], r.v[j]), peers) && _depth(core, r.u[j], r.v[j]) >= maximum(p -> _depth(p, r.u[j], r.v[j]), peers) - ε)
            for j in eachindex(r.u)]]
     end
-    cat, n_dedup = _merge_catalogs(cats, plan.bands, length(plan.tiles), ε, plan.columns)
+    cat, n_dedup, origin = _merge_catalogs(cats, plan.bands, length(plan.tiles), ε, plan.columns)
     catalog = StructArray(merge(StructArrays.components(cat), (; depth = [_depth(cell, cat.u[j], cat.v[j]) for j in eachindex(cat.u)])))
-    return (; catalog, n_dedup, cell = c, tiles, absent = setdiff(tiles, ks), resolved = ks)
+    # the forced-photometry rows of the sources kept, renumbered as the merged catalog: each tile's source_id to its row
+    forced = nothing
+    if :flux_forced in plan.columns
+        parts = map(zip(rs, ks)) do (r, k)
+            F = hasproperty(r, :forced) ? r.forced : nothing
+            F === nothing && throw(ArgumentError("tile $k's result has no forced photometry, which the plan's columns request"))
+            isempty(F) && return _empty_forced()
+            # a result reused through its hash numbers images as the plan it was fitted with: map them by name
+            if hasproperty(r, :image_names)
+                byname = Dict(im.name => Int32(i) for (i, im) in pairs(plan.images))
+                img = Dict(Int32(a) => byname[nm] for (a, nm) in zip(r.images, r.image_names))
+                F = StructArray(merge(StructArrays.components(F), (; image = Int32[img[x] for x in F.image])))
+            end
+            newid = zeros(Int32, maximum(F.source_id))
+            for (j, (tk, sid)) in enumerate(origin); (tk == k && sid <= length(newid)) && (newid[sid] = j); end
+            _remap_forced(F, newid)
+        end
+        forced = isempty(parts) ? _empty_forced() : _remap_forced(reduce(vcat, parts), Int32.(1:length(catalog)))
+    end
+    return (; catalog, n_dedup, cell = c, tiles, absent = setdiff(tiles, ks), resolved = ks, forced)
 end
 
 # Signed distance (frame px) of (u, v) inside the frame rectangle (rows, cols), negative outside.
@@ -547,7 +572,10 @@ function _merge_catalogs(cats, bands, ntiles, sep, request = ())
     cols = NamedTuple{(names..., :depth)}(Tuple(col(n) for n in (names..., :depth)))
     keep = _dedup_keep(cols.u, cols.v, cols.tile, cols.depth, sep)
     n_dedup = [count(i -> !keep[i] && cols.tile[i] == k, eachindex(keep)) for k in 1:ntiles]
-    return StructArray(NamedTuple{names}(Tuple(getproperty(cols, n)[keep] for n in names))), n_dedup
+    # each kept row's tile and source_id there, then the merged catalog's own source_id: its rows
+    origin = collect(zip(cols.tile[keep], cols.source_id[keep]))
+    merged = NamedTuple{names}(Tuple(n === :source_id ? Int32.(1:count(keep)) : getproperty(cols, n)[keep] for n in names))
+    return StructArray(merged), n_dedup, origin
 end
 
 # Keep mask removing cross-tile pairs closer than `sep`: greedy by depth, so of each pair the source

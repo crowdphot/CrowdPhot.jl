@@ -695,8 +695,11 @@ end
     hb = fit_joint_multipass(imgs, frame; options = JointLoopOptions(max_iter = 3, min_growth = 0, blend_threshold = 1e6, blend_passes = 0)).history
     @test hb[1].n_blend_rejected == 0 && all(x -> x.n_blend_rejected > 0, hb[2:end])
     # flat per-band columns in `bands` order; a Tables.jl table with one row per source
-    @test propertynames(c) == (:u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, :flux_A, :flux_B, :flux_err_A, :flux_err_B, :significance,
-                               :significance_A, :significance_B, :nimg, :pass_number)
+    # (then the default joint statistics: statistics.jl, and test/jointfit/statistics_tests.jl)
+    @test propertynames(c)[1:17] == (:source_id, :u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, :flux_A, :flux_B, :flux_err_A, :flux_err_B,
+                                     :significance, :significance_A, :significance_B, :nimg, :pass_number)
+    @test propertynames(c)[18:end] == (:chisq_A, :chisq_B, :npix_A, :npix_B, :crowding_A, :crowding_B, :flux_chi2_A, :flux_chi2_B, :shift_chi2,
+                                       :spread_model, :spread_model_err, :sharpness, :sharpness_err)
     @test c[1].flux_B == c.flux_B[1]
     @test all(in(1:length(h)), c.pass_number)
     # the blend gate's no-level fluxes are the seeds: where it rejects nothing (pass 1, empty model) the run is the

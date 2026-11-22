@@ -44,12 +44,15 @@ function pull_width(c, θt, band, k)
     return (quantile(z, 0.84) - quantile(z, 0.16)) / 2
 end
 
+# the joint statistics every catalog has by default (statistics.jl)
+const QDEF = (:chisq, :npix, :crowding, :flux_chi2, :shift_chi2, :spread_model, :sharpness)
+
 @testset "options and columns" begin
     on = JointLoopOptions(background_covariance = true)
-    @test J._catalog_request((), JointLoopOptions()) == ()
-    @test J._catalog_request((), on) == (:bkg_struct, :bkg_flag)
-    @test J._catalog_request(("bkg_shift", :bkg_err_ratio), on) == (:bkg_struct, :bkg_flag, :bkg_err_ratio, :bkg_shift)
-    @test_throws "unknown columns bkg_foo; available: bkg_struct, bkg_flag, bkg_err_ratio, bkg_shift" J._catalog_request((:bkg_foo,), on)
+    @test J._catalog_request((), JointLoopOptions()) == QDEF
+    @test J._catalog_request((), on) == (QDEF..., :bkg_struct, :bkg_flag)
+    @test J._catalog_request(("bkg_shift", :bkg_err_ratio), on) == (QDEF..., :bkg_struct, :bkg_flag, :bkg_err_ratio, :bkg_shift)
+    @test_throws r"unknown columns bkg_foo; available: chisq, .*, bkg_struct, bkg_flag, bkg_err_ratio, bkg_shift, flux_forced" J._catalog_request((:bkg_foo,), on)
     @test_throws "column bkg_shift needs options.background_covariance = true" J._catalog_request((:bkg_shift,), JointLoopOptions())
     @test_throws "background_covariance_tol must be in (0, 1), got 0.0" J.check_options(JointLoopOptions(background_covariance_tol = 0))
     @test_throws "background_covariance needs fit.grad_support = :fit" J.check_options(
@@ -177,13 +180,15 @@ end
     F = nebula_field()
     R0 = fit_joint_multipass(F.imgs, F.frame)
     @test R0.background_covariance === nothing
-    @test propertynames(R0.catalog) == (:u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, :flux_A, :flux_B, :flux_err_A, :flux_err_B, :significance,
-                                        :significance_A, :significance_B, :nimg, :pass_number)
+    @test propertynames(R0.catalog)[1:17] == (:source_id, :u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, :flux_A, :flux_B, :flux_err_A, :flux_err_B,
+                                              :significance, :significance_A, :significance_B, :nimg, :pass_number)
+    @test R0.catalog.source_id == 1:length(R0.catalog)
     o = JointLoopOptions(background_covariance = true)
     R1 = fit_joint_multipass(F.imgs, F.frame; options = o, columns = (:bkg_shift, :bkg_err_ratio))
     c0 = R0.catalog; c1 = R1.catalog
-    @test propertynames(c1)[1:16] == propertynames(c0)
-    @test propertynames(c1)[17:end] == (:bkg_struct_A, :bkg_struct_B, :bkg_flag_A, :bkg_flag_B, :bkg_err_ratio_A, :bkg_err_ratio_B, :bkg_shift_A, :bkg_shift_B)
+    @test propertynames(c1)[1:length(propertynames(c0))] == propertynames(c0)
+    @test propertynames(c1)[(length(propertynames(c0)) + 1):end] ==
+          (:bkg_struct_A, :bkg_struct_B, :bkg_flag_A, :bkg_flag_B, :bkg_err_ratio_A, :bkg_err_ratio_B, :bkg_shift_A, :bkg_shift_B)
     @test eltype(c1.bkg_flag_A) === Int8 && eltype(c1.bkg_struct_A) === Float32
     @test all(in(Int8.(-1:3)), c1.bkg_flag_A) && count(==(Int8(0)), c1.bkg_flag_A) > length(c1) / 2
     # statistics only where the band was corrected; the error only grows with a covariance (ratio >= 1)
@@ -206,7 +211,7 @@ end
     F = nebula_field(; N = 30)
     o = JointLoopOptions(background_covariance = true, max_iter = 2, min_growth = 0)
     plan = plan_tiles(F.imgs, F.frame; options = o, columns = (:bkg_shift,))
-    @test plan.columns == (:bkg_struct, :bkg_flag, :bkg_shift)
+    @test plan.columns == (QDEF..., :bkg_struct, :bkg_flag, :bkg_shift)
     mktempdir() do dir
         write_plan(joinpath(dir, "plan"), plan)
         @test read_plan(joinpath(dir, "plan")).columns == plan.columns

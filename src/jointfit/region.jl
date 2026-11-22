@@ -26,7 +26,8 @@ tile's core (`first - 0.5 <= u < last + 0.5`).  Adjacent boxes and rectangles re
 on the boundary of two sky areas is in both.
 
 Returns `fit_joint_multipass`'s result with
-- `catalog`: its columns, limited to the region, with `u, v` on `frame`;
+- `catalog`: its columns, limited to the region, with `u, v` on `frame`, `source_id` renumbered `1:n`;
+- `forced`: with `:flux_forced` in `columns`, the region's sources' forced photometry, `image` the index in `images`;
 - `maps`: per window, the map from `frame` to its parent's pixels (`maps[i](u, v)`, as `fit_joint_multipass`'s);
 - `frame`: the frame, given or made;
 - `images`: the indices in `images` of the windows fitted, the order of `maps` and of the per-image products;
@@ -75,10 +76,15 @@ function fit_joint_region(images::AbstractVector{<:JointImage}, region; frame::U
     c = R.catalog
     c = StructArray(merge(StructArrays.components(c), (; u = c.u .+ t.offset[1], v = c.v .+ t.offset[2])))
     inside = _in_region(reg, frame)
-    catalog = c[[inside(c.u[i], c.v[i], c.ra[i], c.dec[i]) for i in eachindex(c.u)]]
+    keep = [inside(c.u[i], c.v[i], c.ra[i], c.dec[i]) for i in eachindex(c.u)]
+    catalog = c[keep]
+    catalog = StructArray(merge(StructArrays.components(catalog), (; source_id = Int32.(1:length(catalog)))))
+    # the forced-photometry rows of the sources kept, renumbered, with the caller's image numbers
+    newid = zeros(Int32, length(c)); newid[keep] .= 1:count(keep)
+    forced = R.forced === nothing ? nothing : _remap_forced(R.forced, newid, idx)
     maps = [_shift(m, (0, 0), t.offset) for m in R.maps]
     windows = [(; rows = ci.origin[1] .+ axes(ci.data, 1), cols = ci.origin[2] .+ axes(ci.data, 2)) for ci in cuts]
-    return merge(R, (; catalog, maps, frame, images = idx, windows))
+    return merge(R, (; catalog, maps, frame, images = idx, windows, forced))
 end
 
 _describe(r::NamedTuple) = repr(r)
