@@ -8,6 +8,7 @@
 # Groups, each run once if any of its statistics is requested (`_OPTIONAL_STATS[k].group`):
 #   :fit       chisq, npix, crowding, flux_chi2, qfit*, and the forced fluxes (the fit box)
 #   :shift     shift_chi2 (each band's flux and position step against the shared position; the fit box)
+#   :epoch     epoch (the images' epochs weighted by the position information each gives the source, the band flux shared; the shift group's sums)
 #   :spread    spread_model (the fit box, with the PSF convolved by a small exponential disk)
 #   :sharp     sharpness (DAOPHOT's SHARP footprint about the model's peak pixel)
 #   :core      the 3x3 core's quadratic fit about the model's peak pixel
@@ -54,10 +55,10 @@ function _qs_stamp!(out, h, sc, θ, s, e, k, Ru, fr, want, P, Py, Px)
     ny = Int(d.dims[1, e]); nx = Int(d.dims[2, e]); off = Int(d.dims[3, e]); ay = Int(h.ay[s, e]); ax = Int(h.ax[s, e])
     n = 2Ru + 1
     c = psf_context(d.psf, e, yT, xT)
-    # the derivatives only where the position step uses them (the fit box), the values over the whole stamp
+    # the derivatives only where the position sums use them (shift_chi2, epoch: the fit box), the values over the whole stamp
     @inbounds for jj in 1:n, ii in 1:n
         gy = ay - Ru - 1 + ii; gx = ax - Ru - 1 + jj
-        if :shift in want && abs(ii - Ru - 1) <= fr && abs(jj - Ru - 1) <= fr
+        if (:shift in want || :epoch in want) && abs(ii - Ru - 1) <= fr && abs(jj - Ru - 1) <= fr
             v, dY, dX = psf_value_grad(d.psf, c, gy, gx, yT, xT)
             P[ii, jj] = v; Py[ii, jj] = dY; Px[ii, jj] = dX
         else
@@ -88,7 +89,7 @@ function _qs_stamp!(out, h, sc, θ, s, e, k, Ru, fr, want, P, Py, Px)
             out[_qi(:Sp)] += w * f * Pv * cv; out[_qi(:Sq)] += w * f * G * cv
             out[_qi(:Sp0)] += w * f^2 * Pv^2; out[_qi(:Sq0)] += w * f^2 * Pv * G; out[_qi(:SqG)] += w * f^2 * G^2
         end
-        if shapes && :shift in want
+        if shapes && (:shift in want || :epoch in want)
             # the columns [band flux, u, v] of the source's model, and the residual against its untruncated model
             col = (qv, f * (Py[ii, jj] * ya + Px[ii, jj] * xa), f * (Py[ii, jj] * yb + Px[ii, jj] * xb))
             t = cv - f * Pv
@@ -221,15 +222,16 @@ function _qs_shapes(a)
 end
 
 """
-    _joint_statistics(h, sc, θ, request, o, origins) -> (; stats, forced, t)
+    _joint_statistics(h, sc, θ, request, o, origins; epochs = nothing) -> (; stats, forced, t)
 
 The requested statistics of every source at its final position and fluxes `θ`, from host arrays `h` (`d`, `w`, `r`,
 `model`, `rms`, the footprint's `ay`, `ax`, `mR`) of a scene whose `model` and residual `r` are at `θ`.  `stats`
 holds an `N x B` matrix per per-band statistic and a vector per pooled one (and `<name>_err` for those with errors),
 `forced` the forced-photometry table when `:flux_forced` is requested (else `nothing`), and `t` the seconds spent.
-`origins` are the images' window origins, for the table's parent-pixel positions.
+`origins` are the images' window origins, for the table's parent-pixel positions, and `epochs` their epochs, which
+`:epoch` needs.
 """
-function _joint_statistics(h, sc, θ, request, o, origins)
+function _joint_statistics(h, sc, θ, request, o, origins; epochs = nothing)
     reqs = [k for k in request if _OPTIONAL_STATS[k].group !== :bkgcov]
     isempty(reqs) && return (; stats = Dict{Symbol, Any}(), forced = nothing, t = 0.0)
     t = @elapsed begin
@@ -243,9 +245,12 @@ function _joint_statistics(h, sc, θ, request, o, origins)
                :aperture in want ? ks[e].hw : 0) for e in 1:E]
     nmax = 2maximum(Rus) + 1
     forced_on = :flux_forced in reqs
+    epoch_on = :epoch in reqs
+    epoch_on && (epochs === nothing || any(isnan, epochs)) && throw(ArgumentError("the :epoch statistic needs every image's epoch"))
     out = Dict{Symbol, Any}()
     pb() = fill(NaN32, N, B); pl() = fill(NaN32, N)
     chisq = pb(); npix = zeros(Int32, N, B); crowd = pb(); fchi = pb(); qfit = pb(); qexp = pb(); qz = pb(); shift = pl()
+    epoch = fill(NaN, N)
     shapes_names = (:spread_model, :spread_model_err, :sharpness, :sharpness_err, :curvature_core, :compactness_core, :ellipticity1_core,
                     :ellipticity2_core, :compactness_aperture, :compactness_aperture_err, :ellipticity1_aperture, :ellipticity1_aperture_err,
                     :ellipticity2_aperture, :ellipticity2_aperture_err, :ellipticity_sq_resid, :ellipticity_sq_resid_err)
@@ -256,15 +261,22 @@ function _joint_statistics(h, sc, θ, request, o, origins)
         P = zeros(nmax, nmax); Py = zeros(nmax, nmax); Px = zeros(nmax, nmax)
         st = zeros(_NQS); acc = zeros(_NQS, B); all_ = zeros(_NQS)
         cc2 = zeros(B); nimgb = zeros(Int, B)
+        eH = zeros(3, B); eF = zeros(2, B)     # per band, Σ_e t_e Huv_e (packed) and Σ_e t_e HuF_e: the epoch's sums
         fr_rows = (; source_id = Int32[], image = Int32[], flux = Float32[], flux_err = Float32[], npix = Int16[], chisq = Float32[],
                    x = Float32[], y = Float32[])
         stamp_n = Int[]; stamp_chi = Float64[]; stamp_e = Int[]
         for s in chunks[ci]
             fill!(acc, 0.0); fill!(cc2, 0.0); fill!(nimgb, 0); empty!(stamp_n); empty!(stamp_chi); empty!(stamp_e)
+            epoch_on && (fill!(eH, 0.0); fill!(eF, 0.0))
             for e in 1:E
                 _qs_stamp!(st, h, sc, θ, s, e, ks[e], Rus[e], fr, want, P, Py, Px) || continue
                 b = band[e]
                 @views acc[:, b] .+= st
+                if epoch_on
+                    Hv = view(st, _QS[:H]); te = epochs[e]
+                    eH[1, b] += te * Hv[_tri(2, 2, 3)]; eH[2, b] += te * Hv[_tri(2, 3, 3)]; eH[3, b] += te * Hv[_tri(3, 3, 3)]
+                    eF[1, b] += te * Hv[_tri(1, 2, 3)]; eF[2, b] += te * Hv[_tri(1, 3, 3)]
+                end
                 if st[_qi(:cpp)] > 0
                     cc2[b] += st[_qi(:cc)]^2 / st[_qi(:cpp)]; nimgb[b] += 1
                     if forced_on
@@ -275,6 +287,20 @@ function _joint_statistics(h, sc, θ, request, o, origins)
                         push!(stamp_n, round(Int, st[_qi(:n)])); push!(stamp_chi, st[_qi(:chi)]); push!(stamp_e, e)
                     end
                 end
+            end
+            if epoch_on
+                # The fit shares a band's flux across its images, so image e moves the position through
+                # A_e = Huv_e - HuF_b HuF_e' / HFF_b (band b's pooled flux terms), and Σ_{e in b} A_e = S_b, the band's
+                # position information.  The epoch weighs each image by tr(A_e): Σ_e tr(A_e) t_e / Σ_b tr(S_b).
+                ew = 0.0; ewt = 0.0
+                for b in 1:B
+                    Hv = view(acc, _QS[:H], b); HFF = Hv[_tri(1, 1, 3)]; HFF > 0 || continue
+                    F1 = Hv[_tri(1, 2, 3)]; F2 = Hv[_tri(1, 3, 3)]
+                    trS = Hv[_tri(2, 2, 3)] + Hv[_tri(3, 3, 3)] - (F1^2 + F2^2) / HFF
+                    trS > 0 || continue
+                    ew += trS; ewt += eH[1, b] + eH[3, b] - (F1 * eF[1, b] + F2 * eF[2, b]) / HFF
+                end
+                ew > 0 && (epoch[s] = ewt / ew)
             end
             Nall = sum(acc[_qi(:n), b] for b in 1:B); nbands_s = count(b -> acc[_qi(:n), b] > 0, 1:B)
             # the fit group, per band: χ² over the band's pixels less the parameters charged to them (the band's flux and
@@ -332,7 +358,7 @@ function _joint_statistics(h, sc, θ, request, o, origins)
         rows[ci] = fr_rows
     end
     out[:chisq] = chisq; out[:npix] = npix; out[:crowding] = crowd; out[:flux_chi2] = fchi
-    out[:qfit] = qfit; out[:qfit_expected] = qexp; out[:qfit_z] = qz; out[:shift_chi2] = shift
+    out[:qfit] = qfit; out[:qfit_expected] = qexp; out[:qfit_z] = qz; out[:shift_chi2] = shift; out[:epoch] = epoch
     for (k, s) in pairs(_OPTIONAL_STATS)
         (s.group in (:spread, :sharp, :core, :aperture)) || continue
         m = _stem(k); src = s.perband ? perb : pooled

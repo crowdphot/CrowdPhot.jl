@@ -342,7 +342,7 @@ function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; t
         plan, lats = _plan_tiles(_footprints(images), frame, [im.psf for im in images]; tile_size, overlap, options, products, coadd_options,
                                  product_eltype, backend, T, columns)
         bands = plan.bands
-        _check_bands(bands, plan.columns)
+        _check_bands(bands, plan.columns); _check_epochs(images, plan.columns)
         K = o.detector.detection_oversampling; grid = oversample(frame, K)
         prods = _assembly(plan.products, images, bands, grid, plan.product_eltype)
         results = []; tiles = []

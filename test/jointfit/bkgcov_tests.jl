@@ -180,7 +180,7 @@ end
     F = nebula_field()
     R0 = fit_joint_multipass(F.imgs, F.frame)
     @test R0.background_covariance === nothing
-    @test propertynames(R0.catalog)[1:17] == (:source_id, :u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, :flux_A, :flux_B, :flux_err_A, :flux_err_B,
+    @test propertynames(R0.catalog)[1:20] == (:source_id, :u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, :ra_err, :dec_err, :radec_cov, :flux_A, :flux_B, :flux_err_A, :flux_err_B,
                                               :significance, :significance_A, :significance_B, :nimg, :pass_number)
     @test R0.catalog.source_id == 1:length(R0.catalog)
     o = JointLoopOptions(background_covariance = true)

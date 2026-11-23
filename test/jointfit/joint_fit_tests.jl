@@ -46,6 +46,27 @@ end
     @test all(isfinite, world_to_grid(g, 80.0, 20.5))                 # 89.5 deg away: still defined
 end
 
+@testset "sky errors: the TanGrid Jacobian and the covariance carried to the sky" begin
+    # finite differences of grid_to_world in (α cos δ, δ), degrees per pixel, at the tangent point, far from it, and near a pole
+    for (dec0, row, col) in ((-69.0, 60.0, 60.0), (-69.0, 2100.0, -1500.0), (20.0, -3000.0, 4000.0), (89.0, 1500.0, 2500.0))
+        g = TanGrid(80.0, dec0, 0.11, 120, 120)
+        Jm = J._sky_jacobian(g, row, col); h = 1e-3
+        function d(dr, dc)
+            (a1, d1) = grid_to_world(g, row - dr, col - dc); (a2, d2) = grid_to_world(g, row + dr, col + dc)
+            da = mod(a2 - a1 + 180, 360) - 180
+            return (da * cosd(grid_to_world(g, row, col)[2]), d2 - d1) ./ (2h)
+        end
+        fd = hcat(collect(d(h, 0)), collect(d(0, h)))
+        @test isapprox(Matrix(Jm), fd; rtol = 1e-6, atol = 1e-12)
+    end
+    # at the tangent point the frame is north up, east left: α cos δ falls with the column, δ rises with the row
+    g = TanGrid(80.0, -69.0, 0.11, 120, 120); s = 0.11 / 3600
+    @test isapprox(Matrix(J._sky_jacobian(g, g.cy, g.cx)), [0 -s; s 0]; atol = 1e-15)
+    ra_err, dec_err, c = J._sky_errors(g, g.cy, g.cx, 0.2, 0.1, 0.01)
+    @test ra_err ≈ 0.1s && dec_err ≈ 0.2s && c ≈ -0.01s^2
+    @test all(isnan, J._sky_errors(g, 10.0, 10.0, NaN, NaN, NaN))
+end
+
 @testset "PolyMap" begin
     frame = TanGrid(80.0, -69.0, 0.11, 200, 200)
     sky = affine_sky(frame, 25.0, [40.0, 60.0])
@@ -696,10 +717,14 @@ end
     @test hb[1].n_blend_rejected == 0 && all(x -> x.n_blend_rejected > 0, hb[2:end])
     # flat per-band columns in `bands` order; a Tables.jl table with one row per source
     # (then the default joint statistics: statistics.jl, and test/jointfit/statistics_tests.jl)
-    @test propertynames(c)[1:17] == (:source_id, :u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, :flux_A, :flux_B, :flux_err_A, :flux_err_B,
-                                     :significance, :significance_A, :significance_B, :nimg, :pass_number)
-    @test propertynames(c)[18:end] == (:chisq_A, :chisq_B, :npix_A, :npix_B, :crowding_A, :crowding_B, :flux_chi2_A, :flux_chi2_B, :shift_chi2,
+    @test propertynames(c)[1:20] == (:source_id, :u, :v, :ra, :dec, :u_err, :v_err, :uv_cov, :ra_err, :dec_err, :radec_cov, :flux_A, :flux_B,
+                                     :flux_err_A, :flux_err_B, :significance, :significance_A, :significance_B, :nimg, :pass_number)
+    @test propertynames(c)[21:end] == (:chisq_A, :chisq_B, :npix_A, :npix_B, :crowding_A, :crowding_B, :flux_chi2_A, :flux_chi2_B, :shift_chi2,
                                        :spread_model, :spread_model_err, :sharpness, :sharpness_err)
+    # the sky errors are the frame covariance carried through the frame's Jacobian, in degrees
+    sk = [J._sky_errors(frame, c.u[i], c.v[i], c.u_err[i], c.v_err[i], c.uv_cov[i]) for i in eachindex(c.u)]
+    @test c.ra_err == getindex.(sk, 1) && c.dec_err == getindex.(sk, 2) && c.radec_cov == getindex.(sk, 3)
+    @test all(i -> isapprox(c.dec_err[i], c.u_err[i] * frame.scale / 3600; rtol = 0.01), eachindex(c.u))   # nearly north up on this small frame
     @test c[1].flux_B == c.flux_B[1]
     @test all(in(1:length(h)), c.pass_number)
     # the blend gate's no-level fluxes are the seeds: where it rejects nothing (pass 1, empty model) the run is the

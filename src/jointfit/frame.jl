@@ -44,6 +44,27 @@ function grid_to_world(g::TanGrid, row, col)
     return (mod(g.ra0 + rad2deg(atan(ξ, d)), 360.0), rad2deg(atan(sδ0 + η * cδ0, hypot(ξ, d))))
 end
 
+# The local Jacobian (cos δ ∂α, ∂δ)/∂(row, col) of `grid_to_world` at `(row, col)`, in degrees per pixel (an angle on
+# the sky in α, Gaia's convention, not the derivative of the product α cos δ): the tangent-plane derivatives of the TAN
+# deprojection (ρ² = ξ² + d², and N² + ρ² = 1 + ξ² + η²) times the grid's scale.
+function _sky_jacobian(g::TanGrid, row, col)
+    s = g.scale / ARCSEC_PER_RAD
+    η = (row - g.cy) * s; ξ = -(col - g.cx) * s
+    sδ0, cδ0 = sincos(deg2rad(g.dec0))
+    d = cδ0 - η * sδ0; N = sδ0 + η * cδ0; ρ2 = ξ^2 + d^2; ρ = sqrt(ρ2); Q = 1 + ξ^2 + η^2
+    cδ = ρ / sqrt(Q)                                    # cos δ at the point
+    # ∂α/∂η = ξ sin δ0 / ρ², ∂α/∂ξ = d / ρ²; ∂δ/∂η = (ρ² cos δ0 + N d sin δ0) / (Q ρ), ∂δ/∂ξ = -N ξ / (Q ρ); ∂η/∂row = s, ∂ξ/∂col = -s
+    return rad2deg(s) * SMatrix{2, 2}(cδ * ξ * sδ0 / ρ2, (ρ2 * cδ0 + N * d * sδ0) / (Q * ρ), -cδ * d / ρ2, N * ξ / (Q * ρ))
+end
+
+# A frame position's covariance carried to the sky: `(ra_err, dec_err, radec_cov)` in degrees (and degrees²), with
+# `ra_err` cos δ times the error of α.  NaN in, NaN out.
+function _sky_errors(g::TanGrid, row, col, σu, σv, cuv)
+    J = _sky_jacobian(g, row, col)
+    C = J * SMatrix{2, 2}(σu^2, cuv, cuv, σv^2) * J'
+    return sqrt(C[1, 1]), sqrt(C[2, 2]), C[1, 2]
+end
+
 """
     oversample(g::TanGrid, K) -> TanGrid
 

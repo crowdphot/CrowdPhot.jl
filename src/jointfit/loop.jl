@@ -373,6 +373,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     o = options
     products = _check_run_args(o, products, coadd_options)
     request = _catalog_request(columns, o)
+    _check_epochs(images, request)
     t_setup = @elapsed begin
         sc = JointScene(images, frame; backend, T)
         _check_bands(sc.bands, request)
@@ -597,7 +598,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         σ = Float64.(marginal_errors(Σ)); uv_cov = Float64.(Σ[1, 2, :])
         nimg = Array(lin.nimg)
         if any(k -> _OPTIONAL_STATS[k].group !== :bkgcov, request)
-            q = _joint_statistics(_statistics_host(st, fp, request), sc, θh, request, o, st.offs)
+            q = _joint_statistics(_statistics_host(st, fp, request), sc, θh, request, o, st.offs; epochs = [im.epoch for im in st.images])
             merge!(stats, q.stats); forced = q.forced; t_statistics = q.t
         end
         fp === lin.fp || foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
@@ -605,9 +606,11 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
     end
     sb, joint = final_significance(θh, σ)
     radec = [grid_to_world(sc.frame, θh[1, s], θh[2, s]) for s in 1:N]
+    sky = [_sky_errors(sc.frame, θh[1, s], θh[2, s], σ[1, s], σ[2, s], uv_cov[s]) for s in 1:N]
     # one column per band and quantity, named by band symbol
     perband(q, M) = NamedTuple{Tuple(Symbol(q, :_, b) for b in sc.bands)}(Tuple(M[:, k] for k in 1:B))
-    core = merge((; source_id = Int32.(1:N), u = θh[1, :], v = θh[2, :], ra = first.(radec), dec = last.(radec), u_err = σ[1, :], v_err = σ[2, :], uv_cov),
+    core = merge((; source_id = Int32.(1:N), u = θh[1, :], v = θh[2, :], ra = first.(radec), dec = last.(radec), u_err = σ[1, :], v_err = σ[2, :], uv_cov,
+                  ra_err = getindex.(sky, 1), dec_err = getindex.(sky, 2), radec_cov = getindex.(sky, 3)),
                  perband(:flux, permutedims(θh[3:end, :])), perband(:flux_err, permutedims(σ[3:end, :])), (; significance = joint),
                  perband(:significance, sb), (; nimg, pass_number = born))
     :flux_forced in request && forced === nothing && (forced = _empty_forced())

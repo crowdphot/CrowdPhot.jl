@@ -21,6 +21,8 @@ const _OPTIONAL_STATS = (
     qfit_z = _stat(perband = true, group = :fit),
     # the position-consistency group: each band's position step against the shared one
     shift_chi2 = _stat(perband = false, default = true, group = :shift),
+    # the information-weighted mean of the images' epochs (JointImage's `epoch`), off by default: most callers set none
+    epoch = _stat(perband = false, T = Float64, group = :epoch),
     # spread_model, sharpness, the 3x3 core and the aperture moments: pooled over all images, and per band by name
     spread_model = _stat(perband = false, default = true, group = :spread, err = true),
     spread_model_b = _stat(perband = true, group = :spread, err = true, stem = :spread_model),
@@ -75,7 +77,8 @@ function _catalog_schema(bands, request)
     pb(q, T, empty) = [(; name = Symbol(q, :_, b), T, empty) for b in bands]
     col(name, T, empty) = [(; name, T, empty)]
     cols = vcat(col(:source_id, Int32, Int32(0)), col(:u, Float64, NaN), col(:v, Float64, NaN), col(:ra, Float64, NaN), col(:dec, Float64, NaN), col(:u_err, Float64, NaN),
-                col(:v_err, Float64, NaN), col(:uv_cov, Float64, NaN), pb(:flux, Float64, NaN), pb(:flux_err, Float64, NaN),
+                col(:v_err, Float64, NaN), col(:uv_cov, Float64, NaN), col(:ra_err, Float64, NaN), col(:dec_err, Float64, NaN),
+                col(:radec_cov, Float64, NaN), pb(:flux, Float64, NaN), pb(:flux_err, Float64, NaN),
                 col(:significance, Float64, NaN), pb(:significance, Float64, NaN), col(:nimg, Int32, Int32(0)), col(:pass_number, Int, 0))
     for k in request
         s = _OPTIONAL_STATS[k]; s.table && continue
@@ -95,6 +98,14 @@ function _check_bands(bands, request = ())
     names = [c.name for c in _catalog_schema(bands, request)]
     dup = unique(filter(n -> count(==(n), names) > 1, names))
     isempty(dup) || throw(ArgumentError("the bands $(join(bands, ", ")) give the catalog columns $(join(dup, ", ")) twice"))
+    return nothing
+end
+
+# The :epoch statistic weighs each image's epoch, so every image needs one.
+function _check_epochs(images, request)
+    :epoch in request || return nothing
+    none = findall(im -> isnan(im.epoch), images)
+    isempty(none) || throw(ArgumentError("columns :epoch needs every image's epoch (JointImage's `epoch`); images $(join(none, ", ")) have none"))
     return nothing
 end
 

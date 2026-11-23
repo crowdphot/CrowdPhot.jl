@@ -2,7 +2,7 @@ using CrowdPhot
 using CrowdPhot.Joint
 using CrowdPhot.PSF: CircularGaussianPRF
 using StableRNGs: StableRNG
-using Statistics: mean, std, median
+using Statistics: mean, std, median, quantile
 using Test
 
 const J = CrowdPhot.Joint
@@ -40,7 +40,7 @@ host(S, r) = (; d = S.sc.dev, w = S.sc.weight, r, model = S.model, rms = ones(le
 
 @testset "joint statistics: a source that is its PSF reads exactly its PSF-like values" begin
     S = stat_scene()
-    q = J._joint_statistics(host(S, zeros(length(S.model))), S.sc, S.θ, ALL, JointLoopOptions(), [Float64.(im.origin) for im in S.imgs0])
+    q = J._joint_statistics(host(S, zeros(length(S.model))), S.sc, S.θ, ALL, JointLoopOptions(), [Float64.(im.origin) for im in S.imgs0]; epochs = [0.0, 1, 2, 3])
     st = q.stats
     ok(x) = filter(isfinite, x)
     @test all(isapprox(1; atol = 1e-10), ok(st[:sharpness])) && all(isapprox(1; atol = 1e-10), ok(st[:sharpness_b]))
@@ -73,7 +73,7 @@ end
     acc = Dict(k => Float64[] for k in (:chisq, :flux_chi2, :shift_chi2, :sharp, :spread, :forced))
     for _ in 1:12
         r = randn(rng, length(S.model))
-        q = J._joint_statistics(host(S, r), S.sc, S.θ, ALL, JointLoopOptions(), [Float64.(im.origin) for im in S.imgs0])
+        q = J._joint_statistics(host(S, r), S.sc, S.θ, ALL, JointLoopOptions(), [Float64.(im.origin) for im in S.imgs0]; epochs = [0.0, 1, 2, 3])
         st = q.stats
         append!(acc[:chisq], filter(isfinite, st[:chisq])); append!(acc[:flux_chi2], filter(isfinite, st[:flux_chi2]))
         append!(acc[:shift_chi2], filter(isfinite, st[:shift_chi2]))
@@ -134,4 +134,50 @@ end
     # a region: the sources in it, the caller's image numbers
     G = fit_joint_region(imgs, (; rows = 40:110, cols = 40:110); frame = S.frame, columns = (:flux_forced,))
     check(G.catalog, G.forced, imgs)
+end
+
+@testset "the effective epoch: images weighted by the position information they give" begin
+    S = stat_scene(; N = 36)
+    rng = StableRNG(7)
+    m1 = reshape(S.model[(S.sc.offsets[1] + 1):S.sc.offsets[2]], size(S.imgs0[1].data))
+    # three copies of one image: the same information, so a source's epoch is the plain mean of theirs
+    base = S.imgs0[1]
+    imgs = [JointImage(m1 .+ randn(rng, size(m1)) .+ 5.0, base.weight, base.psf, base.to_sky; band = :A, epoch = t) for t in (10.0, 10.0, 40.0)]
+    R = fit_joint_multipass(imgs, S.frame; columns = (:epoch,))
+    @test hasproperty(R.catalog, :epoch) && eltype(R.catalog.epoch) == Float64
+    @test count(isfinite, R.catalog.epoch) >= 0.9 * length(R.catalog) && all(x -> isapprox(x, 20; atol = 1e-8), filter(isfinite, R.catalog.epoch))
+    # off by default; asked for with an image that has none, it throws before fitting
+    @test !hasproperty(fit_joint_multipass(imgs, S.frame).catalog, :epoch)
+    noep = [imgs[1], imgs[2], JointImage(imgs[3].data, imgs[3].weight, imgs[3].psf, imgs[3].to_sky; band = :A)]
+    @test_throws "columns :epoch needs every image's epoch (JointImage's `epoch`); images 3 have none" fit_joint_multipass(noep, S.frame; columns = (:epoch,))
+    @test_throws "`epoch` must be finite, or NaN when unknown" JointImage(m1, base.weight, base.psf, base.to_sky; band = :A, epoch = Inf)
+    # cutouts keep the epoch, so tiles and regions do; the tiled catalog carries the column
+    @test J.cutout(imgs[3], 1:20, 1:20).epoch == 40
+    T = fit_joint_tiled(imgs, S.frame; tile_size = 100, overlap = 25, columns = (:epoch,))
+    @test all(x -> isapprox(x, 20; atol = 1e-8), filter(isfinite, T.catalog.epoch))
+    # different images: the epoch lies between the extremes, nearer the images that pin the position best
+    q = J._joint_statistics(host(S, zeros(length(S.model))), S.sc, S.θ, (:epoch,), JointLoopOptions(), [Float64.(im.origin) for im in S.imgs0];
+                            epochs = [0.0, 1, 2, 3])
+    ep = filter(isfinite, q.stats[:epoch])
+    @test !isempty(ep) && all(x -> 0 <= x <= 3, ep)
+    # what the epoch means: sources moving steadily, imaged at different times in two bands, are fitted where they
+    # were at the epoch reported
+    rate = [0.012, -0.008]                                          # frame px per unit time, (u, v)
+    ts = (0.0, 10.0, 4.0, 7.0)
+    imv = map(1:4) do e
+        im = S.imgs0[e]; θe = copy(S.θ); θe[1, :] .+= rate[1] * ts[e]; θe[2, :] .+= rate[2] * ts[e]
+        sce = JointScene([im], S.frame); rte = J.RadiusTable(sce, [im.psf], [im.weight]; model_rad = 12, fit_rad = 3, model_rad_max = 12)
+        me = zeros(length(sce.data)); J.render!(me, sce, θe, J.footprint(sce, θe, rte))
+        JointImage(reshape(me, size(im.data)) .+ 1e-3 .* randn(rng, size(im.data)) .+ 5.0, im.weight, im.psf, im.to_sky; band = im.band,
+                   flux_scale = im.flux_scale, origin = im.origin, epoch = ts[e])
+    end
+    Rv = fit_joint_multipass(imv, S.frame; columns = (:epoch,))
+    cv = Rv.catalog; ok = isfinite.(cv.epoch)
+    du = [minimum(k -> hypot(cv.u[i] - S.θ[1, k] - rate[1] * cv.epoch[i], cv.v[i] - S.θ[2, k] - rate[2] * cv.epoch[i]), axes(S.θ, 2)) for i in findall(ok)]
+    d0 = [minimum(k -> hypot(cv.u[i] - S.θ[1, k], cv.v[i] - S.θ[2, k]), axes(S.θ, 2)) for i in findall(ok)]
+    m = du .< 0.5                                                   # the true sources (not a spurious detection)
+    @test count(m) >= 0.9 * size(S.θ, 2) && all(x -> 0 < x < 10, cv.epoch[ok][m])
+    @test median(du[m]) < 0.002 && quantile(du[m], 0.9) < 0.005 && median(d0[m]) > 0.05    # against 0.07 px at epoch 0
+    @test_throws "the :epoch statistic needs every image's epoch" J._joint_statistics(host(S, zeros(length(S.model))), S.sc, S.θ, (:epoch,), JointLoopOptions(),
+                                                                                       [Float64.(im.origin) for im in S.imgs0])
 end
