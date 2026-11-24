@@ -24,7 +24,8 @@ configuration are (`list` and `data_dir` themselves included). Blank lines are s
 is `#`, which makes it a comment; a `#` later in a line is part of the path, since a path may contain one. (In an
 [`exclude` file](@ref cli_register), which holds names, `#` starts a comment anywhere on a line.)
 
-An image's *name* is its file name without folders or final extension: `/data/r0102/image.asdf` is `image`. Every
+An image's *name* is its file name without folders, a compression suffix (`.gz` or `.fz`), or its final extension:
+`/data/r0102/image.asdf` is `image`, and so is `image.fits.gz`. Every
 output, record and plan refers to an image by its name, and `--image` takes it. Names must be unique within a run,
 ignoring case, so two paths whose file names differ only in folder, extension or case (`a/image.asdf` and
 `b/Image.fits`) are an error: a filesystem that ignores case (macOS's and Windows' defaults) would give them one output.
@@ -99,6 +100,10 @@ own data units and magnitudes are instrumental (see [Units](@ref cli)). Its opti
 table, the same for every image it reads, so those images' headers must hold the same information under the same
 keywords. Images whose headers differ (from different instruments, say) need homogenizing first, by copying their
 values into common keywords.
+
+FITS files may be compressed: tile-compressed (`.fits.fz`), or gzip-compressed with a name ending in `.fits.gz`,
+`.fit.gz` or `.fts.gz`. CFITSIO decompresses a gzip file whole on opening it, even to read only its header, so for
+large images tile compression is much the faster.
 
 Its options are of two kinds. A fact about the image (its band, time, gain, read noise or saturation level) is read
 from the image's header, and its option, named `*_key`, gives the header keyword; a keyword the header lacks is an
@@ -180,7 +185,7 @@ and its data value is set to 0 so it stays finite.
 Each loader is a module (`CrowdPhot.Roman`, `CrowdPhot.GenericFITS`, and later others) with the same three functions,
 which are not exported and are called qualified (`Roman.load_image`):
 
-- `recognizes(path)` (planned): whether the file is this loader's, from a cheap look at its content;
+- `recognizes(path)`: whether the file is this loader's, from a cheap look at its content;
 - `load_metadata(path; ...)`: the image's metadata, read without its pixels: its size and `to_sky` (its footprint), band,
   epoch, observer, and units, with `nothing` or `NaN` for what the file lacks;
 - `load_image(path; ...)`: the same metadata, read by the same code, and the image's pixels (below); a fact every fit
@@ -225,10 +230,10 @@ lacks is `NaN`, or no masking for the saturation level, and the stage that needs
 **Literal values** are not loader options. A Julia user who knows a value the file does not hold changes the result
 (`merge(img, (; band = "F606W"))`) or gives it to `JointImage`, which takes the band and epoch as values.
 
-**Choosing the loader.** `CrowdPhot.image_loader(path)` (planned) returns the loader for a file by its content, asking
+**Choosing the loader.** [`CrowdPhot.image_loader`](@ref)`(path)` returns the loader for a file by its content, asking
 each loader module's `recognizes` with the generic FITS loader last, as `[images].loader = "auto"` does; a file no
-loader recognizes is an error naming it. `CrowdPhot.load_image(path; loader = :auto, roman = (;), generic_fits = (;))`
-and `CrowdPhot.load_metadata(path; loader = :auto, generic_fits = (;))` (planned) call that loader's function, each
+loader recognizes is an error naming it. [`CrowdPhot.load_metadata`](@ref)`(path; loader = :auto, roman = (;),
+generic_fits = (;))` and `CrowdPhot.load_image` (planned, with the same arguments) call that loader's function, each
 loader's options given as its table. The command line's reading of an image is these functions with its tables.
 
 ## [PSF files](@id cli_psf_files)
