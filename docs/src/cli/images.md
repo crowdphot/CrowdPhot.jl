@@ -60,8 +60,14 @@ the parsing of the epoch in the load stage means that every stage that loads an 
 outputs for it. It is the time the per-image astrometric fit carries Gaia stars to, the time `register` moves matched
 detections from, and the time `photometry joint`'s `epoch` statistic averages.
 
-- Roman: halfway between the file's `meta.exposure.start_time` and `meta.exposure.end_time` (UTC).
+- Roman: halfway between the file's `meta.exposure.start_time` and `meta.exposure.end_time`.
 - Generic FITS: the header's keywords for it ([the generic FITS loader](@ref cli_generic_loader)).
+
+A file's times are in the time scale it states: for a FITS header its `TIMESYS` keyword (UTC when absent, as the FITS
+standard has it), for a Roman file the scale of its tagged times. The loader converts them to UTC: TAI by the leap
+seconds before the date (LeapSeconds.jl), TT by TAI = TT - 32.184 s, GPS by TAI = GPS + 19 s, TDB as TT (they differ by
+less than 2 ms), and TCG and TCB by the IAU's rate definitions to TT and TDB. Any other scale (UT1, or a local clock) is
+an error naming it.
 
 An image without one is an error only in a stage that needs it.
 
@@ -171,10 +177,21 @@ and its data value is set to 0 so it stays finite.
 
 ## [Loaders in Julia](@id cli_images_julia)
 
-Each loader is a function of one image's path, whose keyword arguments are its table's keys, so the command line
-passes its tables through and a Julia user gets the same images without a configuration file:
+Each loader is a module (`CrowdPhot.Roman`, `CrowdPhot.GenericFITS`, and later others) with the same three functions,
+which are not exported and are called qualified (`Roman.load_image`):
 
-- the Roman loader, [`CrowdPhot.Roman.load_l2`](@ref)`(path; ...)`, with the keys of `[images.roman]`;
+- `recognizes(path)` (planned): whether the file is this loader's, from a cheap look at its content;
+- `load_metadata(path; ...)`: the image's metadata, read without its pixels: its size and `to_sky` (its footprint), band,
+  epoch, observer, and units, with `nothing` or `NaN` for what the file lacks;
+- `load_image(path; ...)`: the same metadata, read by the same code, and the image's pixels (below); a fact every fit
+  needs that the file lacks is an error here, not in `load_metadata`.
+
+Their keyword arguments are the loader's table's keys, so the command line passes its tables through, after resolving
+what needs a service (for `[images.roman]`, `area = "crds"` and `crds_context` become the CRDS area file's path), and a
+Julia user gets the same images without a configuration file. A loader function may also take keywords the
+configuration does not expose (the Roman loader's `uniform_jumps`):
+
+- the Roman loader, [`CrowdPhot.Roman.load_image`](@ref)`(path; ...)`, with the keys of `[images.roman]`;
 - the generic FITS loader, `CrowdPhot.GenericFITS.load_image(path; ...)` (planned), with the keys of
   `[images.generic_fits]`, `errors` the `[images.generic_fits.errors]` table as a `NamedTuple`, and `background` the
   run's background options, which `source = "measured"` needs.
@@ -208,11 +225,11 @@ lacks is `NaN`, or no masking for the saturation level, and the stage that needs
 **Literal values** are not loader options. A Julia user who knows a value the file does not hold changes the result
 (`merge(img, (; band = "F606W"))`) or gives it to `JointImage`, which takes the band and epoch as values.
 
-**Choosing the loader.** `CrowdPhot.image_loader(path)` (planned) returns the loader for a file by its content
-(`:roman` or `:generic_fits`), as `[images].loader = "auto"` does. `CrowdPhot.load_image(path; loader = :auto,
-roman = (;), generic_fits = (;))` (planned) loads a file with its loader, each loader's options given as its table, and
-`CrowdPhot.image_footprint(path; loader = :auto, generic_fits = (;))` (planned) reads its footprint (its size and
-`to_sky`), as `query` and `plan` do. The command line's loading of an image is these functions with its tables.
+**Choosing the loader.** `CrowdPhot.image_loader(path)` (planned) returns the loader for a file by its content, asking
+each loader module's `recognizes` with the generic FITS loader last, as `[images].loader = "auto"` does; a file no
+loader recognizes is an error naming it. `CrowdPhot.load_image(path; loader = :auto, roman = (;), generic_fits = (;))`
+and `CrowdPhot.load_metadata(path; loader = :auto, generic_fits = (;))` (planned) call that loader's function, each
+loader's options given as its table. The command line's reading of an image is these functions with its tables.
 
 ## [PSF files](@id cli_psf_files)
 
