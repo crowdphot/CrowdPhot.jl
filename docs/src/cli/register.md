@@ -39,8 +39,8 @@ file's WCS.
 6. **Cross-identify.** Detections in different images closer than `crossmatch_rad` are linked as the same star, and links
    chain (friends of friends); a group holding two detections from one image is dropped. The reference is matched to each group's mean, by mutual nearest neighbor within
    `reference_match_rad`. A star needs two members: two images, or one image and a reference star. Each detection matched
-   to a Gaia star is then moved by that star's proper motion and parallax, from its exposure's time to the middle of
-   the exposures' times, so a Gaia star has one position however long the exposures span.
+   to a Gaia star is then moved by that star's proper motion and parallax, from its image's [epoch](@ref cli_images_epoch)
+   to the middle of the images' epochs, so a Gaia star has one position however long the exposures span.
 7. **Solve** for an increment to every image's polynomial, with each star's position eliminated (below).
 8. **Write** the outputs below.
 
@@ -104,7 +104,7 @@ the span, and the solve goes on. Stars matched to Gaia are corrected for their m
 moved is clipped or absorbed by the fitted floors. If unmatched foreground stars share a mean motion, it can remain as
 an offset between epochs.
 
-**Epochs.** The images are grouped into epochs by time: sorted by exposure time, a new epoch starts wherever two
+**Epochs.** The images are grouped into epochs by time: sorted by their middle times ([Epochs](@ref cli_images_epoch)), a new epoch starts wherever two
 consecutive exposures are more than 30 days apart. The 30 days are fixed, as in the warning above. With `epoch_check`
 and two or more epochs, each epoch is solved alone and compared with the solve over all of them (`epoch_x`, `epoch_y`
 in `images.parquet`): a large difference says that stars that moved, or sources whose centroids differ between the

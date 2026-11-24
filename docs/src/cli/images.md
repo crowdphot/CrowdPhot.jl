@@ -4,8 +4,12 @@
     Part of the command-line contract, being built to. Items marked **Open** are not decided.
 
 Every stage that reads pixels (`photometry image`, `photometry joint`) reads the run's images through the same
-loader with the same options, so they see the same data, weights and masks. The images and their loader are therefore
-run-wide settings, in the `[images]` table and its loader's subtable ([Configuration](@ref cli)).
+loaders with the same options, so they see the same data, weights and masks. The images and their loaders are
+therefore run-wide settings, in the `[images]` table and its loaders' subtables ([Configuration](@ref cli)).
+
+This page describes the command line's configuration: the keys are those of the run's TOML file, and a *loader* is
+the command line's reading of one kind of image according to them. Each loader is a Julia function whose keyword
+arguments are its table's keys ([Loaders in Julia](@ref cli_images_julia)).
 
 ## Images
 
@@ -29,16 +33,41 @@ A name made only of digits is also an error, since `--image` reads digits as an 
 run's own bookkeeping beside each output ([the rules](@ref cli)): one ending in `.running` or `.failed`, or in `.tmp-`
 or `.old-` and 8 letters or digits, case insensitive. No observatory names files that way.
 
-The loader is `[images].instrument`: `"roman"` (the default) or `"generic"`.
+**Choosing the loader.** The images of a run may be of different kinds, Roman L2 files and other FITS images
+mixed, and each is read by its own loader. `[images].loader` chooses how:
+
+- `"auto"` (the default): each file goes to its loader by its content. An ASDF file with Roman's tags goes to the
+  Roman loader. A FITS file goes to the FITS loaders, of which there is one so far, the generic one; loaders for
+  particular observatories (HST, DECam, ...) will be chosen among by the file's header and name. A file no loader
+  takes is an error naming it.
+- A loader's name (`"roman"`, `"generic_fits"`): every file goes to that loader, and one it cannot read is an error.
+
+Each loader's options are its own table (`[images.roman]`, `[images.generic_fits]`), which applies to the images
+that loader reads, so one run can hold images read by different loaders with different options. Images read by the
+same loader share its options.
 
 A stage that needs only where the images are on the sky (`query`, and `plan`) reads each image's *footprint*: its
-size and its WCS, without its pixels. Of the loader's options, only the generic loader's `science` decides it (the
+size and its WCS, without its pixels. Of the loaders' options, only the generic FITS loader's `science` decides it (the
 HDU whose header holds the WCS). The footprints are implemented, for both loaders
 ([`query`'s footprints](@ref cli_query_footprints)); the rest of each loader is not yet.
 
+## [Epochs](@id cli_images_epoch)
+
+Every image has an epoch, defined as the middle of its exposure; CrowdPhot uses the Modified Julian Date (MJD) in UTC.
+The file loaders parse appropriate epochs from input images when their metadata matches conventional standards. Centralizing
+the parsing of the epoch in the load stage means that every stage that loads an image gets the same epoch, and
+`photometry joint` needs no earlier stage's
+outputs for it. It is the time the per-image astrometric fit carries Gaia stars to, the time `register` moves matched
+detections from, and the time `photometry joint`'s `epoch` statistic averages.
+
+- Roman: halfway between the file's `meta.exposure.start_time` and `meta.exposure.end_time` (UTC).
+- Generic FITS: the header's keywords for it ([the generic FITS loader](@ref cli_generic_loader)).
+
+An image without one is an error only in a stage that needs it.
+
 ## [The Roman loader](@id cli_roman_loader)
 
-`instrument = "roman"` reads an L2 `_cal.asdf` file: data and errors times the pixel area map (`area`), weights `1 / err²`,
+The Roman loader reads an L2 `_cal.asdf` file: data and errors times the pixel area map (`area`), weights `1 / err²`,
 zero where the DQ flags a pixel, the file's GWCS, and the photometric calibration. Its options are the
 `[images.roman]` table:
 
@@ -57,22 +86,38 @@ real data. Each image's record names the choice, and with `"crds"` the map's fil
 The image's starting PSF (by default its CRDS ePSF) is chosen by the stage that fits it,
 `[photometry.image.psf]` ([`photometry image`](@ref cli_photometry_image)).
 
-## [The generic loader](@id cli_generic_loader)
+## [The generic FITS loader](@id cli_generic_loader)
 
-`instrument = "generic"` reads a FITS image without instrument-specific calibration: fluxes come out in the image's
-own data units and magnitudes are instrumental (see [Units](@ref cli)). Its options are the `[images.generic]`
-table. Wherever a value can come from the image's header, it is given either as a number or as the name of a header
-keyword (`gain = 2.0`, or `gain = "GAIN"`); a keyword the header lacks is an error naming it.
+The generic FITS loader reads a FITS image without instrument-specific calibration: fluxes come out in the image's
+own data units and magnitudes are instrumental (see [Units](@ref cli)). Its options are the `[images.generic_fits]`
+table, the same for every image it reads, so those images' headers must hold the same information under the same
+keywords. Images whose headers differ (from different instruments, say) need homogenizing first, by copying their
+values into common keywords.
+
+Its options are of two kinds. A fact about the image (its band, time, gain, read noise or saturation level) is read
+from the image's header, and its option, named `*_key`, gives the header keyword; a keyword the header lacks is an
+error naming it, raised only by a stage that needs the value. A choice the file cannot make (which HDU, the
+zeropoint of instrumental magnitudes, the masks, how errors are made) is given as a value.
 
 | Key or table | Default | Meaning |
 |:--|:--|:--|
 | `science` | the first HDU with an image | the HDU (name or number) holding the data; its header holds the WCS |
-| `band` | `"FILTER"` | the band: a name, or a header keyword |
+| `band_key` | `"FILTER"` | the keyword holding the band |
+| `time_key` | below | the keyword holding the middle of the exposure: an MJD (a number) or an ISO 8601 time (UTC) |
+| `start_time_key`, `exposure_time_key` | below | the keywords holding the exposure's start (as `time_key`) and length (s): the epoch is the start plus half the length |
+| `saturate_key` | none | the keyword holding the level at or above which a pixel is masked |
 | `zeropoint` | `0` | instrumental magnitudes ``m = \mathrm{zeropoint} - 2.5 \log_{10} f`` |
-| `time` | `"DATE-OBS"` | the exposure's start, in ISO 8601: a value, or a header keyword; read only when an astrometric fit needs the epoch |
-| `[images.generic.errors]` | required | how the per-pixel errors are made ([below](@ref cli_errors)) |
-| `saturate` | none | a level (number or keyword) at or above which a pixel is masked |
-| `bad_pixels` | none | a mask (HDU name or number, or a file): nonzero pixels are masked |
+| `bad_pixels` | none | a mask, nonzero pixels masked: an HDU (name or number), or a file (a path, which may contain `{name}` and `{band}`) |
+| `[images.generic_fits.errors]` | required | how the per-pixel errors are made ([below](@ref cli_errors)) |
+
+With none of the time keys set, the epoch ([Epochs](@ref cli_images_epoch)) is the header's `MJD-AVG`, else its
+`DATE-AVG` (the FITS standard's keywords for the middle of the exposure), else `DATE-OBS` plus half of `EXPTIME`.
+Setting `time_key` replaces that order with its keyword; setting `start_time_key` and `exposure_time_key` replaces it
+with the start plus half the length. Setting `time_key` and either of the other two is an error.
+
+A path in `bad_pixels` or an error `map` may contain `{name}`, replaced by each image's name, and `{band}`, by its
+band, so that each image can have its own file (`bad_pixels = "masks/{name}_bpm.fits"`); a path without them is the
+same file for every image, a detector's bad-pixel mask, say.
 
 The WCS is the science HDU's FITS WCS, so `pixel_origin = 1`. `flux_unit` is the header's `BUNIT` when it has one,
 else `"data"`. A generic image has no PSF of its own: its starting PSF is given to the stage that fits it,
@@ -80,12 +125,13 @@ else `"data"`. A generic image has no PSF of its own: its starting PSF is given 
 
 ### [Errors](@id cli_errors)
 
-The fit needs every pixel's error. The `[images.generic.errors]` table chooses how they are made, with `source` one
+The fit needs every pixel's error. The `[images.generic_fits.errors]` table chooses how they are made, with `source` one
 of three values; there is no default, and a missing source or keyword is an error. Errors are made once, when the
 image is loaded, and are fixed during the fit. They use the run-wide background options (`[loop.background]`), not
 a stage's override, so every stage that loads the image makes the same errors.
 
-- **`source = "map"`**: an error map, used as given. `map` names the HDU or file, and `type` what it holds: `"rms"`
+- **`source = "map"`**: an error map, used as given. `map` names the HDU (name or number) or the file (a path, as
+  `bad_pixels`'s), and `type` what it holds: `"rms"`
   (``\sigma``), `"variance"` (``\sigma^2``) or `"inverse_variance"` (``1/\sigma^2``), in the data's units. Relative
   weight maps (such as a drizzle `WHT`, proportional to exposure time) are not accepted: they need scaling to an
   absolute level first.
@@ -95,21 +141,21 @@ a stage's override, so every stage that loads the image makes the same errors.
   \sigma^2 = \sigma_\mathrm{bkg}^2 + \frac{\max(d - B, 0)}{g},
   ```
   with ``d`` the data, ``B`` and ``\sigma_\mathrm{bkg}`` the background level and its RMS (`Background2D`), and
-  ``g`` = `gain`, the effective gain: counts per data unit. For data in a rate
-  (counts per second), that is the detector gain times the exposure time; `gain` may be a list of numbers and
-  keywords which will be multiplied to get the final value (`gain = ["GAIN", "EXPTIME"]`).
+  ``g`` the effective gain, counts per data unit, from the header keyword `gain_key`. For data
+  in a rate (counts per second), that is the detector gain times the exposure time: `gain_key` may be a list of
+  keywords, whose values are multiplied (`gain_key = ["GAIN", "EXPTIME"]`).
   The Poisson term is the sources' own: ``d - B`` is the signal above the background, floored at 0 where noise
   takes a pixel below it, as SExtractor does. This works the same on data whose sky has been subtracted, since the
   sky's noise is in the measured ``\sigma_\mathrm{bkg}`` either way.
-  A gain read from the header must be positive, and so must a product of keywords; a header gain of 0 or less is
-  an error naming the keyword and its value. `gain = 0` drops the Poisson term, leaving background-only errors that
-  are too small for bright sources; it is accepted only as that literal value in the configuration, never as a
-  default or from a header.
+  The gain must be positive, and so must a product of keywords; a header gain of 0 or less is an error naming the
+  keyword and its value. `poisson = false` (default `true`) drops the Poisson term, and with it the gain, leaving
+  background-only errors that are too small for bright sources.
 - **`source = "detector"`**, as DOLPHOT: the variance from the pixel's own counts and the read noise.
   ```math
   \sigma^2 = \frac{\max(d, B)}{g} + \frac{r^2}{g^2},
   ```
-  with ``r`` = `read_noise` in electrons and ``g`` = `gain` as above (here it must be positive). The data must
+  with ``r`` the read noise in electrons, from the header keyword `read_noise_key`, and ``g``
+  the gain as above. The data must
   still contain the sky, in units where ``d / g`` is counts. The background level ``B`` only floors the Poisson
   term where noise pushes a pixel below it. Crowding cannot bias it, since nothing is measured from the pixels'
   scatter; it is wrong for data whose sky has been subtracted.
@@ -119,9 +165,54 @@ Both computed sources are `calc_total_error`, with ``\sigma_\mathrm{bkg}`` measu
 
 ### Masks
 
-A pixel is masked when its data or error is not finite, when it is at or above `saturate`, or when `bad_pixels` marks
-it. A masked pixel gets zero weight, which removes it from the fit, the detection and the background estimate alike,
+A pixel is masked when its data or error is not finite, when it is at or above the level of `saturate_key`, or when
+`bad_pixels` marks it. A masked pixel gets zero weight, which removes it from the fit, the detection and the background estimate alike,
 and its data value is set to 0 so it stays finite.
+
+## [Loaders in Julia](@id cli_images_julia)
+
+Each loader is a function of one image's path, whose keyword arguments are its table's keys, so the command line
+passes its tables through and a Julia user gets the same images without a configuration file:
+
+- the Roman loader, [`CrowdPhot.Roman.load_l2`](@ref)`(path; ...)`, with the keys of `[images.roman]`;
+- the generic FITS loader, `CrowdPhot.GenericFITS.load_image(path; ...)` (planned), with the keys of
+  `[images.generic_fits]`, `errors` the `[images.generic_fits.errors]` table as a `NamedTuple`, and `background` the
+  run's background options, which `source = "measured"` needs.
+
+A string option is always what its key says: a `*_key` is the name of a header keyword, and every other string is a
+value. Paths with `{name}` and `{band}` are resolved by the loader, which knows both.
+
+**What a loader returns.** Every loader returns the same resolved facts about the image, so a stage never needs to know
+which loader read it:
+
+| Field | Meaning |
+|:--|:--|
+| `name` | the image's name ([Images](@ref cli_images)) |
+| `data` | the image, 0 where `weight` is 0 |
+| `weight` | each pixel's inverse variance, 0 where the pixel is unusable (masked, or its data or error not finite, or its error not positive): what the fitters take |
+| `to_sky` | the map `(y, x) -> (ra, dec)` (1-based pixels, degrees) |
+| `band` | the band, a string |
+| `epoch` | the middle of the exposure, MJD (UTC) ([Epochs](@ref cli_images_epoch)); `NaN` when the file does not give it |
+| `observer` | the observatory's position for parallax (AU, ICRS axes), or `nothing` for Earth's center |
+| `flux_unit`, `mag_system`, `zeropoint` | the units ([Units](@ref cli)) |
+| `meta` | the file's own metadata (the ASDF `meta` tree, or the science HDU's header) |
+
+A loader may return more, documented with it: the Roman loader also returns its DQ selection (`dq`), the error and
+Poisson variance arrays, the detector, and the calibration to Jy.
+
+**Facts the file lacks.** A fact every fit needs (the band, and the gain or read noise where the errors need them) is
+an error when loading, naming the keyword and the file. An optional fact (the epoch, the saturation level) the file
+lacks is `NaN`, or no masking for the saturation level, and the stage that needs it raises the error. A `*_key` set to
+`nothing` reads nothing: the loader returns `nothing` for that fact, for a Julia user who supplies it.
+
+**Literal values** are not loader options. A Julia user who knows a value the file does not hold changes the result
+(`merge(img, (; band = "F606W"))`) or gives it to `JointImage`, which takes the band and epoch as values.
+
+**Choosing the loader.** `CrowdPhot.image_loader(path)` (planned) returns the loader for a file by its content
+(`:roman` or `:generic_fits`), as `[images].loader = "auto"` does. `CrowdPhot.load_image(path; loader = :auto,
+roman = (;), generic_fits = (;))` (planned) loads a file with its loader, each loader's options given as its table, and
+`CrowdPhot.image_footprint(path; loader = :auto, generic_fits = (;))` (planned) reads its footprint (its size and
+`to_sky`), as `query` and `plan` do. The command line's loading of an image is these functions with its tables.
 
 ## [PSF files](@id cli_psf_files)
 

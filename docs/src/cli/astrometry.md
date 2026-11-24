@@ -39,7 +39,11 @@ release of a survey is its own table, so a later one (`gaia_dr4`) can have its o
 | `ruwe_max` | `1.4` | the highest RUWE used |
 | `isolation` | `1.0` | arcsec: no other Gaia source closer |
 
-Gaia stars are carried to the exposure's epoch with their full covariance.
+Gaia stars are carried to the image's [epoch](@ref cli_images_epoch) with their full covariance: by their proper
+motion, and by their parallax as seen from the observatory. For Roman, the observatory's position is the file's
+ephemeris (`meta.ephemeris`); a file without one is taken to be 1.01 times Earth's distance from the Sun, near L2, with
+a warning. For a generic image it is Earth's center, which serves for any observatory on Earth or in low Earth orbit:
+where on Earth changes a star's parallax shift by less than 1e-4 of the parallax.
 
 ### [`[astrometry.reference.catalog]`](@id cli_reference_catalog) (planned)
 

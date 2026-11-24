@@ -97,7 +97,7 @@ precision = "float32"
 [images]                      # the run's images, read the same way by every stage
 list = "images.txt"
 data_dir = "data"
-instrument = "roman"
+loader = "auto"
 
 [images.roman]                # the loader's options
 dq_flags = ["DO_NOT_USE", "SATURATED"]
@@ -148,8 +148,8 @@ name (`list`), a key of the table that section describes.
 | `run_dir` | required: the run folder, the root of every output ([below](@ref cli_run_folder)) |
 | `backend` | required: where the fits run ([below](@ref cli_backend)). A stage may set its own |
 | `precision` | required: `"float32"` or `"float64"`, the floating-point type of the fits ([below](@ref cli_backend)). A stage may set its own |
-| `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `instrument`, the loader (`"roman"`, the default, or `"generic"`) ([Images and loaders](@ref cli_images)) |
-| `[images.roman]`, `[images.generic]` | the loader's options ([Roman](@ref cli_roman_loader), [generic](@ref cli_generic_loader)) |
+| `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `loader`, how each image's loader is chosen (`"auto"`, the default: by the file's content; or `"roman"` or `"generic_fits"` for every image) ([Images and loaders](@ref cli_images)) |
+| `[images.roman]`, `[images.generic_fits]` | each loader's options, for the images it reads ([Roman](@ref cli_roman_loader), [generic FITS](@ref cli_generic_loader)) |
 | `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
 | `[loop]`, `[fit]`, `[detector]` | the fitting options every fitting stage starts from |
 
@@ -382,13 +382,13 @@ on the plan's frame (`u`, `v`) and on the sky.
 
 ## Units
 
-The instrument's loader sets the units, and every record states them in three fields: `flux_unit`, `mag_system`
+Each image's loader sets its units, and every record states them in three fields: `flux_unit`, `mag_system`
 and `zeropoint`. Magnitudes are ``m = \mathrm{zeropoint} - 2.5 \log_{10} f``.
 
-- **Roman** (`instrument = "roman"`): from the photometric calibration given in the files we derive AB magnitudes and fluxes in nJy 
+- **Roman** (the Roman loader): from the photometric calibration given in the files we derive AB magnitudes and fluxes in nJy 
   (`flux_unit = "nJy"`, `mag_system = "AB"`, `zeropoint = 31.4`, since
   ``2.5 \log_{10}(3631 \times 10^9) = 31.4``).
-- **Other data** (`instrument = "generic"`): fluxes are in the images' own data units, such as counts/s
+- **Other data** (the generic FITS loader): fluxes are in the images' own data units, such as counts/s
   (`flux_unit` the file's `BUNIT` if it has one, else `"data"`), and magnitudes are instrumental
   (`mag_system = "instrumental"`), with `zeropoint` from the configuration, 0 by default.
 

@@ -79,7 +79,7 @@ isolation test then sees only the sources it kept.
 The options recorded and compared are `level`, `where` (when set), and `margin` or `area`. `concurrency` is not
 among them: it changes how fast the catalog comes, not the catalog. With the images' footprints as the area, the
 inputs compared are the images' names (as a set; a name is an image's identity in the run,
-[Images and loaders](@ref cli_images)) with `[images].instrument` and `[images.generic].science`, the settings that
+[Images and loaders](@ref cli_images)) with `[images].loader` and `[images.generic_fits].science`, the settings that
 decide which footprints are read. The images' contents are not read, since that would read every image's WCS on every
 invocation, a finished one included (about 0.24 s a Roman file). So the same names in another `data_dir`, or an image
 rewritten in place with another WCS, leave the query finished; to fetch again, delete `query/gaia_dr3/`.
@@ -229,7 +229,7 @@ detectors near the Galactic Center, with the 1′ margin, took 50 level-10 pixel
 ### [Footprints](@id cli_query_footprints)
 
 An image's footprint is its size and its WCS, read through the run's loader without the pixels: a Roman file's
-GWCS from its ASDF tree, a generic image's FITS WCS from the header of its science HDU (`[images.generic].science`,
+GWCS from its ASDF tree, a generic FITS image's FITS WCS from the header of its science HDU (`[images.generic_fits].science`,
 [Images and loaders](@ref cli_images)). The WCS's world axes must be right ascension and declination, in either
 order, in ICRS, or in FK5 at equinox J2000, which differs from ICRS by tens of milliarcseconds (a FITS header's
 frame as FITS's rules give it, defaults included: `RADESYS = 'FK5'` alone is J2000, and so is `EQUINOX = 2000`
