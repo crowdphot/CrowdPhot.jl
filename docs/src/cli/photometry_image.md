@@ -168,7 +168,7 @@ with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
 | `model` | none | an analytic profile to tabulate as an ePSF (below): `{profile = "CircularMoffatPSF", fwhm = 4.2, beta = 2.8}` |
 | `broaden` | `0` | a Gaussian convolved into the starting PSF: σ (native px), `[σy, σx]`, or a table of either by band (below) |
 | `oversampling`, `size`, `nodes` | | the ePSF `model` is tabulated on (below) |
-| `bootstrap` | `"none"` | planned: build a better start from the stars a first pass finds (below) |
+| `bootstrap` | `"empirical"` with `model`, else `"none"` | planned: build the start from the stars a first pass finds (below) |
 | `spectral_type` | `"G2V"` | Roman, CRDS ePSF: its spectral type |
 | `defocus` | `0` | Roman, CRDS ePSF: its defocus (waves; `0` is in focus) |
 | `ipc` | `true` | Roman, CRDS ePSF: with interpixel capacitance (`psf`), or without (`psf_noipc`) |
@@ -205,10 +205,11 @@ is an ePSF like one read from a file. Its only purpose is to be close enough to 
 pass to find good stars; PSF refinement then makes the PSF.
 
 - `oversampling` (default `4`): the ePSF's oversampling.
-- `size`: the half-width (native px) of the tabulated stamps, which are `2 size + 1` native pixels across. It is
-  also the default refinement window (`[photometry.image.psf_refine].window`), so the whole stamp is refined; as in
-  DAOPHOT, whose PSF RADIUS sets the extent of its empirical PSF, it should reach somewhat beyond the visible
-  extent of the brightest stars of interest.
+- `size` (default 4 times the model's FWHM, the larger of `y_fwhm` and `x_fwhm` for an elliptical one, rounded up): the
+  half-width (native px) of the tabulated stamps, which are `2 size + 1` native pixels across, and of the ePSF the
+  bootstrap builds, which carries the PSF's wings; as in DAOPHOT, whose PSF RADIUS sets the extent of its empirical
+  PSF, it should reach somewhat beyond the visible extent of the brightest stars of interest.  For a Moffat profile
+  with beta 3, 4 FWHM leaves 0.3% of the light outside.
 - `nodes` (default `[1, 1]`): the grid of ePSF nodes over the image, `[ny, nx]`, for a PSF that varies. The nodes
   are placed as STPSF places a grid's, evenly from the image's first pixel to its last in each direction, so a grid
   of CrowdPhot's looks like one of STPSF's; a single node sits at the image's center.
@@ -229,15 +230,36 @@ Broadening a PSF that a run has already refined (a `file` naming another run's `
 typically undesirable. Each image's σ is in its record, so changing `broaden` makes stale only the images whose σ it changes.
 In Julia, the same is [`CrowdPhot.PSF.broaden`](@ref)`(psf, σ)`, with `σ` a number or `(σy, σx)`.
 
-**`bootstrap`** (planned). `"empirical"`: the starting PSF serves only the first detection pass; from the stars it
-finds, the bright and isolated ones build an empirical ePSF (CrowdPhot.PSF's ePSF builder), which the fit and
-refinement then start from. `"none"`: the starting PSF goes straight into the fit and refinement.
+**`bootstrap`** (planned). `"empirical"`, the default with `model`: the starting PSF only finds the stars. The stage
+runs the joint fitter twice: first a single detection pass with the starting PSF and no refinement, whose catalog
+gives each source's S/N and its quality and shape statistics; from it the good, bright, isolated stars (S/N above
+100) build an empirical ePSF (CrowdPhot.PSF's ePSF builder, `fit_psf`, at the first pass's positions, without
+per-star backgrounds); then the stage's own fit, with its passes and refinement, starts from that ePSF. `"none"`,
+the default with `file` or a Roman CRDS ePSF: the starting PSF goes straight into the fit and refinement. With
+`model`, `"none"` uses the analytic profile itself as the PSF.
 
-**Open:** which `bootstrap` is the default, and whether a start far from the real PSF needs refinement settings of its
-own, are to be decided by testing on simulated images whose PSF is known. Refinement's prior scales each correction
-by the starting PSF itself (and `prior_floor` times its peak), so where the start is near zero (the wings of a too-narrow
-profile) refinement can barely add flux; an empirical bootstrap gives a start with the real wings, and the default
-prior may then serve.
+The builder needs enough bright stars on every sub-pixel phase of the ePSF's oversampling: its error is roughly
+20% / sqrt(stars per phase). With fewer than about 15 usable stars per phase (60 at oversampling 2, 240 at 4), the
+stage warns and advises a lower `oversampling`.
+
+Tested on simulated images whose PSF is known (a Moffat, FWHM 4 px, one image at a time; experiments/psf/bootstrap):
+refining an analytic start directly was unreliable (a Gaussian start converged in a crowded image and diverged in a
+sparse one, its missing wing light detected as spurious sources), while the bootstrap came within 1.2-3.5% of the true
+PSF (Σ|fitted - true| / Σ true) with unbiased fluxes, the same as the builder alone; refinement's default priors
+served (wider ones changed nothing), and its steps settled within 1-3 passes.
+
+**The refinement window** (`[photometry.image.psf_refine].window`) defaults to `fit_rad`, whatever the start: the
+built ePSF (half-width `size`) carries the wings, and refinement corrects it only within the window during the fit.
+Refinement keeps each sub-pixel phase's light within its window, so a start whose light within the window is wrong
+keeps that error; a bootstrapped start had it right (within 0.7%), and the `fit_rad` window gave unbiased fluxes
+(1.2-4% from the true PSF). A wider window improved the shape in the tests (crowded image: 2.8% to 1.2%), but on real
+crowded fields refining beyond `fit_rad` diverged over many passes, the fit seeing the wings only through the
+neighbors' subtraction; it remains an option.
+
+**Open:**
+- which statistics choose the bootstrap's stars beyond S/N and isolation (`crowding`, `sharpness`, `chisq` against
+  its locus, `npix`), to be tested on real images with galaxies, saturation and defects.
+- `oversampling`'s default: 2 suited the tests' few hundred bright stars (4 needs about four times as many).
 
 ### The per-image astrometric fit
 
