@@ -84,10 +84,10 @@ end
 # `precompile` directives above only cache method signatures the caller names.
 # A workload additionally caches every specialization the call actually reaches,
 # including ones inside other packages -- which is the point here: more than half
-# of `Roman.load_l2`'s first-call cost is inference and codegen inside ASDF.jl,
+# of `Roman.load_image`'s first-call cost is inference and codegen inside ASDF.jl,
 # and no `precompile` directive we could write reaches it.
 #
-# Measured on a 4088x4088 Roman L2: running `load_l2` once on a tiny synthetic
+# Measured on a 4088x4088 Roman L2: running `load_image` once on a tiny synthetic
 # file first drops a subsequent real load from 7.9 s of compilation to 0.6 s.
 # This moves that 7.9 s to package build time.
 #
@@ -143,7 +143,7 @@ end
                 "err" => nd(ones(Float16, 8, 8), "float16"),
                 "var_poisson" => nd(ones(Float16, 8, 8), "float16"),
                 "dq" => nd(zeros(UInt32, 8, 8), "uint32"))))
-            Roman.load_l2(l2; area = nothing)      # a synthetic file without a GWCS
+            Roman.load_image(l2; area = nothing)      # a synthetic file without a GWCS
             Roman.load_area(l2)
 
             ep = joinpath(dir, "epsf.asdf")

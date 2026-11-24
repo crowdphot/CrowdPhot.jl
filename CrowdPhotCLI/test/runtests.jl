@@ -8,7 +8,7 @@ using CrowdPhotCLI: CLIError, UsageError, Config, load_config, resolve_path, sub
 import CrowdPhot
 using CrowdPhot: write_catalog, read_catalog
 using CrowdPhot.Joint: JointLoopOptions
-using CrowdPhot.Sky: SkyArea, SkyPolygon, SkyCone, footprint_polygon, load_fits_footprint, healpix_pixel, sky_vector, TAPError, GAIA_DR3_COLUMNS
+using CrowdPhot.Sky: SkyArea, SkyPolygon, SkyCone, footprint_polygon, healpix_pixel, sky_vector, TAPError, GAIA_DR3_COLUMNS
 import FITSIO
 import Parquet2
 using Logging
@@ -644,7 +644,7 @@ end
         code, text = runq()
         @test code == 0 && occursin("query: 1 finished", text)
         # the catalog: every source within the margin of a footprint, sorted, in row groups of level-8 pixels
-        polys = [footprint_polygon(load_fits_footprint(joinpath(dir, "data", f))) for f in ("a.fits", "b.fits")]
+        polys = [footprint_polygon(CrowdPhot.GenericFITS.load_metadata(joinpath(dir, "data", f))) for f in ("a.fits", "b.fits")]
         area = SkyArea(polys; margin = 0.5 / 60)
         expected = sort(cat["source_id"][[(r, d) in area for (r, d) in zip(cat["ra"], cat["dec"])]])
         cols, meta = read_catalog(joinpath(out, "catalog.parquet"))

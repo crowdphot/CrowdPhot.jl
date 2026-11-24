@@ -1,5 +1,5 @@
 # An image's footprint: its size and its map from pixels to the sky, without its pixels.  The loaders read one
-# (`Roman.load_footprint`, `load_fits_footprint`); its outline on the sky is a polygon.
+# (`Roman.load_metadata`, `GenericFITS.load_metadata`); its outline on the sky is a polygon.
 
 """
     footprint_polygon(fp; n = 9) -> SkyPolygon
@@ -51,31 +51,3 @@ function sky_map(wcs, what::AbstractString)
         return (w[i], w[j])
     end
 end
-
-"""
-    load_fits_footprint(path; science = nothing) -> (; ny, nx, to_sky)
-
-The footprint of a FITS image: the size of its science HDU and the map of that HDU's FITS WCS, `to_sky(y, x) ->
-(ra, dec)` (1-based pixels, degrees), without reading its pixels.  `science` is the HDU (a 1-based number or an
-`EXTNAME`); by default, the first HDU holding a 2-dimensional image.
-"""
-function load_fits_footprint(path::AbstractString; science::Union{Nothing, Integer, AbstractString} = nothing)
-    FITSIO.FITS(path) do f
-        hdu = if science === nothing
-            i = findfirst(k -> _is_image(f[k]), 1:length(f))
-            i === nothing && throw(ArgumentError("$path has no HDU holding a 2-dimensional image"))
-            f[i]
-        elseif science isa Integer
-            1 <= science <= length(f) || throw(ArgumentError("$path has HDUs 1 to $(length(f)), not $science"))
-            f[science]
-        else
-            haskey(f, science) || throw(ArgumentError("$path has no HDU named $(repr(science))"))
-            f[science]
-        end
-        _is_image(hdu) || throw(ArgumentError("$path: HDU $(repr(something(science, 1))) holds no 2-dimensional image"))
-        nx, ny = size(hdu)                  # FITS axis 1 is the column
-        return (; ny, nx, to_sky = sky_map(GWCS.parse_fits_wcs(hdu), path))
-    end
-end
-
-_is_image(h) = h isa FITSIO.ImageHDU && ndims(h) == 2 && all(>(0), size(h))

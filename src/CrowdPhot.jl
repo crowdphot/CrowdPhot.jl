@@ -51,6 +51,7 @@ include("catalogs.jl")
 # Observatory-specific code is grouped by observatory to keep
 # specialized code organized within their respective observatory submodules.
 include("observatories/roman/Roman.jl")
+include("observatories/generic_fits/GenericFITS.jl")
 include("precompile.jl")
 
 end # module CrowdPhot

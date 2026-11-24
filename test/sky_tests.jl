@@ -105,12 +105,12 @@ tan_header(ny, nx, ra, dec; scale = 3e-5) = Dict{String, Any}("NAXIS" => 2, "NAX
             write(f, zeros(Float32, 40, 30); header = FITSIO.FITSHeader(collect(keys(h)), collect(values(h)), fill("", length(h))), name = "SCI")
         end
         for science in (nothing, 2, "SCI")
-            fp = load_fits_footprint(path; science)
+            fp = CrowdPhot.GenericFITS.load_metadata(path; science)
             @test (fp.ny, fp.nx) == (30, 40)
             @test all(fp.to_sky(15.5, 20.5) .≈ (268.5, -28.6))     # CRPIX, 1-based (y, x), is CRVAL
         end
-        @test_throws "no HDU named" load_fits_footprint(path; science = "ERR")
-        @test_throws "holds no 2-dimensional image" load_fits_footprint(path; science = 1)
+        @test_throws "no HDU named" CrowdPhot.GenericFITS.load_metadata(path; science = "ERR")
+        @test_throws "holds no 2-dimensional image" CrowdPhot.GenericFITS.load_metadata(path; science = 1)
         # the axes in either order; only ICRS (or FK5 at J2000) right ascension and declination
         swapped = merge(h, Dict("CTYPE1" => "DEC--TAN", "CTYPE2" => "RA---TAN", "CRVAL1" => -28.6, "CRVAL2" => 268.5, "CD1_1" => 0.0, "CD1_2" => 3e-5, "CD2_1" => -3e-5, "CD2_2" => 0.0))
         for (name, hdr, ok) in (("swapped", swapped, true), ("fk5", merge(h, Dict("RADESYS" => "FK5", "EQUINOX" => 2000.0)), true),
@@ -123,9 +123,9 @@ tan_header(ny, nx, ra, dec; scale = 3e-5) = Dict{String, Any}("NAXIS" => 2, "NAX
                 write(f, zeros(Float32, 40, 30); header = FITSIO.FITSHeader(collect(keys(hdr)), collect(values(hdr)), fill("", length(hdr))))
             end
             if ok
-                @test all(load_fits_footprint(q).to_sky(15.5, 20.5) .≈ (268.5, -28.6))
+                @test all(CrowdPhot.GenericFITS.load_metadata(q).to_sky(15.5, 20.5) .≈ (268.5, -28.6))
             else
-                @test_throws (name == "galactic" ? "not right ascension and declination" : "neither ICRS nor FK5") load_fits_footprint(q)
+                @test_throws (name == "galactic" ? "not right ascension and declination" : "neither ICRS nor FK5") CrowdPhot.GenericFITS.load_metadata(q)
             end
         end
         # Roman: the GWCS in the file's tree, here the same TAN written by GWCS.jl
@@ -133,8 +133,8 @@ tan_header(ny, nx, ra, dec; scale = 3e-5) = Dict{String, Any}("NAXIS" => 2, "NAX
         node = ASDF.load(joinpath(dir, "wcs.asdf"); extensions = true)["wcs"]
         nd(x, T) = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, x, reverse(collect(size(x))), T, nothing)
         ASDF.save(joinpath(dir, "l2.asdf"), OrderedDict("roman" => OrderedDict("meta" => OrderedDict("wcs" => node), "data" => nd(zeros(Float32, 40, 30), "float32"))))
-        fr = CrowdPhot.Roman.load_footprint(joinpath(dir, "l2.asdf"))
-        ff = load_fits_footprint(path)
+        fr = CrowdPhot.Roman.load_metadata(joinpath(dir, "l2.asdf"))
+        ff = CrowdPhot.GenericFITS.load_metadata(path)
         @test (fr.ny, fr.nx) == (30, 40)
         @test all(fr.to_sky(1.0, 1.0) .≈ ff.to_sky(1.0, 1.0)) && all(fr.to_sky(30.5, 40.5) .≈ ff.to_sky(30.5, 40.5))
         # the outline: n points per edge, the corners at the pixels' outer edges

@@ -12,7 +12,7 @@ and Gaia DR3 from a TAP service by ranges of `source_id`.
 using CrowdPhot
 using CrowdPhot.Sky
 
-fp = CrowdPhot.Roman.load_footprint("r0105402002001002001_0001_wfi02_f146_cal.asdf")
+fp = CrowdPhot.Roman.load_metadata("r0105402002001002001_0001_wfi02_f146_cal.asdf")
 area = SkyArea([footprint_polygon(fp)]; margin = 1 / 60)      # degrees
 gaia = query_gaia_dr3(area)
 gaia.columns.source_id, gaia.columns.ra, gaia.units["ra"]
@@ -35,12 +35,12 @@ sky_vector
 ## Footprints
 
 An image's footprint is its size and its map from pixels to the sky, `(; ny, nx, to_sky)`, with
-`to_sky(y, x) -> (ra, dec)` on 1-based pixels. [`CrowdPhot.Roman.load_footprint`](@ref) reads a Roman L2 file's,
-and [`load_fits_footprint`](@ref) a FITS image's.
+`to_sky(y, x) -> (ra, dec)` on 1-based pixels. A loader's `load_metadata` reads it with the rest of the
+image's metadata: [`CrowdPhot.Roman.load_metadata`](@ref) a Roman L2 file's, and
+[`CrowdPhot.GenericFITS.load_metadata`](@ref) a FITS image's.
 
 ```@docs
 footprint_polygon
-load_fits_footprint
 sky_map
 ```
 

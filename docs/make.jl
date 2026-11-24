@@ -69,6 +69,7 @@ makedocs(;
         ],
         "Observatories" => [
             "Roman" => "observatories/roman.md",
+            "Generic FITS" => "observatories/generic_fits.md",
         ],
         "Levenberg-Marquardt Fitter" => "lm_fitter.md",
         "Simulation" => "simulation.md",

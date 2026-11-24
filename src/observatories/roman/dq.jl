@@ -121,7 +121,7 @@ makes the cold rule flag its faintest parts.
 
 Returns `(; mask, n_err, n_cold, n_hot)`.  `mask::BitMatrix` is `true` where a rule fires, and never on
 pixels already carrying `flags`.  The counts are per rule; each pixel is counted under the first rule
-above that it fails.  [`load_l2`](@ref) applies this with `bad_pixels = true`.
+above that it fails.  [`load_image`](@ref) applies this with `bad_pixels = true`.
 """
 function bad_pixel_mask(data::AbstractMatrix{<:Real}, err::AbstractMatrix{<:Real}, dq::Union{Nothing, AbstractMatrix{UInt32}} = nothing;
                         flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), k_cold::Real = 10, k_hot::Real = 10, hot_exempt = (:SATURATED, :JUMP_DET))

@@ -17,13 +17,13 @@ without `cal_step.flux` is taken to be in DN/s.  Pair it with
 
 !!! warning
     This assumes the pixel area map has already been multiplied into the image, as
-    [`load_l2`](@ref) does by default.  Roman L2 data are in surface brightness units,
+    [`load_image`](@ref) does by default.  Roman L2 data are in surface brightness units,
     so a flux fitted to an uncorrected frame is not on the scale this factor assumes,
     and the magnitudes will be wrong by a position-dependent amount.  The map must be
     relative to `meta.photometry.pixel_area`.  A CRDS map as [`load_area`](@ref) reads it
     is relative to its own nominal area (`meta.photometry.pixelarea_steradians` of the
     map file), so multiplying it in by hand needs it rescaled by the ratio of the
-    two; `load_l2` does that.
+    two; `load_image` does that.
 
 # Examples
 ```jldoctest

@@ -29,7 +29,7 @@ function _roman_tree(af, path::AbstractString)
 end
 
 """
-    load_l2(fname; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip,
+    load_image(fname; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip,
             area = :wcs, scale_err = true) -> NamedTuple
 
 Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photometry.
@@ -68,6 +68,8 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photom
   the errors of `data`.
 
 # Returns
+Every field of [`load_metadata`](@ref), read by the same code (among them `ny`, `nx` and `wcs`, beside those below),
+and the pixels:
 - `data::Matrix{Float32}`: the science array (times the area map, unless `area = nothing`), 0 wherever `weight` is 0.
 - `dq::BitMatrix`: `true` where any of `dq_flags` is set or, with `bad_pixels`,
   where [`bad_pixel_mask`](@ref) fires, i.e. `true` means "bad", matching the
@@ -83,7 +85,7 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photom
 - `detector::Union{Nothing, String}`: the detector (`meta.instrument.detector`), such as `"WFI02"`.
 - `start_time::Union{Nothing, DateTime}`: the exposure's start (`meta.exposure.start_time`), to the millisecond.
 - `to_sky`: the map `(y, x) -> (ra, dec)` of the file's GWCS (1-based pixels, degrees), as in
-  [`load_footprint`](@ref); `nothing` for a file without one.
+  [`load_metadata`](@ref); `nothing` for a file without one.
 - `jy_per_unit::Union{Nothing, Float64}`: unless `area = nothing`, Jy per unit of `data` ([`jansky_per_flux_unit`](@ref));
   otherwise `nothing`, as that factor holds only for data multiplied by the area map.  Also `nothing` for a file
   without its photometric calibration (`meta.photometry` missing or null), whose fluxes stay in data units.
@@ -100,13 +102,13 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photom
     `permutedims`ed back on the way out.  Arrays are returned in CrowdPhot's
     `(y, x)` convention.
 """
-function load_l2(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels::Bool = false, ramp_weights::Symbol = :optimal,
+function load_image(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels::Bool = false, ramp_weights::Symbol = :optimal,
                  uniform_jumps::Symbol = :clip, area::Union{Nothing, AbstractString, AbstractMatrix{<:Real}, Symbol} = :wcs, scale_err::Bool = true)
     ramp_weights in (:optimal, :uniform) || throw(ArgumentError("ramp_weights must be :optimal or :uniform, got :$ramp_weights"))
     area isa Symbol && area !== :wcs && throw(ArgumentError("area must be nothing, a path, a matrix or :wcs, not :$area"))
     afr = _roman_tree(_load_asdf(fname), fname)
-    meta = afr["meta"]
-    wcs = haskey(meta, "wcs") ? GWCS.parse_wcs(meta["wcs"]) : nothing
+    md = _metadata(afr, fname)
+    meta, wcs = md.meta, md.wcs
     image_data = Matrix{Float32}(permutedims(afr["data"][]))
     dq_raw = Matrix{UInt32}(permutedims(afr["dq"][]))
     err = Matrix{Float32}(permutedims(afr["err"][]))
@@ -151,9 +153,13 @@ function load_l2(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :
     unusable = .!usable.(dq, image_data, err, weight)
     weight[unusable] .= 0
     image_data[unusable] .= 0              # an unusable pixel carries no information, and its value stays finite
-    to_sky = wcs === nothing ? nothing : sky_map(wcs, fname)
-    return (; data = image_data, dq, err, var_poisson, weight, meta, band = _meta_string(meta, "instrument", "optical_element"),
-            detector = _meta_string(meta, "instrument", "detector"), start_time = _start_time(meta, fname), to_sky, jy_per_unit, n_bad, n_uniform)
+    return merge(md, (; data = image_data, dq, err, var_poisson, weight, jy_per_unit, n_bad, n_uniform))   # the metadata, and the pixels
+end
+
+# The loader's name before the common loader API (`load_image` in every loader module).
+function load_l2(fname::AbstractString; kwargs...)
+    Base.depwarn("`Roman.load_l2` is deprecated; use `Roman.load_image`, the same function.", :load_l2)
+    return load_image(fname; kwargs...)
 end
 
 # The pixel area map from the GWCS: each pixel's solid angle (within its four corners) over the nominal pixel area the
@@ -245,17 +251,30 @@ function uniform_delta(data, dumo, dq_raw, err; jumps::Symbol = :clip, nsigma::R
 end
 
 """
-    load_footprint(fname) -> (; ny, nx, to_sky)
+    load_metadata(fname) -> NamedTuple
 
-The footprint of a Roman WFI Level 2 file: its image's size and the map of its GWCS, `to_sky(y, x) -> (ra, dec)`
-(1-based pixels, degrees), without reading its pixels.  The GWCS is used past its bounding box, so that the image's
-outer edges (half a pixel beyond the edge pixels' centers) map too.
+The metadata of a Roman WFI Level 2 file, without reading its pixels:
+
+- `ny`, `nx`: the image's size;
+- `to_sky`: the map of its GWCS, `to_sky(y, x) -> (ra, dec)` (1-based pixels, degrees), used past its bounding box so
+  that the image's outer edges (half a pixel beyond the edge pixels' centers) map too; `nothing` for a file without a
+  GWCS (a synthetic file, say), and `wcs` the GWCS itself;
+- `band`, `detector`, `start_time`, `meta`: as [`load_image`](@ref) returns them.
+
+[`load_image`](@ref) returns the same values, read by the same code.
 """
-function load_footprint(fname::AbstractString)
-    afr = _roman_tree(_load_asdf(fname), fname)
+function load_metadata(fname::AbstractString)
+    return _metadata(_roman_tree(_load_asdf(fname), fname), fname)
+end
+
+# The file's metadata from its `roman` tree, without its pixels: the one parser `load_metadata` and `load_image` share.
+function _metadata(afr, fname)
+    meta = afr["meta"]
     ny, nx = afr["data"].shape          # in Python's order: rows, then columns
-    to_sky = sky_map(GWCS.parse_wcs(afr["meta"]["wcs"]), fname)
-    return (; ny = Int(ny), nx = Int(nx), to_sky)
+    wcs = haskey(meta, "wcs") ? GWCS.parse_wcs(meta["wcs"]) : nothing
+    return (; ny = Int(ny), nx = Int(nx), wcs, to_sky = wcs === nothing ? nothing : sky_map(wcs, fname),
+            band = _meta_string(meta, "instrument", "optical_element"), detector = _meta_string(meta, "instrument", "detector"),
+            start_time = _start_time(meta, fname), meta)
 end
 
 """

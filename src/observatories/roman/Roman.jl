@@ -20,7 +20,7 @@ using ..CrowdPhot.PSF: ImagePSF, GriddedPSFModel
 using ..CrowdPhot.Joint: TanGrid, grid_to_world
 using ..CrowdPhot.Sky: sky_map
 
-export DQ_FLAGS, dq_mask_value, parse_dq_mask, load_l2, load_area, load_footprint, crds_gridded_epsf,
+export DQ_FLAGS, dq_mask_value, parse_dq_mask, load_l2, load_area, crds_gridded_epsf,
     jansky_per_flux_unit, ProjectionRegion, projection_regions, projection_region, region_to_world, skycells
 
 include("dq.jl")
@@ -28,5 +28,10 @@ include("io.jl")
 include("photom.jl")
 include("epsf.jl")
 include("skycells.jl")
+
+# The loader API every loader module provides, called qualified (`Roman.load_image`), so not exported.
+@static if VERSION >= v"1.11.0-DEV.469"
+    eval(Expr(:public, :load_image, :load_metadata))
+end
 
 end # module Roman

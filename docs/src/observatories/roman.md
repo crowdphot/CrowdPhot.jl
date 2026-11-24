@@ -9,15 +9,16 @@ Everything specific to the Nancy Grace Roman Space Telescope lives in the
 
 ## Reading Level 2 data
 
-[`load_l2`](@ref) reads a WFI Level 2 (calibrated rate) file and returns its
+[`load_image`](@ref) reads a WFI Level 2 (calibrated rate) file and returns its
 science array, error array, Poisson variance, a boolean bad-pixel mask
 built from the file's DQ array, and each pixel's weight, and it calibrates them
-for photometry with each pixel's area:
+for photometry with each pixel's area. (It was called `load_l2`, a name that still works, deprecated.) It is not
+exported: like every loader's `load_image` and `load_metadata`, it is called qualified, `Roman.load_image`.
 
 ```julia
 using CrowdPhot: Roman
 
-l2 = Roman.load_l2("r0000101001001001001_0001_wfi01_cal.asdf")
+l2 = Roman.load_image("r0000101001001001001_0001_wfi01_cal.asdf")
 l2.data          # Matrix{Float32}, in (y, x) order, times the pixel area map
 l2.dq            # BitMatrix, `true` where the pixel is flagged
 l2.weight        # Matrix{Float32}: 1 / err², 0 where the pixel is unusable
@@ -33,14 +34,14 @@ The pixel area map (`area`) is, by default, computed from the file's GWCS: each
 pixel's solid angle divided by the nominal pixel area `meta.photometry.pixel_area`,
 which the calibration multiplies back. It needs no reference file. It can instead be
 the path of the CRDS area reference file, or a matrix. A CRDS map is relative to a
-nominal pixel area of its own, so `load_l2` rescales it to the file's, and warns when
+nominal pixel area of its own, so `load_image` rescales it to the file's, and warns when
 the two differ by more than 1e-4. (They agree in real data. Some simulated files
 differ: one romanisim file was 1% apart from the older map paired with it.) On
 commissioning data the two routes agree to 0.034%, uniformly, and in shape to a few
 parts in a million. `data` and `err` are multiplied by the map (`err` only with
 `scale_err = true`, the default), and `jy_per_unit` converts the data to janskys.
 `area = nothing` returns the file's arrays as they are, without a calibration. `band`, `detector`, `start_time`
-(a `DateTime`) and `to_sky` (the GWCS, as in [`load_footprint`](@ref)) are read
+(a `DateTime`) and `to_sky` (the GWCS, as in [`load_metadata`](@ref)) are read
 from the file's `meta`, which is returned whole as well.
 
 Roman files are written in Python/C dimension order, and ASDF.jl reads arrays
@@ -53,7 +54,7 @@ straight through.
 
 Which flags count as unusable is the `dq_flags` keyword.
 See [Data quality flags](@ref roman_dq) below. With `bad_pixels = true`,
-`load_l2` also marks unusable pixels that the DQ array does not
+`load_image` also marks unusable pixels that the DQ array does not
 flag, with [`bad_pixel_mask`](@ref); this is mostly needed for `romanisim`
 simulations, whose DQ arrays may miss defective pixels.
 `ramp_weights = :uniform` returns the uniformly weighted ramp fit instead of
@@ -64,8 +65,8 @@ uniform value only where it is within a cosmic ray's worth of the optimal one
 of them).
 
 [`load_area`](@ref) reads a pixel area map (PAM) reference file the same way.
-[`load_footprint`](@ref) reads only an L2 file's image size and GWCS, its footprint on the sky
-([Sky areas and Gaia](@ref sky)), without the pixels.
+[`load_metadata`](@ref) reads an L2 file's metadata without its pixels: its image size and GWCS (its footprint on
+the sky, [Sky areas and Gaia](@ref sky)), band, detector, and start time, by the same code `load_image` uses.
 
 ## Calibrating fluxes to AB magnitudes
 
@@ -77,7 +78,7 @@ converts a flux to janskys:
 ```julia
 using CrowdPhot: Roman
 
-l2 = Roman.load_l2(path)                     # multiplies in the pixel areas; see the warning below
+l2 = Roman.load_image(path)                   # multiplies in the pixel areas; see the warning below
 
 res = fit_all_stars_simultaneous_multipass(l2.data, psf, fit_rad; inv_var = l2.weight)
 
@@ -96,7 +97,7 @@ documented under [Utilities](@ref). `abmag_err` takes the *uncalibrated* flux an
 its error, since the magnitude error depends only on their ratio.
 
 !!! warning
-    The pixel area map must be multiplied into the image, as `load_l2` does by
+    The pixel area map must be multiplied into the image, as `load_image` does by
     default (`jy_per_unit` is `nothing` with `area = nothing`). Roman L2 data are in surface
     brightness units, so a flux fitted to an uncorrected frame is not on the
     scale this factor assumes, and the magnitudes will be wrong by a
@@ -227,10 +228,10 @@ model = GriddedPSFModel(stamps, afr["meta"]["pixel_y"] .- 3, afr["meta"]["pixel_
 ## Public API
 
 ```@docs
-load_l2
+load_image
 uniform_delta
 load_area
-load_footprint
+load_metadata
 jansky_per_flux_unit
 DQ_FLAGS
 dq_mask_value

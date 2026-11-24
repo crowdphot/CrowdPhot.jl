@@ -13,7 +13,7 @@ using LinearAlgebra: cross, dot, norm
 using StaticArrays: SVector
 using XML: FlatNode, eachelement, tag, string_value
 
-export SkyPolygon, SkyCone, SkyArea, healpix_cover, footprint_polygon, load_fits_footprint, query_gaia_dr3
+export SkyPolygon, SkyCone, SkyArea, healpix_cover, footprint_polygon, query_gaia_dr3
 
 include("healpix.jl")
 include("regions.jl")

@@ -102,12 +102,14 @@ end
 
 function image_footprint(loader, im::ImageEntry)
     isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
-    try
-        return loader.instrument == "roman" ? CrowdPhot.Roman.load_footprint(im.path) : load_fits_footprint(im.path; loader.science)
+    md = try
+        loader.instrument == "roman" ? CrowdPhot.Roman.load_metadata(im.path) : CrowdPhot.GenericFITS.load_metadata(im.path; loader.science)
     catch err
         err isa InterruptException && rethrow()
         cli_error("image $(im.name) ($(im.path)): its footprint can't be read: $(sprint(showerror, err))")
     end
+    md.to_sky === nothing && cli_error("image $(im.name) ($(im.path)): its footprint can't be read: the file has no WCS")
+    return md
 end
 
 """
