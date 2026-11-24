@@ -101,7 +101,7 @@ The image's starting PSF (by default its CRDS ePSF) is chosen by the stage that 
 The generic FITS loader reads a FITS image without instrument-specific calibration: fluxes come out in the image's
 own data units and magnitudes are instrumental (see [Units](@ref cli)). Its options are the `[images.generic_fits]`
 table, the same for every image it reads, so those images' headers must hold the same information under the same
-keywords. Images whose headers differ (from different instruments, say) need homogenizing first, by copying their
+keywords. Images whose headers differ (from different instruments, for example) need homogenizing first, by copying their
 values into common keywords.
 
 FITS files may be compressed: tile-compressed (`.fits.fz`), or gzip-compressed with a name ending in `.fits.gz`,
@@ -127,11 +127,15 @@ zeropoint of instrumental magnitudes, the masks, how errors are made) is given a
 With none of the time keys set, the epoch ([Epochs](@ref cli_images_epoch)) is the header's `MJD-AVG`, else its
 `DATE-AVG` (the FITS standard's keywords for the middle of the exposure), else `DATE-OBS` plus half of `EXPTIME`.
 Setting `time_key` replaces that order with its keyword; setting `start_time_key` and `exposure_time_key` replaces it
-with the start plus half the length. Setting `time_key` and either of the other two is an error.
+with the start plus half the length. Setting `time_key` and either of the other two is an error. A keyword you set
+whose value cannot be read is an error in `load_image`; of the standard keywords, one that cannot be read (a
+`DATE-OBS` holding a date without a time, as older files do) is passed over.
 
-A path in `bad_pixels` or an error `map` may contain `{name}`, replaced by each image's name, and `{band}`, by its
-band, so that each image can have its own file (`bad_pixels = "masks/{name}_bpm.fits"`); a path without them is the
-same file for every image, a detector's bad-pixel mask, say.
+A name in `bad_pixels` or an error `map` is an HDU of the image's file when the file has an HDU of that name
+(`EXTNAME`, ignoring case), and otherwise a file, whose first 2-dimensional image is read. A path may contain `{name}`,
+replaced by each image's name, and `{band}`, by its band, so that each image can have its own file
+(`bad_pixels = "masks/{name}_bpm.fits"`); a path without them is the same file for every image, a detector's
+bad-pixel mask, for example.
 
 The WCS is the science HDU's FITS WCS, so `pixel_origin = 1`. `flux_unit` is the header's `BUNIT` when it has one,
 else `"data"`. A generic image has no PSF of its own: its starting PSF is given to the stage that fits it,
@@ -179,7 +183,8 @@ Both computed sources are `calc_total_error`, with ``\sigma_\mathrm{bkg}`` measu
 
 ### Masks
 
-A pixel is masked when its data or error is not finite, when it is at or above the level of `saturate_key`, or when
+A pixel is masked when its data or error is not finite (an integer image's `BLANK` pixels, which are undefined, among
+them), when it is at or above the level of `saturate_key`, or when
 `bad_pixels` marks it. A masked pixel gets zero weight, which removes it from the fit, the detection and the background estimate alike,
 and its data value is set to 0 so it stays finite.
 
@@ -200,7 +205,7 @@ Julia user gets the same images without a configuration file. A loader function 
 configuration does not expose (the Roman loader's `uniform_jumps`):
 
 - the Roman loader, [`CrowdPhot.Roman.load_image`](@ref)`(path; ...)`, with the keys of `[images.roman]`;
-- the generic FITS loader, `CrowdPhot.GenericFITS.load_image(path; ...)` (planned), with the keys of
+- the generic FITS loader, [`CrowdPhot.GenericFITS.load_image`](@ref)`(path; ...)`, with the keys of
   `[images.generic_fits]`, `errors` the `[images.generic_fits.errors]` table as a `NamedTuple`, and `background` the
   run's background options, which `source = "measured"` needs.
 
@@ -237,7 +242,7 @@ lacks is `NaN`, or no masking for the saturation level, and the stage that needs
 **Choosing the loader.** [`CrowdPhot.image_loader`](@ref)`(path)` returns the loader for a file by its content, asking
 each loader module's `recognizes` with the generic FITS loader last, as `[images].loader = "auto"` does; a file no
 loader recognizes is an error naming it. [`CrowdPhot.load_metadata`](@ref)`(path; loader = :auto, roman = (;),
-generic_fits = (;))` and `CrowdPhot.load_image` (planned, with the same arguments) call that loader's function, each
+generic_fits = (;))` and [`CrowdPhot.load_image`](@ref) (with the same arguments) call that loader's function, each
 loader's options given as its table. The command line's reading of an image is these functions with its tables.
 
 ## [PSF files](@id cli_psf_files)

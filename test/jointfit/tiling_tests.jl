@@ -506,8 +506,7 @@ end
         @test J._options_from(J._BKG_KWS, (; sigma = 3, filter_size = [3, 3]), "k."; strict = true) === (; filter_size = (3, 3), sigma = 3.0)
         @test J._options_from(J._BKG_KWS, (; sigma = (2, 5)), "k."; strict = true) === (; sigma = (2.0, 5.0))
         @test_throws "option k.sigma: (1, 2, 3) is not a" J._options_from(J._BKG_KWS, (; sigma = (1, 2, 3)), "k."; strict = true)
-        @test_throws "unknown option options.background.bkg_kws.mask" plan_tiles(fps, f.frame; overlap = 80,
-                                                                                 options = JointLoopOptions(background = (; bkg_kws = (; mask = trues(2, 2)))))
+        @test_throws "unsupported background bkg_kws keyword(s) mask" JointLoopOptions(background = (; bkg_kws = (; mask = trues(2, 2))))
         # another module's estimator, or a function, is kept in memory (only write_plan refuses it)
         @test plan_tiles(fps, f.frame; overlap = 80, options = JointLoopOptions(background = (; bkg_estimator = NotOursBackground()))).options.background.bkg_estimator === NotOursBackground()
         pf = plan_tiles(fps, f.frame; overlap = 80, options = JointLoopOptions(background = (; bkg_estimator = median, bkg_rms_estimator = std)))

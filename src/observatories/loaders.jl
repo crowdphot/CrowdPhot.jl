@@ -33,8 +33,8 @@ load_metadata(path::AbstractString; loader::Symbol = :auto, roman = (;), generic
 """
     load_image(path; loader = :auto, roman = (;), generic_fits = (;)) -> NamedTuple
 
-The image: its metadata and its pixels, from its loader's `load_image` (`Roman.load_image`), the loader chosen and
-given its options as by [`load_metadata`](@ref).  The generic FITS loader's `load_image` is not written yet.
+The image: its metadata and its pixels, from its loader's `load_image` (`Roman.load_image`, `GenericFITS.load_image`),
+the loader chosen and given its options as by [`load_metadata`](@ref).
 """
 load_image(path::AbstractString; loader::Symbol = :auto, roman = (;), generic_fits = (;)) =
     _call_loader(:load_image, path, loader, (; roman, generic_fits))
@@ -43,7 +43,5 @@ load_image(path::AbstractString; loader::Symbol = :auto, roman = (;), generic_fi
 function _call_loader(f::Symbol, path, loader, options)
     name = loader === :auto ? image_loader(path) : loader
     haskey(LOADERS, name) || throw(ArgumentError("loader must be :auto or one of $(join(repr.(keys(LOADERS)), ", ")), not $(repr(loader))"))
-    m = LOADERS[name]
-    isdefined(m, f) || throw(ArgumentError("$path: the $name loader has no $f yet"))    # shortcut: until GenericFITS.load_image exists
-    return getfield(m, f)(path; options[name]...)
+    return getfield(LOADERS[name], f)(path; options[name]...)
 end

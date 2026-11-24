@@ -6,6 +6,7 @@ authors = ["Chris Garling <chris.t.garling@gmail.com> and contributors"]
 [deps]
 Adapt = "79e6a3ab-5dfb-504d-930d-738a2a938a0e"
 ASDF = "686f71d1-807d-59a4-a860-28280ea06d7b"
+CFITSIO = "3b1b4be9-1499-4b22-8d78-7db3344d1961"
 Atomix = "a9b6321e-bd34-4604-b9c9-b65b8de01458"
 ConstructionBase = "187b0558-2788-49d3-abe0-74a17ed4e7c9"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
@@ -46,6 +47,7 @@ CrowdPhotParquet2Ext = ["Parquet2", "Tables"]
 [compat]
 Adapt = "4"
 ASDF = "2.0.2"
+CFITSIO = "1.6.1"
 Atomix = "1.2"
 ConstructionBase = "1.1"
 Dates = "1"

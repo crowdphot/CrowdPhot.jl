@@ -18,7 +18,7 @@ module documents its own version of the functions. A summary of what these funct
   [`GenericFITS.load_metadata`](@ref CrowdPhot.GenericFITS.load_metadata)).
 - `load_image(path; ...) -> NamedTuple`: every field of `load_metadata`, read by the same code, and the
   pixels: `data`, and `weight`, each pixel's inverse variance, 0 where the pixel is unusable
-  ([`Roman.load_image`](@ref CrowdPhot.Roman.load_image); planned for the generic FITS loader).
+  ([`Roman.load_image`](@ref CrowdPhot.Roman.load_image), [`GenericFITS.load_image`](@ref CrowdPhot.GenericFITS.load_image)).
 
 Their keyword arguments are the loader's options, the keys of its table in the command line's configuration
 ([Images and loaders](@ref cli_images)). The functions below choose a file's loader by its content, as the

@@ -817,10 +817,15 @@ end
     o = JointLoopOptions(max_iter = 1, background = (; bkg_estimator = CrowdPhot.Background.BiweightLocationBackground()))
     @test_logs (:info, r"falls back to the host Background2D: bkg_estimator") fit_joint_multipass(imgs, s.frame; options = o)
     @test_logs fit_joint_multipass(imgs, s.frame; options = JointLoopOptions(max_iter = 1, device_background = false))
-    # single-image keywords the joint loop does not support, and typos, throw
+    # single-image keywords the joint loop does not support, and typos, throw when the options are made
     for kw in ((; bkg_coarse_passes = 1), (; bkg_rms_box_size = 40), (; bkg_box = 30))
-        @test_throws "unsupported joint background keyword(s) $(only(keys(kw)))" fit_joint_multipass(imgs, s.frame; options = JointLoopOptions(background = kw))
+        @test_throws "unsupported joint background keyword(s) $(only(keys(kw)))" JointLoopOptions(background = kw)
     end
+    # and in bkg_kws, the estimator's settings only: a mask would replace the loop's own for every image
+    for k in (:mask, :coverage_mask, :estimator, :mesh)
+        @test_throws "unsupported background bkg_kws keyword(s) $k" JointLoopOptions(background = (; bkg_kws = NamedTuple{(k,)}((nothing,))))
+    end
+    @test JointLoopOptions(background = (; bkg_kws = (; sigma = 2.5, filter_size = (5, 5)))).background.bkg_kws.sigma == 2.5
 end
 
 @testset "JointScene masks non-finite data and weights" begin

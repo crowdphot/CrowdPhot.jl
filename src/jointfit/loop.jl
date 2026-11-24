@@ -55,8 +55,9 @@
 - `fit = JointFitOptions()`, `error_neighbors = 8`
 - `background`: the background keywords `bkg_box_size = 20` (native pixels of each image, or `(ny, nx)`; one
   mesh for the level and RMS maps, in every pass), `bkg_estimator = SExtractorBackground()`,
-  `bkg_rms_estimator = MADStdRMS()`, `bkg_kws = (;)` (passed to the background estimator,
-  e.g. `sigma`, `filter_size` in mesh boxes); any other key throws.  Pixels with zero fit weight are masked
+  `bkg_rms_estimator = MADStdRMS()`, `bkg_kws = (;)` (the background estimator's settings, any of `fill_value`,
+  `filter_size` in mesh boxes, `exclude_percentile`, `sigma` and `maxiters`); any other key, in `background` or in
+  `bkg_kws`, throws when the options are made.  Pixels with zero fit weight are masked.
 - `device_background = true`: estimate the background on the backend ([`background2d!`]);
   boxes over $MAX_BOX_PIXELS pixels and the biweight estimators use the host `Background2D`
 - `psf_refine = nothing`: a [`PSFRefineOptions`](@ref) refines the PSFs after the fit and prune
@@ -100,20 +101,32 @@ Base.@kwdef struct JointLoopOptions
     psf_refine::Union{Nothing, PSFRefineOptions} = nothing
     background_covariance::Bool = false
     background_covariance_tol::Float64 = 0.01
+    # the background options are checked when the options are made (`_background_settings`, which also resolves them)
+    function JointLoopOptions(args...)
+        o = new(args...)
+        _background_settings(o.background)
+        return o
+    end
 end
 
-# The `background` keywords and the types a plan reads them as.  `bkg_kws` lists the keywords of `Background2D`
-# and `background2d!` a plan can hold: an ordinary fit passes any through (a `mask`, say), but a tiled one only
-# these, as a plan file must (the per-image arrays wouldn't fit the cutouts anyway).
+# The `background` keywords and the types a plan reads them as.  `bkg_kws` lists the settings of `Background2D` and
+# `background2d!` every fit takes: their other keywords are the loop's own (`mask`, `coverage_mask`, which a shared
+# `bkg_kws` would replace for every image, `estimator` and `rms_estimator`, which `bkg_estimator` and
+# `bkg_rms_estimator` set) or internal (`mesh`).
 const _BKG_KWS = (; fill_value = Float64, filter_size = Union{Int, NTuple{2, Int}}, exclude_percentile = Float64,
                    sigma = Union{Nothing, Float64, NTuple{2, Float64}}, maxiters = Int)
 const _BACKGROUND_OPTIONS = (; bkg_box_size = Union{Int, NTuple{2, Int}}, bkg_estimator = CrowdPhot.Background.AbstractBackgroundEstimator,
                               bkg_rms_estimator = CrowdPhot.Background.AbstractBackgroundRMSEstimator, bkg_kws = _BKG_KWS)
 
-# The resolved background keywords, with the single-image loop's defaults.
+# The resolved background keywords, with the single-image loop's defaults; the one check of them, wherever they are
+# given (`JointLoopOptions`, and the generic FITS loader's `background`).
 function _background_settings(kw::NamedTuple)
     bad = setdiff(keys(kw), keys(_BACKGROUND_OPTIONS))
     isempty(bad) || throw(ArgumentError("unsupported joint background keyword(s) $(join(bad, ", ")); accepted: $(join(keys(_BACKGROUND_OPTIONS), ", "))"))
+    bk = get(kw, :bkg_kws, (;))
+    bk isa NamedTuple || throw(ArgumentError("background bkg_kws must be a NamedTuple, not $(typeof(bk))"))
+    badk = setdiff(keys(bk), keys(_BKG_KWS))
+    isempty(badk) || throw(ArgumentError("unsupported background bkg_kws keyword(s) $(join(badk, ", ")); accepted: $(join(keys(_BKG_KWS), ", "))"))
     return (; box = get(kw, :bkg_box_size, 20), estimator = get(kw, :bkg_estimator, CrowdPhot.SExtractorBackground()),
               rms_estimator = get(kw, :bkg_rms_estimator, CrowdPhot.MADStdRMS()), kws = get(kw, :bkg_kws, (;)))
 end

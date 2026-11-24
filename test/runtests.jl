@@ -17,6 +17,7 @@ import CrowdPhot
 @safetestset "PSF autocorrelation" include("psf/autocorrelation_tests.jl")
 @safetestset "Loaders: names and times" include("observatories/common_tests.jl")
 @safetestset "Roman" include("observatories/roman_tests.jl")
+@safetestset "Generic FITS loader" include("observatories/generic_fits_tests.jl")
 @safetestset "Roman skycells" include("observatories/skycells_tests.jl")
 @safetestset "Sky areas, HEALPix and Gaia" include("sky_tests.jl")
 @safetestset "Catalog files" include("catalogs_tests.jl")
