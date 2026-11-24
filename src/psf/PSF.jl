@@ -1,7 +1,7 @@
 module PSF
 
 import ..CrowdPhot: AbstractLMDamping, AbstractScaleEstimator, AbstractCovarianceEstimator, LMResult, MarquardtDamping, MADScale, FixedScale, MScale, estimate_scale, TukeyLoss, weight, KnownWeightsCovarianceEstimator, ReweightedCovarianceEstimator, LMProblem, lm_irls
-using ..CrowdPhot: sigma_clip, sigma_clip!, besselj0, besselj1, _clamp_inds
+using ..CrowdPhot: sigma_clip, sigma_clip!, besselj0, besselj1, _clamp_inds, CircularAperture, ExactOverlap, aperture_weight, clipped_axes
 import ConstructionBase
 import LossFunctions
 import LoopVectorization as LV

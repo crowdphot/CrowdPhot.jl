@@ -313,3 +313,20 @@ end
     @test gb.grid_y == g.grid_y && gb.grid_x == g.grid_x && (gb.y, gb.x, gb.flux, gb.bkg) == (g.y, g.x, g.flux, g.bkg)
     @test broaden(g, 0) === g
 end
+
+@testset "ePSF builder: initial star flux" begin
+    extract_stars = CrowdPhot.PSF.extract_stars
+    img = zeros(21, 21); img[11, 11] = 100.0
+    # an explicit 7 x 7 cutout: pixels outside it never enter, whatever the aperture's radius
+    s1 = only(extract_stars(img, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 10.0))
+    img2 = copy(img); img2[1:7, :] .= 50.0; img2[15:21, :] .= 50.0
+    s2 = only(extract_stars(img2, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 10.0))
+    @test s1.flux == s2.flux == 100.0
+    # negative pixels are summed, not clipped at zero (which adds the noise's positive half over the aperture)
+    img3 = zeros(21, 21); img3[11, 11] = 100.0; img3[10, 11] = -30.0
+    @test only(extract_stars(img3, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0)).flux ≈ 70.0
+    # a non-positive sum falls back to the peak of the finite pixels; a NaN pixel does not make the flux NaN
+    img4 = zeros(21, 21); img4[10:12, 10:12] .= -2.0; img4[9, 9] = NaN
+    s4 = only(extract_stars(img4, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0))
+    @test isfinite(s4.flux) && s4.flux > 0
+end

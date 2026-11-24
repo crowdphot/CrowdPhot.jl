@@ -34,6 +34,7 @@ include("utilities.jl")
 include("bessels.jl")
 using .Bessels
 include("levenberg_marquardt.jl")
+include("apertures.jl")             # before PSF: the ePSF builder sums its initial fluxes in apertures
 include("psf/PSF.jl")
 using .PSF
 include("detection.jl")
@@ -41,7 +42,6 @@ include("simulation.jl")
 include("background/background.jl")
 using .Background
 include("centroids.jl")
-include("apertures.jl")
 include("morphology.jl")
 include("curve_of_growth.jl")
 include("photometry/psf_photometry_diagnostics.jl")

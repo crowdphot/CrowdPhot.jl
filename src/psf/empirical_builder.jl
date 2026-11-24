@@ -143,26 +143,44 @@ function estimate_local_sky(image, inds)
 end
 
 """
-    estimate_initial_star_params(star, image) -> EmpiricalStar
+    estimate_initial_star_params(star, image; rad = nothing) -> EmpiricalStar
 
 Estimate a star's background from the cutout edge and its flux from a
 winsorized (98th-percentile-capped) aperture sum of background-subtracted
-pixels. Returns a new `EmpiricalStar` with updated `bkg` and `flux`.
+pixels: within the circle of radius `rad` about the star (exact pixel overlap),
+or the whole cutout without one. Returns a new `EmpiricalStar` with updated
+`bkg` and `flux`.
 """
-function estimate_initial_star_params(star::EmpiricalStar{T}, image) where {T}
+function estimate_initial_star_params(star::EmpiricalStar{T}, image; rad = nothing) where {T}
     bkg = estimate_local_sky(image, star.inds)
-    vals = T[]
-    for idx in star.pixels
-        v = image[idx]
-        isfinite(v) && push!(vals, max(zero(T), T(v - bkg)))
+    # The pixels as they are, negative ones included: clipping them at zero would add the noise's positive half over
+    # the whole aperture (for a faint star in a 31 x 31 px cutout, several times its flux).  The circle of the builder's
+    # fit_rad keeps that noise to the star's core.
+    vals = T[]; ws = T[]
+    if rad === nothing
+        for idx in star.pixels
+            v = image[idx]
+            isfinite(v) && (push!(vals, T(v - bkg)); push!(ws, one(T)))
+        end
+    else
+        ap = CircularAperture(star.y, star.x, rad)
+        yr, xr = clipped_axes(ap, image)
+        yr, xr = intersect(yr, star.inds[1]), intersect(xr, star.inds[2])     # within the star's cutout only
+        for j in xr, i in yr
+            w = T(aperture_weight(ap, i, j, ExactOverlap()))
+            v = image[i, j]
+            w > 0 && isfinite(v) && (push!(vals, T(v - bkg)); push!(ws, w))
+        end
     end
     # Winsorize the brightest pixels so hot defects do not set the aperture flux.
-    sort!(vals)
-    cap = isempty(vals) ? zero(T) : vals[clamp(ceil(Int, 0.98 * length(vals)), 1, length(vals))]
-    flux = sum(v -> min(v, cap), vals; init = zero(T))
-    # Fall back to a peak estimate if the aperture sum is unusable.
+    srt = sort(vals)
+    cap = isempty(srt) ? zero(T) : srt[clamp(ceil(Int, 0.98 * length(srt)), 1, length(srt))]
+    flux = sum((w * min(v, cap) for (v, w) in zip(vals, ws)); init = zero(T))
+    # Fall back to a peak estimate if the aperture sum is unusable (with negative pixels kept, it can be <= 0); the peak of
+    # the cutout's finite pixels, and without any, a flux of eps, which leaves the star out of the stack.
     if !(isfinite(flux) && flux > eps(T))
-        flux = max(eps(T), T(maximum(image[star.inds...] .- bkg)))
+        pk = maximum((T(v - bkg) for v in view(image, star.inds...) if isfinite(v)); init = T(-Inf))
+        flux = max(eps(T), pk)
     end
     return ConstructionBase.setproperties(star, (bkg = T(bkg), flux = T(flux)))
 end
@@ -176,15 +194,15 @@ function _normalize_cutout_inds(inds)
 end
 
 """
-    extract_stars(image, y, x, psf_rad; drop_edge=false) -> Vector{EmpiricalStar}
+    extract_stars(image, y, x, psf_rad; drop_edge=false, rad=nothing) -> Vector{EmpiricalStar}
 
 Build per-star cutouts from an image and initial detector-pixel coordinates
 `y` and `x` (row and column, respectively).  The cutout bounding box extends
 ±`psf_rad` around each star center; all pixels within that box are stored for
 ePSF construction. Each cutout gets initial centroid, flux, and background
-estimates.
+estimates, the flux within radius `rad` ([`estimate_initial_star_params`](@ref)).
 """
-function extract_stars(image, y, x, psf_rad; drop_edge::Bool)
+function extract_stars(image, y, x, psf_rad; drop_edge::Bool, rad = nothing)
     ys = collect(y)
     xs = collect(x)
     length(xs) == length(ys) || throw(ArgumentError("`x` and `y` must have the same length"))
@@ -208,7 +226,7 @@ function extract_stars(image, y, x, psf_rad; drop_edge::Bool)
         pix = vec(collect(CartesianIndices((ylo:yhi, xlo:xhi))))
         isempty(pix) && throw(ArgumentError("`psf_rad` leaves no usable pixels for star $k"))
         star = EmpiricalStar((ylo:yhi, xlo:xhi), pix, xk, yk, one(T), zero(T), true, false, T(Inf))
-        star = estimate_initial_star_params(star, image)
+        star = estimate_initial_star_params(star, image; rad)
         push!(stars, star)
     end
     isempty(stars) && throw(ArgumentError("no usable stars remain after cutout extraction"))
@@ -216,13 +234,13 @@ function extract_stars(image, y, x, psf_rad; drop_edge::Bool)
 end
 
 """
-    extract_stars(image, inds; x=nothing, y=nothing) -> Vector{EmpiricalStar}
+    extract_stars(image, inds; x=nothing, y=nothing, rad=nothing) -> Vector{EmpiricalStar}
 
 Build per-star cutouts from explicit pixel ranges. `inds` may be one cutout
 `(yrange, xrange)` or an iterable of such cutouts. If `x` and `y` are omitted,
 each initial center is the midpoint of its cutout.
 """
-function extract_stars(image, inds; x = nothing, y = nothing)
+function extract_stars(image, inds; x = nothing, y = nothing, rad = nothing)
     cutouts = _normalize_cutout_inds(inds)
     n = length(cutouts)
     if !isnothing(x) || !isnothing(y)
@@ -245,7 +263,7 @@ function extract_stars(image, inds; x = nothing, y = nothing)
         yk = isnothing(y) ? T((first(yr) + last(yr)) / 2) : T(y[k])
         pix = vec(collect(CartesianIndices((yr, xr))))
         star = EmpiricalStar((yr, xr), pix, xk, yk, one(T), zero(T), true, false, T(Inf))
-        star = estimate_initial_star_params(star, image)
+        star = estimate_initial_star_params(star, image; rad)
         push!(stars, star)
     end
     isempty(stars) && throw(ArgumentError("`inds` must contain at least one cutout"))
@@ -885,12 +903,25 @@ end
     fit_psf(ImagePSF, image, y, x; psf_rad, fit_rad=psf_rad, kwargs...) -> (psf, result)
 
 Build a single empirical ePSF from stars in `image`, starting from initial
-detector-pixel coordinates `y` and `x`.
+detector-pixel coordinates `y` and `x`. `kwargs` are passed to the ePSF builder
+`build_epsf`.
 
 `psf_rad` controls the cutout extent (±`psf_rad` around each star center);
 all pixels in the cutout are used for ePSF construction.  `fit_rad` controls
 the circular aperture (pixel-wholly-inside test) used when fitting each star's
 centroid and flux against the current ePSF; defaults to `psf_rad`.
+
+Each cell of the oversampled grid is a sigma-clipped median of the stars'
+flux-normalized samples, so every star has one vote whatever its S/N (as in
+[Anderson2000](@cite)): bright stars cannot dominate, and stars whose profiles
+depend on their brightness (brighter-fatter, non-linearity) weigh no more than
+the rest.  Without S/N weighting, faint stars add noise without adding much information;
+give only stars well above the noise (on simulated images, S/N above about 100
+gave an ePSF within a few percent of the truth, and stars down to S/N 10
+doubled its error).  `fit_bkg = true` fits each star's background in its
+cutout, which absorbs part of the PSF's wings (on the same images the ePSF
+then held 75% of the light); leave it `false` when the image's background has
+been subtracted.
 """
 function fit_psf(
         ::Type{ImagePSF}, image::AbstractMatrix, y, x;
@@ -899,7 +930,7 @@ function fit_psf(
         drop_edge::Bool = true,
         kwargs...
     )
-    stars = extract_stars(image, y, x, psf_rad; drop_edge)
+    stars = extract_stars(image, y, x, psf_rad; drop_edge, rad = fit_rad)
     return build_epsf(image, stars; psf_radius = psf_rad, fit_rad, kwargs...)
 end
 
@@ -909,6 +940,6 @@ function fit_psf(
         fit_rad::Real = psf_rad,
         kwargs...
     )
-    stars = extract_stars(image, inds; x, y)
+    stars = extract_stars(image, inds; x, y, rad = fit_rad)
     return build_epsf(image, stars; psf_radius = psf_rad, fit_rad, kwargs...)
 end
