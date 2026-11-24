@@ -175,9 +175,11 @@ which are calibrated to the scale *after* M-estimation.
 # Examples
 
 ```jldoctest
+julia> using StableRNGs: StableRNG
+
 julia> using CrowdPhot.PSF: MScale, estimate_scale
 
-julia> r = randn(1_000);
+julia> r = randn(StableRNG(1234), 1_000);
 
 julia> isapprox(estimate_scale(MScale(), r), sqrt(2); atol=0.1)
 true
