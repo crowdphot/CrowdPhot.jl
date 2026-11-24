@@ -68,7 +68,10 @@ A file's times are in the time scale it states: for a FITS header its `TIMESYS` 
 standard has it), for a Roman file the scale of its tagged times. The loader converts them to UTC: TAI by the leap
 seconds before the date (LeapSeconds.jl), TT by TAI = TT - 32.184 s, GPS by TAI = GPS + 19 s, TDB as TT (they differ by
 less than 2 ms), and TCG and TCB by the IAU's rate definitions to TT and TDB. Any other scale (UT1, or a local clock) is
-an error naming it.
+an error naming it. UTC follows ERFA's (and astropy's) conventions: a UTC MJD is ERFA's quasi-Julian date, whose day
+that ends with a leap second has 86401 seconds, and the middle of an exposure is found in TAI, which has no leap
+seconds, so an exposure spanning one has the same epoch as astropy gives. A time of 23:59:60 is accepted only during a
+leap second.
 
 An image without one is an error only in a stage that needs it.
 
@@ -187,7 +190,7 @@ which are not exported and are called qualified (`Roman.load_image`):
 
 - `recognizes(path)`: whether the file is this loader's, from a cheap look at its content;
 - `load_metadata(path; ...)`: the image's metadata, read without its pixels: its size and `to_sky` (its footprint), band,
-  epoch, observer, and units, with `nothing` or `NaN` for what the file lacks;
+  epoch, and observer, with `nothing` or `NaN` for what the file lacks;
 - `load_image(path; ...)`: the same metadata, read by the same code, and the image's pixels (below); a fact every fit
   needs that the file lacks is an error here, not in `load_metadata`.
 
@@ -215,15 +218,16 @@ which loader read it:
 | `to_sky` | the map `(y, x) -> (ra, dec)` (1-based pixels, degrees) |
 | `band` | the band, a string |
 | `epoch` | the middle of the exposure, MJD (UTC) ([Epochs](@ref cli_images_epoch)); `NaN` when the file does not give it |
-| `observer` | the observatory's position for parallax (AU, ICRS axes), or `nothing` for Earth's center |
-| `flux_unit`, `mag_system`, `zeropoint` | the units ([Units](@ref cli)) |
+| `observer` | the observatory's barycentric position for parallax (AU, ICRS axes), or `nothing` when the file does not give it: the astrometric fit then takes Earth's center, or for Roman 1.01 times Earth's distance from the Sun, with a warning ([the reference](@ref cli_reference_gaia)) |
+| `flux_unit`, `mag_system`, `zeropoint` | the units of the fluxes a fit of the image gives ([Units](@ref cli)); `load_image` only, since they can depend on its options (the Roman loader's `area`) |
+| `flux_scale` | `load_image` only: the image's data units per unit of `flux_unit` (`JointImage`'s `flux_scale`) |
 | `meta` | the file's own metadata (the ASDF `meta` tree, or the science HDU's header) |
 
 A loader may return more, documented with it: the Roman loader also returns its DQ selection (`dq`), the error and
 Poisson variance arrays, the detector, and the calibration to Jy.
 
-**Facts the file lacks.** A fact every fit needs (the band, and the gain or read noise where the errors need them) is
-an error when loading, naming the keyword and the file. An optional fact (the epoch, the saturation level) the file
+**Facts the file lacks.** A fact every fit needs (the band, the WCS, and the gain or read noise where the errors need
+them) is an error in `load_image`, naming the keyword and the file; `load_metadata` reads the file without it. An optional fact (the epoch, the saturation level) the file
 lacks is `NaN`, or no masking for the saturation level, and the stage that needs it raises the error. A `*_key` set to
 `nothing` reads nothing: the loader returns `nothing` for that fact, for a Julia user who supplies it.
 
