@@ -171,6 +171,10 @@ end
     @test_throws "image names must be unique" read_images(load_config(file))
     write(joinpath(dir, "images.txt"), "a/Foo.asdf\nb/foo.fits\n")         # one output on a filesystem that ignores case
     @test_throws "image names must be unique, ignoring case" read_images(load_config(file))
+    write(joinpath(dir, "images.txt"), "c/y.fits.gz\nd/z.fits.FZ\ne/w.v2.fits\n")       # compression suffixes go with the extension
+    @test [im.name for im in read_images(load_config(file))] == ["y", "z", "w.v2"]
+    write(joinpath(dir, "images.txt"), "a/x.fits\nb/x.fits.gz\n")
+    @test_throws "image names must be unique" read_images(load_config(file))
     write(joinpath(dir, "images.txt"), "a/0123.fits\n")
     @test_throws "image names can't be only digits" read_images(load_config(file))
     # names in the forms of the run's bookkeeping beside each output; near misses are fine
@@ -182,8 +186,12 @@ end
     @test length(read_images(load_config(file))) == 3
     write(joinpath(dir, "images.txt"), "\n")
     @test_throws "lists no images" read_images(load_config(file))
-    _, f = scratch_run(replace(BASE, "data_dir = \"data\"\n" => "instrument = \"hst\"\n"))
-    @test_throws "[images].instrument must be one of" images_settings(load_config(f))
+    _, f = scratch_run(replace(BASE, "data_dir = \"data\"\n" => "loader = \"hst\"\n"))
+    @test_throws "[images].loader must be one of \"auto\", \"roman\", \"generic_fits\"" images_settings(load_config(f))
+    _, f = scratch_run(replace(BASE, "data_dir = \"data\"\n" => "instrument = \"roman\"\n"))
+    @test_throws "unknown key [images].instrument" images_settings(load_config(f))      # renamed loader
+    _, f = scratch_run(BASE)
+    @test images_settings(load_config(f)).loader == "auto"
     _, f = scratch_run(replace(BASE, "list = \"images.txt\"\n" => ""))
     @test_throws "[images].list is required" images_settings(load_config(f))
 end
@@ -634,7 +642,7 @@ end
 @testset "query" begin
     cat, request, queries = fake_gaia()
     CrowdPhotCLI.TAP_REQUEST[] = request
-    QBASE = replace(BASE, "data_dir = \"data\"\n" => "data_dir = \"data\"\ninstrument = \"generic\"\n") * "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n"
+    QBASE = replace(BASE, "data_dir = \"data\"\n" => "data_dir = \"data\"\nloader = \"generic_fits\"\n") * "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n"
     dir, file = scratch_run(QBASE * "[query]\nmargin = 0.5\n"; images = ["a.fits", "b.fits"])
     tan_image(joinpath(dir, "data", "a.fits"), 268.6, -28.6)
     tan_image(joinpath(dir, "data", "b.fits"), 268.62, -28.58)
@@ -709,8 +717,8 @@ end
                             (QBASE * "[query]\narea = {cone = [1, 2, 3], polygon = [[1, 2]]}\n", "[query.area].cone and [query.area].polygon make the same choice"),
                             (QBASE * "[query]\narea = {polygon = [[1, 2], [3, 4]]}\n", "[query].area: a polygon needs at least 3 vertices"),
                             (QBASE * "[query]\nwhere = \" \"\n", "[query].where is empty"),
-                            (QBASE * "[images.generic]\nscience = true\n", "[images.generic].science must be"),
-                            (QBASE * "[images.generic]\nscienc = 1\n", "unknown key [images.generic].scienc"))
+                            (QBASE * "[images.generic_fits]\nscience = true\n", "[images.generic_fits].science must be"),
+                            (QBASE * "[images.generic_fits]\nscienc = 1\n", "unknown key [images.generic_fits].scienc"))
             write(file, toml)
             code, text = runq()
             @test code == 1 && occursin(msg, text)

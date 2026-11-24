@@ -16,6 +16,9 @@
 # warning is expected for every Roman file, so it is suppressed rather than
 # printed on every load.
 function _load_asdf(path::AbstractString)
+    # A file that is not ASDF (a FITS image given to this loader, say) is an error saying so: ASDF.load goes through
+    # FileIO, which would hand it to FileIO's other readers and fail with a message about those
+    open(io -> String(read(io, 5)) == "#ASDF", path) || throw(ArgumentError("$path is not an ASDF file; is this a Roman file?"))
     return Logging.with_logger(Logging.ConsoleLogger(stderr, Logging.Error)) do
         ASDF.load(path; extensions = true, validate_checksum = false)
     end
@@ -248,6 +251,24 @@ function uniform_delta(data, dumo, dq_raw, err; jumps::Symbol = :clip, nsigma::R
         end
     end
     return (; delta, n_jump, n_replaced)
+end
+
+"""
+    recognizes(path) -> Bool
+
+Whether `path` is a file this loader reads: an ASDF file whose tree has a top-level `roman` key, as
+[`load_image`](@ref) requires.  Only the file's YAML header is read, up to that key.
+"""
+function recognizes(path::AbstractString)
+    isfile(path) || return false
+    open(path) do io
+        String(read(io, 5)) == "#ASDF" || return false     # before any line is read: a FITS file has no newlines
+        for line in eachline(io)
+            occursin(r"^\.\.\.(\s|$)", line) && return false   # the end of the tree (or "... # comment"): blocks follow
+            occursin(r"^(roman|'roman'|\"roman\"):(\s|$)", line) && return true
+        end
+        return false
+    end
 end
 
 """

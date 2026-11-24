@@ -21,9 +21,10 @@ export matched_filter, MatchedFilterResult
 export measure_star_shape, measure_star_shape_ref, measure_star_shapes, FlatWindow, GaussianWindow
 export MultiPassPhotResult, fit_all_stars_multipass, fit_all_stars_simultaneous_multipass, to_table
 export CurveOfGrowth, curve_of_growth, encircled_energy, radius_at_energy, normalize, reference_cog
-# public, not exported: the catalog files' writer and reader (their methods are the Parquet2 extension's)
+# public, not exported: the catalog files' writer and reader (their methods are the Parquet2 extension's), and the
+# choice of an image's loader
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :write_catalog, :read_catalog))
+    eval(Expr(:public, :write_catalog, :read_catalog, :image_loader, :load_metadata))
 end
 
 include("correlation.jl")
@@ -52,6 +53,7 @@ include("catalogs.jl")
 # specialized code organized within their respective observatory submodules.
 include("observatories/roman/Roman.jl")
 include("observatories/generic_fits/GenericFITS.jl")
+include("observatories/loaders.jl")
 include("precompile.jl")
 
 end # module CrowdPhot

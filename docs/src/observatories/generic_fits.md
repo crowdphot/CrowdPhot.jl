@@ -10,5 +10,6 @@ not exported, and are called qualified (`GenericFITS.load_metadata`). So far it 
 pixels; reading its pixels (`load_image`) is planned.
 
 ```@docs
+recognizes
 load_metadata
 ```

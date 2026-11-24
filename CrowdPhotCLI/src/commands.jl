@@ -35,7 +35,7 @@ function check(path::AbstractString; io::IO = stdout)
     attempt(() -> println(io, "run_dir: ", run_dir(cfg)))
     attempt() do
         s = images_settings(cfg)
-        println(io, "images: $(length(read_images(cfg))) from $(s.list), instrument $(repr(s.instrument))")
+        println(io, "images: $(length(read_images(cfg))) from $(s.list), loader $(repr(s.loader))")
     end
     attempt() do
         r = astrometry_reference(cfg)

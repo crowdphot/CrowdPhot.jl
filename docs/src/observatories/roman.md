@@ -232,6 +232,7 @@ load_image
 uniform_delta
 load_area
 load_metadata
+recognizes
 jansky_per_flux_unit
 DQ_FLAGS
 dq_mask_value

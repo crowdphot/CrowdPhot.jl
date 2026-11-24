@@ -137,6 +137,34 @@ tan_header(ny, nx, ra, dec; scale = 3e-5) = Dict{String, Any}("NAXIS" => 2, "NAX
         ff = CrowdPhot.GenericFITS.load_metadata(path)
         @test (fr.ny, fr.nx) == (30, 40)
         @test all(fr.to_sky(1.0, 1.0) .≈ ff.to_sky(1.0, 1.0)) && all(fr.to_sky(30.5, 40.5) .≈ ff.to_sky(30.5, 40.5))
+        # choosing the loader by the file's content
+        l2 = joinpath(dir, "l2.asdf")
+        @test CrowdPhot.Roman.recognizes(l2) && !CrowdPhot.GenericFITS.recognizes(l2)
+        @test CrowdPhot.GenericFITS.recognizes(path) && !CrowdPhot.Roman.recognizes(path)
+        @test !CrowdPhot.Roman.recognizes(joinpath(dir, "wcs.asdf"))           # an ASDF file without a roman tree
+        hdr(body) = (q = joinpath(dir, "h.asdf"); write(q, "#ASDF 1.0.0\n%YAML 1.1\n--- !core/asdf-1.1.0\n" * body); q)
+        @test CrowdPhot.Roman.recognizes(hdr("'roman': {}\n...\n")) && CrowdPhot.Roman.recognizes(hdr("\"roman\": {}\n...\n"))
+        @test !CrowdPhot.Roman.recognizes(hdr("other: 1\n... # the end\nroman: in a block\n"))   # nothing past the tree's end
+        @test !CrowdPhot.Roman.recognizes(hdr("other: 1\n...  \nroman: in a block\n"))
+        @test !CrowdPhot.Roman.recognizes(hdr("romance: 1\n...\n"))
+        big = joinpath(dir, "big.fits"); write(big, "SIMPLE  =" * "0"^1_000_000)       # a FITS file's 1 MB, without a newline
+        CrowdPhot.Roman.recognizes(big)
+        @test (@allocated CrowdPhot.Roman.recognizes(big)) < 100_000           # only its first bytes are read
+        @test CrowdPhot.image_loader(l2) === :roman && CrowdPhot.image_loader(path) === :generic_fits
+        gz(name, bytes) = (q = joinpath(dir, name); write(q, bytes); q)       # gzip's signature, as cfitsio reads it
+        @test CrowdPhot.GenericFITS.recognizes(gz("c.fits.gz", UInt8[0x1f, 0x8b, 0x08, 0x00]))
+        @test CrowdPhot.GenericFITS.recognizes(gz("c.FIT.GZ", UInt8[0x1f, 0x8b, 0x08, 0x00]))
+        @test !CrowdPhot.GenericFITS.recognizes(gz("c.tar.gz", UInt8[0x1f, 0x8b, 0x08, 0x00]))   # not a FITS name
+        @test !CrowdPhot.GenericFITS.recognizes(gz("d.fits.gz", "not gzip"))
+        @test CrowdPhot.load_metadata(l2).to_sky(1.0, 1.0) == fr.to_sky(1.0, 1.0)
+        @test CrowdPhot.load_metadata(path).to_sky(1.0, 1.0) == ff.to_sky(1.0, 1.0)
+        @test_throws "no HDU named" CrowdPhot.load_metadata(path; generic_fits = (; science = "ERR"))   # the loader's options reach it
+        write(joinpath(dir, "notes.txt"), "not an image\n")
+        @test_throws "no loader recognizes it" CrowdPhot.image_loader(joinpath(dir, "notes.txt"))
+        @test_throws "wcs.asdf: no loader recognizes it" CrowdPhot.load_metadata(joinpath(dir, "wcs.asdf"))
+        @test_throws "no such file" CrowdPhot.image_loader(joinpath(dir, "missing.fits"))
+        @test_throws "loader must be :auto or one of :roman, :generic_fits" CrowdPhot.load_metadata(path; loader = :hst)
+        @test_throws "image.fits is not an ASDF file; is this a Roman file?" CrowdPhot.load_metadata(path; loader = :roman)   # a forced loader
         # the outline: n points per edge, the corners at the pixels' outer edges
         poly = footprint_polygon(ff; n = 3)
         @test length(poly.ra) == 8

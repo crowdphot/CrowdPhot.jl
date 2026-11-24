@@ -6,30 +6,32 @@ struct ImageEntry
     path::String
 end
 
-const INSTRUMENTS = ("roman", "generic")
+# The loaders `[images].loader` may name, each with its options table `[images.<loader>]`.
+const LOADERS = ("roman", "generic_fits")
 
 """
     images_settings(cfg) -> NamedTuple
 
-The `[images]` table: `list` (the list file, required), `data_dir` (`""` without one) and `instrument`.  The loader's
-own table (`[images.roman]`, `[images.generic]`) is the loader's to read.
+The `[images]` table: `list` (the list file, required), `data_dir` (`""` without one) and `loader` (`"auto"`, the
+default: each file's loader by its content; or a loader's name for every file).  Each loader's own table
+(`[images.roman]`, `[images.generic_fits]`) is that loader's to read.
 """
 function images_settings(cfg::Config)
     t = subtable(cfg, "images")
     t === nothing && cli_error("[images] is required: the run's images")
-    check_keys(t, "images", ("list", "data_dir", "instrument", INSTRUMENTS...))
+    check_keys(t, "images", ("list", "data_dir", "loader", LOADERS...))
     list = resolve_path(cfg, setting(t, "images", "list", String; required = true))
     dd = setting(t, "images", "data_dir", String; default = "")
-    instrument = setting(t, "images", "instrument", String; default = "roman")
-    instrument in INSTRUMENTS || cli_error("[images].instrument must be one of $(join(repr.(INSTRUMENTS), ", ")), not $(repr(instrument))")
-    for k in INSTRUMENTS
+    loader = setting(t, "images", "loader", String; default = "auto")
+    loader in ("auto", LOADERS...) || cli_error("[images].loader must be one of $(join(repr.(("auto", LOADERS...)), ", ")), not $(repr(loader))")
+    for k in LOADERS
         haskey(t, k) && !(t[k] isa AbstractDict) && cli_error("[images.$k] must be a table")
     end
-    return (; list, data_dir = isempty(dd) ? "" : resolve_path(cfg, dd), instrument)
+    return (; list, data_dir = isempty(dd) ? "" : resolve_path(cfg, dd), loader)
 end
 
-"An image's name: its file name without folders or final extension."
-image_name(path::AbstractString) = first(splitext(basename(path)))
+"An image's name: its file name without folders, a compression suffix (`.gz`, `.fz`) or its extension: `x.fits.gz` is `x`."
+image_name(path::AbstractString) = first(splitext(replace(basename(path), r"\.(gz|fz)$"i => "")))
 
 """
     read_images(cfg) -> Vector{ImageEntry}
