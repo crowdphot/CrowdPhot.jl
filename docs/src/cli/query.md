@@ -230,10 +230,11 @@ detectors near the Galactic Center, with the 1′ margin, took 50 level-10 pixel
 
 An image's footprint is its size and its WCS, read through the run's loader without the pixels: a Roman file's
 GWCS from its ASDF tree, a generic FITS image's FITS WCS from the header of its science HDU (`[images.generic_fits].science`,
-[Images and loaders](@ref cli_images)). The WCS's world axes must be right ascension and declination, in either
-order, in ICRS, or in FK5 at equinox J2000, which differs from ICRS by tens of milliarcseconds (a FITS header's
-frame as FITS's rules give it, defaults included: `RADESYS = 'FK5'` alone is J2000, and so is `EQUINOX = 2000`
-alone); any other frame (Galactic, FK4, FK5 at another equinox) is an error naming the image. Its outline on the
+[Images and loaders](@ref cli_images)). Positions are ICRS, the system CrowdPhot uses internally: a WCS in any other
+celestial system that GWCS can convert to ICRS
+([GWCS.jl's celestial systems](https://juliaastro.org/GWCS.jl/stable/pipelines/#Celestial-systems)) is converted,
+its system as FITS's rules give it, defaults included (`RADESYS = 'FK5'` alone is J2000). A WCS without celestial
+axes, or in a system GWCS cannot convert, is an error naming the image. Its outline on the
 sky is 9 points along each edge of the image's pixels (their outer edges, half a pixel beyond the edge pixels'
 centers), joined by great-circle arcs. Reading a Roman file's footprint takes about 0.24 s. On Roman files the
 outline's corners agree with the files' own `s_region` to 0.08″.

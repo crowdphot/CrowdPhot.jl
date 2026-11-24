@@ -42,9 +42,9 @@ The metadata of a FITS image, without reading its pixels:
 - `name`: the image's name ([`CrowdPhot.image_name`](@ref));
 - `ny`, `nx`: the size of its science HDU, `science` (a 1-based number or an `EXTNAME`; by default the first HDU
   holding a 2-dimensional image);
-- `to_sky`: the map of that HDU's FITS WCS, `to_sky(y, x) -> (ra, dec)` (1-based pixels, degrees); `nothing` for a
-  header without a WCS (no `CTYPE1` or `CTYPE2`).  A WCS whose axes are not right ascension and declination in ICRS or
-  FK5 J2000 is an error;
+- `to_sky`: the map of that HDU's FITS WCS, `to_sky(y, x) -> (ra, dec)` (1-based pixels, degrees, ICRS), from any
+  celestial system GWCS converts to ICRS ([`CrowdPhot.Sky.sky_map`](@ref)); `nothing` for a header without a WCS (no
+  `CTYPE1` or `CTYPE2`).  A WCS without celestial axes, or in a system GWCS cannot convert, is an error;
 - `band`: the value of the header keyword `band_key`, as a string; `nothing` when the header lacks it, or with
   `band_key = nothing`;
 - `epoch`: the middle of the exposure as a Modified Julian Date in UTC, from the header's times in the scale its

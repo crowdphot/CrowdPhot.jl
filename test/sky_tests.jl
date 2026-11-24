@@ -111,23 +111,62 @@ tan_header(ny, nx, ra, dec; scale = 3e-5) = Dict{String, Any}("NAXIS" => 2, "NAX
         end
         @test_throws "no HDU named" CrowdPhot.GenericFITS.load_metadata(path; science = "ERR")
         @test_throws "holds no 2-dimensional image" CrowdPhot.GenericFITS.load_metadata(path; science = 1)
-        # the axes in either order; only ICRS (or FK5 at J2000) right ascension and declination
-        swapped = merge(h, Dict("CTYPE1" => "DEC--TAN", "CTYPE2" => "RA---TAN", "CRVAL1" => -28.6, "CRVAL2" => 268.5, "CD1_1" => 0.0, "CD1_2" => 3e-5, "CD2_1" => -3e-5, "CD2_2" => 0.0))
-        for (name, hdr, ok) in (("swapped", swapped, true), ("fk5", merge(h, Dict("RADESYS" => "FK5", "EQUINOX" => 2000.0)), true),
-                                ("fk5_default_equinox", merge(h, Dict("RADESYS" => "FK5")), true), ("equinox_only", merge(h, Dict("EQUINOX" => 2000.0)), true),
-                                ("radecsys", merge(h, Dict("RADECSYS" => "FK5", "EQUINOX" => 2000.0)), true), ("fk5_1975", merge(h, Dict("RADESYS" => "FK5", "EQUINOX" => 1975.0)), false),
-                                ("fk4", merge(h, Dict("RADESYS" => "FK4", "EQUINOX" => 1950.0)), false),
-                                ("galactic", merge(h, Dict("CTYPE1" => "GLON-TAN", "CTYPE2" => "GLAT-TAN")), false))
-            q = joinpath(dir, "$name.fits")
-            FITSIO.FITS(q, "w") do f
-                write(f, zeros(Float32, 40, 30); header = FITSIO.FITSHeader(collect(keys(hdr)), collect(values(hdr)), fill("", length(hdr))))
-            end
-            if ok
-                @test all(CrowdPhot.GenericFITS.load_metadata(q).to_sky(15.5, 20.5) .≈ (268.5, -28.6))
-            else
-                @test_throws (name == "galactic" ? "not right ascension and declination" : "neither ICRS nor FK5") CrowdPhot.GenericFITS.load_metadata(q)
-            end
+        # any celestial system GWCS converts, to ICRS: astropy 8.0.1's ICRS positions at the reference pixel and a corner
+        # (FK4 with DATE-OBS from FK4(obstime = DATE-OBS) explicitly: astropy's WCS reader leaves DATE-OBS out of FK4's obstime)
+        fk5 = [(15.5, 20.5, 268.4999921822784, -28.60000545971401), (1.0, 1.0, 268.5006584849804, -28.600440458116758)]
+        fk4 = Dict{String, Any}("CRVAL1" => 267.7, "CRVAL2" => -28.55, "EQUINOX" => 1950.0)
+        obs = Dict{String, Any}("DATE-OBS" => "1990-06-15T00:00:00")
+        cases = (("icrs", h, [(15.5, 20.5, 268.5, -28.6)]),
+                 ("swapped", merge(h, Dict("CTYPE1" => "DEC--TAN", "CTYPE2" => "RA---TAN", "CRVAL1" => -28.6, "CRVAL2" => 268.5, "CD1_1" => 0.0, "CD1_2" => 3e-5,
+                                           "CD2_1" => -3e-5, "CD2_2" => 0.0)), [(15.5, 20.5, 268.5, -28.6)]),
+                 ("fk5", merge(h, Dict("RADESYS" => "FK5", "EQUINOX" => 2000.0)), fk5),          # the FK5-ICRS frame bias, ~20 mas
+                 ("fk5_default_equinox", merge(h, Dict("RADESYS" => "FK5")), fk5),
+                 ("equinox_only", merge(h, Dict("EQUINOX" => 2000.0)), fk5),
+                 ("radecsys", merge(h, Dict("RADECSYS" => "FK5", "EQUINOX" => 2000.0)), fk5),
+                 # FK5 at another equinox: precessed by IAU 1976 (ERFA's pmat76), the FK5 catalog's model, as GWCS does,
+                 # then astropy's FK5 J2000 to ICRS (astropy's own FK5 precession, IAU 2006, differs by 75 mas here)
+                 ("fk5_1975", merge(h, Dict("RADESYS" => "FK5", "EQUINOX" => 1975.0)),
+                  [(15.5, 20.5, 268.8961534577427, -28.60316813311962), (1.0, 1.0, 268.8968211485955, -28.60360151152404)]),
+                 ("fk4_dateobs", merge(h, fk4, obs, Dict("RADESYS" => "FK4")),
+                  [(15.5, 20.5, 268.4921889923095, -28.559256142431344), (1.0, 1.0, 268.4928577652053, -28.559687899985658)]),
+                 ("fk4_no_dateobs", merge(h, fk4, Dict("RADESYS" => "FK4")),                     # obstime its equinox, B1950
+                  [(15.5, 20.5, 268.49218885914814, -28.559258106704792), (1.0, 1.0, 268.492857632534, -28.559689863688387)]),
+                 ("fk4_no_e", merge(h, fk4, obs, Dict("RADESYS" => "FK4-NO-E")),
+                  [(15.5, 20.5, 268.4920838512889, -28.55925310007314), (1.0, 1.0, 268.4927526234642, -28.559684857968517)]),
+                 ("galactic", merge(h, Dict("CTYPE1" => "GLON-TAN", "CTYPE2" => "GLAT-TAN", "CRVAL1" => 1.5, "CRVAL2" => -2.0)),
+                  [(15.5, 20.5, 269.24144340452744, -28.668842944861773), (1.0, 1.0, 269.2422064769821, -28.668554527267176)]))
+        mas((a, d), (ra, dec)) = hypot((a - ra) * cosd(dec), d - dec) * 3.6e6
+        fits_at(name, hdr) = (q = joinpath(dir, "$name.fits");
+                              FITSIO.FITS(f -> write(f, zeros(Float32, 40, 30); header = FITSIO.FITSHeader(collect(keys(hdr)), collect(values(hdr)), fill("", length(hdr)))), q, "w"); q)
+        for (name, hdr, ref) in cases
+            to_sky = CrowdPhot.GenericFITS.load_metadata(fits_at(name, hdr)).to_sky
+            @test all(mas(to_sky(y, x), (ra, dec)) < 0.1 for (y, x, ra, dec) in ref)
         end
+        # an ICRS WCS evaluates exactly as GWCS evaluates it
+        w = GWCS.parse_fits_wcs(h)
+        @test all(CrowdPhot.Sky.sky_map(w, "x")(y, x) == Tuple(GWCS.pixel_to_world(w, x - 1, y - 1; with_bounding_box = false)) for (y, x) in ((1.0, 1.0), (15.5, 20.5), (30.0, 40.0)))
+        # a FITS ecliptic is converted, and an ICRS one with GWCS's warning
+        ecl = merge(h, Dict("CTYPE1" => "ELON-TAN", "CTYPE2" => "ELAT-TAN", "CRVAL1" => 268.0, "CRVAL2" => -5.0))
+        @test all(isfinite, CrowdPhot.GenericFITS.load_metadata(fits_at("ecl_fk5", merge(ecl, Dict("RADESYS" => "FK5")))).to_sky(15.5, 20.5))
+        @test_logs (:warn, r"ICRS defines no ecliptic") match_mode = :any CrowdPhot.GenericFITS.load_metadata(fits_at("ecl_icrs", merge(ecl, Dict("RADESYS" => "ICRS"))))
+        # systems GWCS cannot convert, and a WCS without celestial axes, are errors naming the file
+        @test_throws r"gappt\.fits: .*cannot be converted" CrowdPhot.GenericFITS.load_metadata(fits_at("gappt", merge(h, Dict("RADESYS" => "GAPPT"))))
+        @test_throws r"helio\.fits: .*cannot be converted" CrowdPhot.GenericFITS.load_metadata(fits_at("helio", merge(h, Dict("CTYPE1" => "HLON-TAN", "CTYPE2" => "HLAT-TAN"))))
+        @test_throws r"linear\.fits: the WCS has no celestial axes" CrowdPhot.GenericFITS.load_metadata(fits_at("linear", merge(h, Dict("CTYPE1" => "LINEAR", "CTYPE2" => "LINEAR"))))
+        cube = merge(h, Dict("NAXIS" => 3, "NAXIS3" => 5, "WCSAXES" => 3, "CTYPE3" => "FREQ", "CRVAL3" => 1e9, "CRPIX3" => 1.0, "CDELT3" => 1e6))
+        @test_throws "cube: the WCS has 3 world axes" CrowdPhot.Sky.sky_map(GWCS.parse_fits_wcs(cube), "cube")
+        # the result is in degrees whatever the celestial axes' unit: a converted WCS keeps its units (here radians)
+        gw = GWCS.parse_fits_wcs(merge(h, Dict("CTYPE1" => "GLON-TAN", "CTYPE2" => "GLAT-TAN", "CRVAL1" => 1.5, "CRVAL2" => -2.0)))
+        gf = GWCS.celestial_frame(gw)
+        in_units(u, s) = GWCS.append_frame(gw, GWCS.parallel(GWCS.Scale(s), GWCS.Scale(s)),
+                                           GWCS.CelestialFrame{2}(; name = "scaled", gf.axes_names, gf.axes_order, gf.axis_physical_types, unit = (u, u), gf.reference_frame))
+        @test mas(CrowdPhot.Sky.sky_map(in_units("rad", deg2rad(1.0)), "x")(15.5, 20.5), (269.24144340452744, -28.668842944861773)) < 0.1
+        @test mas(CrowdPhot.Sky.sky_map(in_units("arcmin", 60.0), "x")(15.5, 20.5), (269.24144340452744, -28.668842944861773)) < 0.1
+        @test_throws r"m\.asdf: .*angle unit" CrowdPhot.Sky.sky_map(in_units("m", 1.0), "m.asdf")          # GWCS's check, converting
+        iw = GWCS.parse_fits_wcs(h); jf = GWCS.celestial_frame(iw)                                        # ours, for an ICRS WCS
+        im = GWCS.append_frame(iw, GWCS.parallel(GWCS.Scale(1.0), GWCS.Scale(1.0)),
+                               GWCS.CelestialFrame{2}(; name = "m", jf.axes_names, jf.axes_order, jf.axis_physical_types, unit = ("m", "m"), jf.reference_frame))
+        @test_throws "i.asdf: the WCS's celestial axes are in m and m, not in angle units" CrowdPhot.Sky.sky_map(im, "i.asdf")
         # Roman: the GWCS in the file's tree, here the same TAN written by GWCS.jl
         GWCS.write_asdf(joinpath(dir, "wcs.asdf"), GWCS.parse_fits_wcs(h))
         node = ASDF.load(joinpath(dir, "wcs.asdf"); extensions = true)["wcs"]

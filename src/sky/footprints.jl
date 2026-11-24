@@ -19,35 +19,43 @@ function footprint_polygon(fp; n::Integer = 9)
     return SkyPolygon(first.(sky), last.(sky))
 end
 
-# Whether a GWCS celestial frame is ICRS, or FK5 at equinox J2000 (as GWCS gives a FITS header's, its defaults and
-# legacy keywords resolved): an astropy frame, tagged, with its equinox in Julian years.
-function _icrs_like(ref)
-    ref === :ICRS && return true
-    hasproperty(ref, :tag) && hasproperty(ref, :value) || return false
-    occursin(r"/frames/fk5-", string(ref.tag)) || return false
-    eq = get(get(ref.value, "frame_attributes", Dict()), "equinox", nothing)
-    eq === nothing && return false
-    eqv = hasproperty(eq, :value) ? eq.value : eq
-    return get(eqv, "format", "") == "jyear" && get(eqv, "value", nothing) == 2000
-end
-
 """
     sky_map(wcs, what) -> to_sky
 
-The map `to_sky(y, x) -> (ra, dec)` (1-based pixels, degrees) of a celestial GWCS, used past its bounding box.  The
-WCS's world axes must be right ascension and declination, in either order, in ICRS, or in FK5 at equinox J2000
-(which differs from ICRS by tens of milliarcseconds): any other frame, Galactic coordinates or FK4 say, is an error
-naming `what`, rather than an area elsewhere on the sky.
+The map `to_sky(y, x) -> (ra, dec)` (1-based pixels, degrees) of a GWCS with celestial axes, in ICRS, the system
+CrowdPhot uses internally: a WCS in any other celestial system GWCS can convert to ICRS
+([its celestial systems](https://juliaastro.org/GWCS.jl/stable/pipelines/#Celestial-systems)) is converted, and an
+ICRS one is used as it is.  The map is used past the WCS's bounding box.  A WCS without celestial axes, with world
+axes other than the two celestial ones, or in a system GWCS cannot convert, is an error naming `what`.
 """
 function sky_map(wcs, what::AbstractString)
-    types = GWCS.world_axis_physical_types(wcs)
-    i, j = findfirst(==("pos.eq.ra"), types), findfirst(==("pos.eq.dec"), types)
-    (length(types) == 2 && i !== nothing && j !== nothing) ||
-        throw(ArgumentError("$what: the WCS's world axes are $(join(types, ", ")), not right ascension and declination"))
-    _icrs_like(GWCS.output_frame(wcs).reference_frame) ||
-        throw(ArgumentError("$what: the WCS's celestial frame is neither ICRS nor FK5 at equinox J2000"))
-    return function to_sky(y, x)
-        w = GWCS.pixel_to_world(wcs, x - 1, y - 1; with_bounding_box = false)
-        return (w[i], w[j])
+    # GWCS's errors (the frame's, the conversion's) and ours named alike, with `what`
+    icrs, (i, j), (si, sj) = try
+        _icrs_wcs(wcs)
+    catch err
+        err isa ArgumentError || rethrow()
+        throw(ArgumentError("$what: $(err.msg)"))
     end
+    return function to_sky(y, x)
+        w = GWCS.pixel_to_world(icrs, x - 1, y - 1; with_bounding_box = false)
+        return (si * w[i], sj * w[j])
+    end
+end
+
+# Degrees per unit of the angle units a GWCS celestial axis may have.  shortcut: GWCS keeps its own table private; drop
+# this once `with_celestial_system` takes a `unit` (JuliaAstro/GWCS.jl#14).
+const _DEGREES = Dict("deg" => 1.0, "rad" => rad2deg(1.0), "arcmin" => 1 / 60, "arcsec" => 1 / 3600, "mas" => 1 / 3.6e6, "hourangle" => 15.0)
+
+# The WCS in ICRS (an ICRS one as it is), the world indices of its longitude and latitude, and their degrees per unit:
+# a converted WCS keeps its axes' units.
+function _icrs_wcs(wcs)
+    frame = GWCS.celestial_frame(wcs)
+    frame === nothing && throw(ArgumentError("the WCS has no celestial axes"))
+    n = GWCS.world_n_dim(wcs)
+    n == 2 || throw(ArgumentError("the WCS has $n world axes; an image's has the two celestial ones"))
+    icrs = GWCS.celestial_system(frame).system === :icrs ? wcs : GWCS.with_celestial_system(wcs, :icrs)
+    f = GWCS.celestial_frame(icrs)
+    scale = map(u -> get(_DEGREES, u, nothing), f.unit)
+    any(isnothing, scale) && throw(ArgumentError("the WCS's celestial axes are in $(join(f.unit, " and ")), not in angle units"))
+    return icrs, f.axes_order, scale
 end

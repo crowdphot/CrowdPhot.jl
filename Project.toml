@@ -46,7 +46,7 @@ CrowdPhotParquet2Ext = ["Parquet2", "Tables"]
 
 [compat]
 Adapt = "4"
-ASDF = "2.0.2"
+ASDF = "2.1.2"
 CFITSIO = "1.6.1"
 Atomix = "1.2"
 ConstructionBase = "1.1"
@@ -54,7 +54,7 @@ Dates = "1"
 Downloads = "1"
 FITSIO = "0.17"
 FillArrays = "1"
-GWCS = "0.1"
+GWCS = "0.1.1"
 KernelAbstractions = "0.9.45, 0.10"
 Krylov = "0.10"
 LeapSeconds = "1"
