@@ -30,8 +30,6 @@ function images_settings(cfg::Config)
     return (; list, data_dir = isempty(dd) ? "" : resolve_path(cfg, dd), loader)
 end
 
-"An image's name: its file name without folders, a compression suffix (`.gz`, `.fz`) or its extension: `x.fits.gz` is `x`."
-image_name(path::AbstractString) = first(splitext(replace(basename(path), r"\.(gz|fz)$"i => "")))
 
 """
     read_images(cfg) -> Vector{ImageEntry}
@@ -49,7 +47,7 @@ function read_images(cfg::Config)
         p = strip(line)
         (isempty(p) || startswith(p, '#')) && continue
         path = isempty(s.data_dir) ? resolve_path(cfg, p) : normpath(joinpath(s.data_dir, lstrip(p, ['/', '\\'])))
-        push!(images, ImageEntry(image_name(path), path))
+        push!(images, ImageEntry(CrowdPhot.image_name(path), path))
     end
     isempty(images) && cli_error("[images].list $(repr(s.list)) lists no images")
     byname = Dict{String, Vector{String}}()

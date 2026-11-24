@@ -12,9 +12,10 @@ using Dates: DateTime
 import GWCS
 import Logging
 using Statistics: median
+using StaticArrays: SVector
 using StructArrays: StructArray
 
-using ..CrowdPhot: correlate
+using ..CrowdPhot: correlate, image_name, _iso_time, _calendar_mjd, _datetime, _tai_mjd, _tai_to_utc
 import ..CrowdPhot.PSF
 using ..CrowdPhot.PSF: ImagePSF, GriddedPSFModel
 using ..CrowdPhot.Joint: TanGrid, grid_to_world

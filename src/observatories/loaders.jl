@@ -27,9 +27,23 @@ The image's metadata, without its pixels, from its loader's `load_metadata` (`Ro
 loader's name; each loader's options are its own keyword argument, given to its `load_metadata` when it reads the
 file (the generic FITS loader's `science`, say).
 """
-function load_metadata(path::AbstractString; loader::Symbol = :auto, roman = (;), generic_fits = (;))
+load_metadata(path::AbstractString; loader::Symbol = :auto, roman = (;), generic_fits = (;)) =
+    _call_loader(:load_metadata, path, loader, (; roman, generic_fits))
+
+"""
+    load_image(path; loader = :auto, roman = (;), generic_fits = (;)) -> NamedTuple
+
+The image: its metadata and its pixels, from its loader's `load_image` (`Roman.load_image`), the loader chosen and
+given its options as by [`load_metadata`](@ref).  The generic FITS loader's `load_image` is not written yet.
+"""
+load_image(path::AbstractString; loader::Symbol = :auto, roman = (;), generic_fits = (;)) =
+    _call_loader(:load_image, path, loader, (; roman, generic_fits))
+
+# Call function `f` of the loader `loader` chooses (`:auto`: by the file's content) with that loader's options.
+function _call_loader(f::Symbol, path, loader, options)
     name = loader === :auto ? image_loader(path) : loader
     haskey(LOADERS, name) || throw(ArgumentError("loader must be :auto or one of $(join(repr.(keys(LOADERS)), ", ")), not $(repr(loader))"))
-    options = (; roman, generic_fits)[name]
-    return LOADERS[name].load_metadata(path; options...)
+    m = LOADERS[name]
+    isdefined(m, f) || throw(ArgumentError("$path: the $name loader has no $f yet"))    # shortcut: until GenericFITS.load_image exists
+    return getfield(m, f)(path; options[name]...)
 end

@@ -84,11 +84,15 @@ and the pixels:
   `dq` is set, or the data or the error is not finite, or the error is not positive.  The weight the fitters take
   (`inv_var` of the single-image fitters, the `weight` of a `JointImage`).
 - `meta`: the file's `roman.meta` metadata tree, passed through as ASDF returns it.  The rest are read from it:
-- `band::Union{Nothing, String}`: the filter (`meta.instrument.optical_element`), such as `"F158"`.
+- `band::String`: the filter (`meta.instrument.optical_element`), such as `"F158"`.
 - `detector::Union{Nothing, String}`: the detector (`meta.instrument.detector`), such as `"WFI02"`.
 - `start_time::Union{Nothing, DateTime}`: the exposure's start (`meta.exposure.start_time`), to the millisecond.
 - `to_sky`: the map `(y, x) -> (ra, dec)` of the file's GWCS (1-based pixels, degrees), as in
-  [`load_metadata`](@ref); `nothing` for a file without one.
+  [`load_metadata`](@ref).
+- `flux_unit`, `mag_system`, `zeropoint`, `flux_scale`: the units of the fluxes a fit of `data` gives
+  (docs/src/cli/index.md, Units).  With `jy_per_unit`: `"nJy"`, `"AB"`, `31.4` (2.5 log10 of 3631 Jy in nJy)
+  and `flux_scale` the data units per nJy, `1 / (jy_per_unit * 1e9)`, the `flux_scale` of a `JointImage`.
+  Without: the file's own unit (`"MJy/sr"` after romancal's flux step, else `"DN/s"`), `"instrumental"`, `0` and `1`.
 - `jy_per_unit::Union{Nothing, Float64}`: unless `area = nothing`, Jy per unit of `data` ([`jansky_per_flux_unit`](@ref));
   otherwise `nothing`, as that factor holds only for data multiplied by the area map.  Also `nothing` for a file
   without its photometric calibration (`meta.photometry` missing or null), whose fluxes stay in data units.
@@ -97,7 +101,9 @@ and the pixels:
 - `n_uniform`: with `ramp_weights = :uniform`, `(; n_jump, n_replaced)`: the JUMP_DET pixels and those
   that kept their optimal value; otherwise `nothing`.
 
-`band`, `detector` and `start_time` are `nothing` when the file lacks them (a synthetic file, say).
+A file without a band (`meta.instrument.optical_element`) or a GWCS (`meta.wcs`) is an error, as every fit needs them;
+[`load_metadata`](@ref) reads such a file.  `detector` and `start_time` are `nothing`, and `epoch` `NaN`, when the file
+lacks them (a synthetic file, say).
 
 !!! note
     ASDF.jl reads array data in reverse dimension order relative to the
@@ -111,6 +117,9 @@ function load_image(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR
     area isa Symbol && area !== :wcs && throw(ArgumentError("area must be nothing, a path, a matrix or :wcs, not :$area"))
     afr = _roman_tree(_load_asdf(fname), fname)
     md = _metadata(afr, fname)
+    # the facts every fit needs (load_metadata, which reads only the metadata, does not require them)
+    md.band === nothing && throw(ArgumentError("$fname has no band (meta.instrument.optical_element), which every fit needs"))
+    md.to_sky === nothing && throw(ArgumentError("$fname has no GWCS (meta.wcs), which every fit needs"))
     meta, wcs = md.meta, md.wcs
     image_data = Matrix{Float32}(permutedims(afr["data"][]))
     dq_raw = Matrix{UInt32}(permutedims(afr["dq"][]))
@@ -156,7 +165,11 @@ function load_image(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR
     unusable = .!usable.(dq, image_data, err, weight)
     weight[unusable] .= 0
     image_data[unusable] .= 0              # an unusable pixel carries no information, and its value stays finite
-    return merge(md, (; data = image_data, dq, err, var_poisson, weight, jy_per_unit, n_bad, n_uniform))   # the metadata, and the pixels
+    # the units (docs/src/cli/index.md, Units): nJy and AB magnitudes when calibrated, else the file's own
+    flux_unit, mag_system, zeropoint, flux_scale = jy_per_unit === nothing ? (_flux_step_complete(meta) ? "MJy/sr" : "DN/s", "instrumental", 0.0, 1.0) :
+                                                   ("nJy", "AB", 31.4, 1 / (jy_per_unit * 1e9))
+    return merge(md, (; data = image_data, dq, err, var_poisson, weight, flux_unit, mag_system, zeropoint, flux_scale, jy_per_unit, n_bad,
+                      n_uniform))   # the metadata, and the pixels
 end
 
 # The loader's name before the common loader API (`load_image` in every loader module).
@@ -168,7 +181,6 @@ end
 # The pixel area map from the GWCS: each pixel's solid angle (within its four corners) over the nominal pixel area the
 # calibration multiplies back (`jansky_per_flux_unit`), so that the two together give each pixel's own solid angle.
 function _wcs_area(wcs, meta, (ny, nx), fname)
-    wcs === nothing && throw(ArgumentError("$fname has no GWCS (meta.wcs), so area = :wcs (the default) is unavailable; give a CRDS area map, or area = nothing to read the file's arrays without a calibration"))
     p = get(meta, "photometry", nothing)
     nominal = p isa AbstractDict ? get(p, "pixel_area", nothing) : nothing
     nominal isa Real && isfinite(nominal) && nominal > 0 || throw(ArgumentError("$fname has no meta.photometry.pixel_area to normalize the GWCS's pixel areas by, so area = :wcs (the default) is unavailable; pass area = nothing to read the file's arrays without a calibration"))
@@ -210,15 +222,21 @@ function _meta_string(meta, keys...)
     return node === nothing ? nothing : String(string(node))
 end
 
-# The exposure's start, from the ISO time ASDF gives (`2026-09-29T19:58:33.129`, or with a space for the `T`), to the
-# millisecond: the whole string must be the time, so an offset or anything else after it is an error, not dropped.
-function _start_time(meta, fname)
-    s = _meta_string(meta, "exposure", "start_time")
-    s === nothing && return nothing
-    m = match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?$", strip(s))
-    m === nothing && throw(ArgumentError("$fname: meta.exposure.start_time $(repr(s)) is not an ISO time (yyyy-mm-ddTHH:MM:SS[.fff])"))
-    frac = m[3] === nothing ? "" : "." * first(m[3], 3)
-    return DateTime(m[1] * "T" * m[2] * frac)
+# A time of the exposure (`meta.exposure.<key>`), `(; time, mjd, scale)`, or `nothing` where the tree lacks it: the
+# time as a DateTime (to the millisecond), its MJD in its own scale (to the digits given), and the scale.  ASDF's time tag
+# holds the ISO time as a string, in UTC, or as a mapping with its `value` and `scale`.  The whole string must be the
+# time (`_iso_time`), so an offset or anything else after it is an error, not dropped.
+function _meta_time(meta, key, fname)
+    ex = get(meta, "exposure", nothing)
+    node = ex isa AbstractDict ? get(ex, key, nothing) : nothing
+    node === nothing && return nothing
+    s, scale = node isa AbstractDict ? (get(node, "value", ""), get(node, "scale", "utc")) : (node, "utc")
+    s, scale = String(string(s)), String(string(scale))
+    t = _iso_time(s)
+    t === nothing && throw(ArgumentError("$fname: meta.exposure.$key $(repr(s)) is not an ISO time (yyyy-mm-ddTHH:MM:SS[.fff])"))
+    mjd = _calendar_mjd(t.date, t.secs, scale)
+    mjd === nothing && throw(ArgumentError("$fname: meta.exposure.$key $(repr(s)) ($scale) is not a time: 23:59:60 exists only on a UTC day that ends with a leap second"))
+    return (; time = _datetime(t), mjd, scale)
 end
 
 """
@@ -280,7 +298,15 @@ The metadata of a Roman WFI Level 2 file, without reading its pixels:
 - `to_sky`: the map of its GWCS, `to_sky(y, x) -> (ra, dec)` (1-based pixels, degrees), used past its bounding box so
   that the image's outer edges (half a pixel beyond the edge pixels' centers) map too; `nothing` for a file without a
   GWCS (a synthetic file, say), and `wcs` the GWCS itself;
-- `band`, `detector`, `start_time`, `meta`: as [`load_image`](@ref) returns them.
+- `name`: the image's name ([`CrowdPhot.image_name`](@ref)), its file name without folders or extension;
+- `band`, `detector`, `start_time`, `meta`: as [`load_image`](@ref) returns them;
+- `epoch`: the middle of the exposure, halfway between `meta.exposure.start_time` and `end_time`, as a Modified Julian
+  Date in UTC, converted from the scale the file's times state (UTC unless a time says otherwise); `NaN` when the file
+  lacks either time;
+- `observer`: Roman's barycentric position in AU, on EME2000's axes (ICRS's within 0.03 arcsec), from
+  `meta.ephemeris`, carried by its velocity from the ephemeris's time to `epoch` when both are given (the ephemeris's
+  time is within seconds of the exposure, in which Roman moves under 1e-6 AU); `nothing` when the file has no ephemeris
+  or its position is not finite.
 
 [`load_image`](@ref) returns the same values, read by the same code.
 """
@@ -293,9 +319,34 @@ function _metadata(afr, fname)
     meta = afr["meta"]
     ny, nx = afr["data"].shape          # in Python's order: rows, then columns
     wcs = haskey(meta, "wcs") ? GWCS.parse_wcs(meta["wcs"]) : nothing
-    return (; ny = Int(ny), nx = Int(nx), wcs, to_sky = wcs === nothing ? nothing : sky_map(wcs, fname),
+    t0, t1 = _meta_time(meta, "start_time", fname), _meta_time(meta, "end_time", fname)
+    # halfway in TAI, which is continuous (an exposure may span a leap second), then UTC
+    epoch = t0 === nothing || t1 === nothing ? NaN : _tai_to_utc((_tai_mjd(t0.mjd, t0.scale) + _tai_mjd(t1.mjd, t1.scale)) / 2)
+    return (; name = image_name(fname), ny = Int(ny), nx = Int(nx), wcs, to_sky = wcs === nothing ? nothing : sky_map(wcs, fname),
             band = _meta_string(meta, "instrument", "optical_element"), detector = _meta_string(meta, "instrument", "detector"),
-            start_time = _start_time(meta, fname), meta)
+            start_time = t0 === nothing ? nothing : t0.time, epoch, observer = _observer(meta, epoch, fname), meta)
+end
+
+const AU_KM = 149_597_870.7
+
+# Roman's barycentric position (AU, on EME2000's axes, which are ICRS's within 0.03 arcsec) at the UTC MJD `epoch`, from
+# `meta.ephemeris` (km, km/s, at its UTC MJD `time`), carried to the epoch by its velocity; `nothing` without one.
+function _observer(meta, epoch, fname)
+    e = get(meta, "ephemeris", nothing)
+    e isa AbstractDict || return nothing
+    known(v) = v isa Real && isfinite(v)
+    pos = [get(e, "spatial_" * c, nothing) for c in ("x", "y", "z")]
+    all(known, pos) || return nothing
+    frame = get(e, "ephemeris_reference_frame", "EME2000")
+    uppercase(String(string(frame))) in ("EME2000", "ICRS", "J2000") ||
+        throw(ArgumentError("$fname: meta.ephemeris is in the frame $(repr(String(string(frame)))), not EME2000"))
+    p = SVector{3, Float64}(pos...)
+    vel = [get(e, "velocity_" * c, nothing) for c in ("x", "y", "z")]
+    t = get(e, "time", nothing)
+    if isfinite(epoch) && known(t) && all(known, vel)
+        p += SVector{3, Float64}(vel...) * ((epoch - t) * 86400)
+    end
+    return p / AU_KM
 end
 
 """

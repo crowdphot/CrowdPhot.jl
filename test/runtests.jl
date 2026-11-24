@@ -15,6 +15,7 @@ import CrowdPhot
 @safetestset "Empirical PSF models" include("psf/empirical_model_tests.jl")
 @safetestset "Gridded PSF model" include("psf/gridded_psf_tests.jl")
 @safetestset "PSF autocorrelation" include("psf/autocorrelation_tests.jl")
+@safetestset "Loaders: names and times" include("observatories/common_tests.jl")
 @safetestset "Roman" include("observatories/roman_tests.jl")
 @safetestset "Roman skycells" include("observatories/skycells_tests.jl")
 @safetestset "Sky areas, HEALPix and Gaia" include("sky_tests.jl")

@@ -1,6 +1,8 @@
 module CrowdPhot
 
 import ConstructionBase
+using Dates: Dates, DateTime
+import LeapSeconds
 using FillArrays: Fill
 import Krylov
 using LinearAlgebra: cholesky, cholesky!, ldiv!, mul!, diag, dot, norm, I, Symmetric, pinv, PosDefException, SingularException, svd, issuccess
@@ -24,7 +26,7 @@ export CurveOfGrowth, curve_of_growth, encircled_energy, radius_at_energy, norma
 # public, not exported: the catalog files' writer and reader (their methods are the Parquet2 extension's), and the
 # choice of an image's loader
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :write_catalog, :read_catalog, :image_loader, :load_metadata))
+    eval(Expr(:public, :write_catalog, :read_catalog, :image_name, :image_loader, :load_metadata, :load_image))
 end
 
 include("correlation.jl")
@@ -51,6 +53,7 @@ include("jointfit/Joint.jl")
 include("catalogs.jl")
 # Observatory-specific code is grouped by observatory to keep
 # specialized code organized within their respective observatory submodules.
+include("observatories/common.jl")
 include("observatories/roman/Roman.jl")
 include("observatories/generic_fits/GenericFITS.jl")
 include("observatories/loaders.jl")

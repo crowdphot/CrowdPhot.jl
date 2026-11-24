@@ -27,4 +27,6 @@ command line's `[images].loader = "auto"` does, and call its function.
 ```@docs
 image_loader
 load_metadata
+load_image
+image_name
 ```

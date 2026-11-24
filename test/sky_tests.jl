@@ -163,6 +163,7 @@ tan_header(ny, nx, ra, dec; scale = 3e-5) = Dict{String, Any}("NAXIS" => 2, "NAX
         @test_throws "no loader recognizes it" CrowdPhot.image_loader(joinpath(dir, "notes.txt"))
         @test_throws "wcs.asdf: no loader recognizes it" CrowdPhot.load_metadata(joinpath(dir, "wcs.asdf"))
         @test_throws "no such file" CrowdPhot.image_loader(joinpath(dir, "missing.fits"))
+        @test_throws "the generic_fits loader has no load_image yet" CrowdPhot.load_image(path)
         @test_throws "loader must be :auto or one of :roman, :generic_fits" CrowdPhot.load_metadata(path; loader = :hst)
         @test_throws "image.fits is not an ASDF file; is this a Roman file?" CrowdPhot.load_metadata(path; loader = :roman)   # a forced loader
         # the outline: n points per edge, the corners at the pixels' outer edges

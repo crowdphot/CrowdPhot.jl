@@ -137,13 +137,17 @@ end
     @compile_workload begin
         mktempdir() do dir
             l2 = joinpath(dir, "l2.asdf")
+            wcs = Roman.GWCS.parse_fits_wcs(Dict{String, Any}("NAXIS" => 2, "NAXIS1" => 8, "NAXIS2" => 8, "CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN",
+                                                        "CRPIX1" => 4.5, "CRPIX2" => 4.5, "CRVAL1" => 268.5, "CRVAL2" => -28.6,
+                                                        "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5))
             Roman.ASDF.save(l2, Dict("roman" => Dict(
-                "meta" => Dict("exposure" => Dict("effective_exposure_time" => 1.0)),
+                "meta" => Dict("exposure" => Dict("effective_exposure_time" => 1.0), "instrument" => Dict("optical_element" => "F146"),
+                               "wcs" => wcs),
                 "data" => nd(rand(Float32, 8, 8), "float32"),
                 "err" => nd(ones(Float16, 8, 8), "float16"),
                 "var_poisson" => nd(ones(Float16, 8, 8), "float16"),
                 "dq" => nd(zeros(UInt32, 8, 8), "uint32"))))
-            Roman.load_image(l2; area = nothing)      # a synthetic file without a GWCS
+            Roman.load_image(l2; area = nothing)      # a synthetic file, without its calibration
             Roman.load_area(l2)
 
             ep = joinpath(dir, "epsf.asdf")
