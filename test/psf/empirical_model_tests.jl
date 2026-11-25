@@ -330,3 +330,21 @@ end
     s4 = only(extract_stars(img4, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0))
     @test isfinite(s4.flux) && s4.flux > 0
 end
+
+@testset "ePSF builder: local_bkg" begin
+    extract_stars = CrowdPhot.PSF.extract_stars
+    img = fill(5.0, 21, 21); img[11, 11] += 100.0
+    # the default: the median of the cutout's edge pixels; local_bkg = false: 0, for a background-subtracted image
+    @test only(extract_stars(img, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0)).bkg == 5.0
+    @test only(extract_stars(img, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0, local_bkg = false)).bkg == 0.0
+    @test only(extract_stars(img, [11.0], [11.0], 3; drop_edge = true, rad = 3.0, local_bkg = false)).bkg == 0.0
+    # through fit_psf (both methods), with each star's background held fixed: it stays 0
+    ys, xs = [16.3, 16.7, 47.2, 48.6], [15.8, 48.1, 16.4, 47.5]
+    prf = CircularGaussianPRF(; y = 0.0, x = 0.0, fwhm = 2.4, flux = 1.0, bkg = 0.0)
+    sim = [sum(2e4 * evaluate(prf, i - yk, j - xk) for (yk, xk) in zip(ys, xs)) for i in 1:64, j in 1:64]
+    _, r1 = fit_psf(ImagePSF, sim, ys, xs; psf_rad = 6, fit_rad = 3, local_bkg = false, maxiters = 2)
+    @test all(iszero, r1.bkg)
+    inds = [(y0 - 6:y0 + 6, x0 - 6:x0 + 6) for (y0, x0) in ((16, 16), (17, 48), (47, 16), (49, 48))]
+    _, r2 = fit_psf(ImagePSF, sim, inds; y = ys, x = xs, psf_rad = 6, fit_rad = 3, local_bkg = false, maxiters = 2)
+    @test all(iszero, r2.bkg)
+end

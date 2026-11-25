@@ -143,16 +143,16 @@ function estimate_local_sky(image, inds)
 end
 
 """
-    estimate_initial_star_params(star, image; rad = nothing) -> EmpiricalStar
+    estimate_initial_star_params(star, image; rad = nothing, local_bkg = true) -> EmpiricalStar
 
-Estimate a star's background from the cutout edge and its flux from a
+Estimate a star's background from the cutout edge (or 0 with `local_bkg = false`) and its flux from a
 winsorized (98th-percentile-capped) aperture sum of background-subtracted
 pixels: within the circle of radius `rad` about the star (exact pixel overlap),
 or the whole cutout without one. Returns a new `EmpiricalStar` with updated
 `bkg` and `flux`.
 """
-function estimate_initial_star_params(star::EmpiricalStar{T}, image; rad = nothing) where {T}
-    bkg = estimate_local_sky(image, star.inds)
+function estimate_initial_star_params(star::EmpiricalStar{T}, image; rad = nothing, local_bkg::Bool = true) where {T}
+    bkg = local_bkg ? estimate_local_sky(image, star.inds) : zero(T)
     # The pixels as they are, negative ones included: clipping them at zero would add the noise's positive half over
     # the whole aperture (for a faint star in a 31 x 31 px cutout, several times its flux).  The circle of the builder's
     # fit_rad keeps that noise to the star's core.
@@ -194,7 +194,7 @@ function _normalize_cutout_inds(inds)
 end
 
 """
-    extract_stars(image, y, x, psf_rad; drop_edge=false, rad=nothing) -> Vector{EmpiricalStar}
+    extract_stars(image, y, x, psf_rad; drop_edge=false, rad=nothing, local_bkg=true) -> Vector{EmpiricalStar}
 
 Build per-star cutouts from an image and initial detector-pixel coordinates
 `y` and `x` (row and column, respectively).  The cutout bounding box extends
@@ -202,7 +202,7 @@ Build per-star cutouts from an image and initial detector-pixel coordinates
 ePSF construction. Each cutout gets initial centroid, flux, and background
 estimates, the flux within radius `rad` ([`estimate_initial_star_params`](@ref)).
 """
-function extract_stars(image, y, x, psf_rad; drop_edge::Bool, rad = nothing)
+function extract_stars(image, y, x, psf_rad; drop_edge::Bool, rad = nothing, local_bkg::Bool = true)
     ys = collect(y)
     xs = collect(x)
     length(xs) == length(ys) || throw(ArgumentError("`x` and `y` must have the same length"))
@@ -226,7 +226,7 @@ function extract_stars(image, y, x, psf_rad; drop_edge::Bool, rad = nothing)
         pix = vec(collect(CartesianIndices((ylo:yhi, xlo:xhi))))
         isempty(pix) && throw(ArgumentError("`psf_rad` leaves no usable pixels for star $k"))
         star = EmpiricalStar((ylo:yhi, xlo:xhi), pix, xk, yk, one(T), zero(T), true, false, T(Inf))
-        star = estimate_initial_star_params(star, image; rad)
+        star = estimate_initial_star_params(star, image; rad, local_bkg)
         push!(stars, star)
     end
     isempty(stars) && throw(ArgumentError("no usable stars remain after cutout extraction"))
@@ -234,13 +234,13 @@ function extract_stars(image, y, x, psf_rad; drop_edge::Bool, rad = nothing)
 end
 
 """
-    extract_stars(image, inds; x=nothing, y=nothing, rad=nothing) -> Vector{EmpiricalStar}
+    extract_stars(image, inds; x=nothing, y=nothing, rad=nothing, local_bkg=true) -> Vector{EmpiricalStar}
 
 Build per-star cutouts from explicit pixel ranges. `inds` may be one cutout
 `(yrange, xrange)` or an iterable of such cutouts. If `x` and `y` are omitted,
 each initial center is the midpoint of its cutout.
 """
-function extract_stars(image, inds; x = nothing, y = nothing, rad = nothing)
+function extract_stars(image, inds; x = nothing, y = nothing, rad = nothing, local_bkg::Bool = true)
     cutouts = _normalize_cutout_inds(inds)
     n = length(cutouts)
     if !isnothing(x) || !isnothing(y)
@@ -263,7 +263,7 @@ function extract_stars(image, inds; x = nothing, y = nothing, rad = nothing)
         yk = isnothing(y) ? T((first(yr) + last(yr)) / 2) : T(y[k])
         pix = vec(collect(CartesianIndices((yr, xr))))
         star = EmpiricalStar((yr, xr), pix, xk, yk, one(T), zero(T), true, false, T(Inf))
-        star = estimate_initial_star_params(star, image; rad)
+        star = estimate_initial_star_params(star, image; rad, local_bkg)
         push!(stars, star)
     end
     isempty(stars) && throw(ArgumentError("`inds` must contain at least one cutout"))
@@ -900,7 +900,7 @@ end
 # ==============================================================================
 
 """
-    fit_psf(ImagePSF, image, y, x; psf_rad, fit_rad=psf_rad, kwargs...) -> (psf, result)
+    fit_psf(ImagePSF, image, y, x; psf_rad, fit_rad=psf_rad, local_bkg=true, kwargs...) -> (psf, result)
 
 Build a single empirical ePSF from stars in `image`, starting from initial
 detector-pixel coordinates `y` and `x`. `kwargs` are passed to the ePSF builder
@@ -918,19 +918,24 @@ depend on their brightness (brighter-fatter, non-linearity) weigh no more than
 the rest.  Without S/N weighting, faint stars add noise without adding much information;
 give only stars well above the noise (on simulated images, S/N above about 100
 gave an ePSF within a few percent of the truth, and stars down to S/N 10
-doubled its error).  `fit_bkg = true` fits each star's background in its
-cutout, which absorbs part of the PSF's wings (on the same images the ePSF
-then held 75% of the light); leave it `false` when the image's background has
-been subtracted.
+doubled its error).
+
+Each star's background is the median of its cutout's edge pixels (at `psf_rad`), held fixed while its position and
+flux are fitted.  That edge holds the star's own wings and, in a crowded field, unresolved stars, so the estimate is
+too high and the ePSF's wings come out too low (on a crowded Roman image they vanished beyond about 3.5 px, and their
+light went into the core).  For an image whose background has already been subtracted, `local_bkg = false` sets each
+star's background to 0.  `fit_bkg = true` fits each star's background in its cutout instead, which absorbs part of the
+PSF's wings (on simulated images the ePSF then held 75% of the light).
 """
 function fit_psf(
         ::Type{ImagePSF}, image::AbstractMatrix, y, x;
         psf_rad::Real,
         fit_rad::Real = psf_rad,
         drop_edge::Bool = true,
+        local_bkg::Bool = true,
         kwargs...
     )
-    stars = extract_stars(image, y, x, psf_rad; drop_edge, rad = fit_rad)
+    stars = extract_stars(image, y, x, psf_rad; drop_edge, rad = fit_rad, local_bkg)
     return build_epsf(image, stars; psf_radius = psf_rad, fit_rad, kwargs...)
 end
 
@@ -938,8 +943,9 @@ function fit_psf(
         ::Type{ImagePSF}, image::AbstractMatrix, inds;
         x = nothing, y = nothing, psf_rad::Real,
         fit_rad::Real = psf_rad,
+        local_bkg::Bool = true,
         kwargs...
     )
-    stars = extract_stars(image, inds; x, y, rad = fit_rad)
+    stars = extract_stars(image, inds; x, y, rad = fit_rad, local_bkg)
     return build_epsf(image, stars; psf_radius = psf_rad, fit_rad, kwargs...)
 end
