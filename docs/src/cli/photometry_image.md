@@ -232,9 +232,25 @@ In Julia, the same is [`CrowdPhot.PSF.broaden`](@ref)`(psf, σ)`, with `σ` a nu
 
 **`bootstrap`** (planned). `"empirical"`, the default with `model`: the starting PSF only finds the stars. The stage
 runs the joint fitter twice: first a single detection pass with the starting PSF and no refinement, whose catalog
-gives each source's S/N and its quality and shape statistics; from it the good, bright, isolated stars (S/N above
-100) build an empirical ePSF (CrowdPhot.PSF's ePSF builder, `fit_psf`, at the first pass's positions, without
-per-star backgrounds); then the stage's own fit, with its passes and refinement, starts from that ePSF. `"none"`,
+gives each source's S/N and its quality and shape statistics; from it the good, bright, isolated stars build an
+empirical ePSF (CrowdPhot.PSF's ePSF builder, `fit_psf`, at the first pass's positions); then the stage's own fit,
+with its passes and refinement, starts from that ePSF. The builder's stars:
+- S/N above 100, no masked pixel in the cutout, and isolated: no source within the cutout's half-width plus 1.5 px
+  brighter than a thirtieth of the star (fainter neighbors are allowed, so thousands of bright stars still pass on a
+  confusion-limited Roman detector);
+- not outliers from the stellar locus in sharpness (low), `chisq / npix` (high, in log), or `compactness_core` (low),
+  each 3 robust sigma from the candidates' running median in magnitude. The statistics are measured against the
+  start, so the locus trends with magnitude; on a sparse Roman detector these cuts removed the galaxies and fragments
+  of bright stars among the candidates.
+
+The builder stacks the stars' raw cutouts (neighbors included: the clipped median rejects their cores; cutouts cleaned
+of neighbors with a start that lacks wings did worse) of the data minus the first pass's background, with no per-star
+background (`fit_psf`'s `local_bkg = false`: each star's own sky, the median of its cutout's edge, holds its wings and
+unresolved stars, and stripped the ePSF's wings, by up to 16% of the flux in a confusion-limited field). Whether to smooth the ePSF is
+chosen on held-out stars: the stage builds with and without smoothing from half the stars, fits the other half with
+each, keeps the better, and builds the final ePSF from all of them. The builder's smoothing kernel spans 5 cells of the
+oversampled grid, so 5 / oversampling native pixels: on Roman's F158 (FWHM 1.3 px) it helped a noisy stack at
+oversampling 4, did nothing for a good one, and biased the core at 2. `"none"`,
 the default with `file` or a Roman CRDS ePSF: the starting PSF goes straight into the fit and refinement. With
 `model`, `"none"` uses the analytic profile itself as the PSF.
 
@@ -257,9 +273,13 @@ crowded fields refining beyond `fit_rad` diverged over many passes, the fit seei
 neighbors' subtraction; it remains an option.
 
 **Open:**
-- which statistics choose the bootstrap's stars beyond S/N and isolation (`crowding`, `sharpness`, `chisq` against
-  its locus, `npix`), to be tested on real images with galaxies, saturation and defects.
-- `oversampling`'s default: 2 suited the tests' few hundred bright stars (4 needs about four times as many).
+- `oversampling`'s default: 2 suited the simulated tests' few hundred bright stars, but on Roman F158 (a sparse
+  and a crowded detector) 4 fitted held-out stars best, even with under 3 stars per phase, given the cuts.
+  It could be chosen on held-out stars as smoothing is; the warning threshold above (15 per phase) is then too strict.
+- `size`'s default (4 FWHM) suits a seeing-limited Moffat but not Roman's diffraction wings: 4 FWHM of F158 is 6 px,
+  and Roman's CRDS ePSF puts about 8% of its light beyond 7 px. The built ePSF is normalized within its stamp, so that
+  light goes into its core and fluxes come out low by about as much; refinement cannot restore it (it keeps each
+  phase's light within its window).
 
 ### The per-image astrometric fit
 
