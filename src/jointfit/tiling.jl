@@ -171,6 +171,10 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
         throw(ArgumentError("max_memory needs density: sources per frame px², a number or a function of frame (u, v), e.g. from pre-pass catalogs"))
     # each tile would refine its own copy of a detector's PSF, discontinuous at tile edges
     options.psf_refine === nothing || throw(ArgumentError("psf_refine is not supported by tiled fits; refine with fit_joint_multipass"))
+    # tiles start from an empty catalog: no warm start (initial_catalog), so there is nothing to fit without detection
+    options.detect || throw(ArgumentError("detect = false is not supported by tiled fits, which start without a catalog; warm-start fit_joint_multipass"))
+    # a PSF too small for the fit stamp would fail every tile; a plan from footprints alone has no PSFs, and each tile checks
+    psfs === nothing || _check_psf_extent(psfs, options.fit.fit_rad, keep)
     (overlap === :auto || (overlap isa Integer && overlap >= 0)) ||
         throw(ArgumentError("overlap must be :auto or a non-negative integer, got $(repr(overlap))"))
     oa = _auto_overlap(fps[keep], psfs === nothing ? nothing : psfs[keep], frame, options)
@@ -334,7 +338,8 @@ A tile that throws (other than an interrupt) is recorded in `tiles` and the run 
 function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; tile_size::Integer = TILE_SIZE, overlap = :auto,
         backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, product_eltype::Type{<:AbstractFloat} = Float32,
         options::JointLoopOptions = JointLoopOptions(), show_trace::Bool = false, products = (), coadd_options::NamedTuple = (;),
-        on_error::Symbol = :continue, columns = ())
+        on_error::Symbol = :continue, columns = (), initial_catalog = nothing)
+    initial_catalog === nothing || throw(ArgumentError("initial_catalog is not supported by fit_joint_tiled; warm-start fit_joint_multipass"))
     on_error in (:continue, :throw) || throw(ArgumentError("on_error must be :continue or :throw"))
     o = options
     t_total = @elapsed begin

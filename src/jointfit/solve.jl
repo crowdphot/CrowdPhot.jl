@@ -7,7 +7,8 @@
 
 Fitter settings, mirroring the single-image simultaneous fitter's keywords.
 
-- `fit_rad = 3`: fit-stamp half-width (native pixels): each source is fit over its `(2 fit_rad + 1)²` stamp
+- `fit_rad = 3`: fit-stamp half-width (native pixels): each source is fit over its `(2 fit_rad + 1)²` stamp.  A
+  tabulated PSF must reach it (its stamp half-width at least `fit_rad`), else the fit throws
 - `model_rad = :auto`, `model_rad_nsigma = 0.5`, `model_rad_max = nothing`: model half-width rule, as in the
   single-image fitter: `model_rad` and `model_rad_max` are half-widths in native pixels.  `model_rad_max = nothing` caps the radius at the
   PSFs' extent: a tabulated PSF's stamp half-width, ±10 FWHM for an
@@ -280,7 +281,7 @@ end
 end
 
 """
-    fit_pass(sc, θ, rt, o, λ; n_new = 0, work = LinearizeWork(sc)) -> (; θ, damping, lin, stats)
+    fit_pass(sc, θ, rt, o, λ; n_new = 0, work = LinearizeWork(sc), fixed = nothing) -> (; θ, damping, lin, stats)
 
 `o.linearizations` damped Gauss-Newton steps from `θ` with the single-image fitter's
 schedule: the damping `λ` floored at `damping_init` when `n_new` sources were just added, divided by
@@ -290,10 +291,11 @@ linearization.  Trial costs use the linearization's anchors, model radii and cos
 first and last trial's gain ratio (actual / predicted cost change, [`predicted_change`](@ref); ~1
 where the linearization describes the cost, ≤ 0 for a rejected step whose predicted decrease did not
 happen) as `gain_first` and `gain_last` (NaN without trials), and `n_capped`, the trials made with the
-flux cap (`max_flux_step`).
+flux cap (`max_flux_step`).  `fixed`, a device vector nonzero for each source whose position is held, takes those
+positions out of every linearization (`fix_positions!`), so they do not move.
 """
 function fit_pass(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, o::JointFitOptions, λ::Real;
-        n_new::Integer = 0, work::LinearizeWork = LinearizeWork(sc)) where {T}
+        n_new::Integer = 0, work::LinearizeWork = LinearizeWork(sc), fixed = nothing) where {T}
     be = sc.backend; P, N = size(θ)
     n_new > 0 && (λ = max(λ, o.damping_init))
     cgw = CGWork(be, T, P * N, N)
@@ -305,7 +307,7 @@ function fit_pass(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, o::
         # the previous linearization before its replacement is allocated; the trial's cost read has synchronized
         lin === nothing || free!(lin)
         # synchronize so t_lin holds linearize's kernels, not t_solve (cg!'s first reduction waits for them anyway)
-        t_lin += @elapsed (lin = linearize(sc, θ, rt, work; o.fit_rad, o.stamp_budget, o.grad_support); KA.synchronize(be))
+        t_lin += @elapsed (lin = fix_positions!(linearize(sc, θ, rt, work; o.fit_rad, o.stamp_budget, o.grad_support), fixed, be); KA.synchronize(be))
         cost = lin.cost
         l == 1 && (cost_start = cost)
         accepted = false

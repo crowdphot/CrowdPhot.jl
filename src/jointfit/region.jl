@@ -39,7 +39,8 @@ A region no image reaches, or whose windows have no usable pixel, throws.  `opti
 function fit_joint_region(images::AbstractVector{<:JointImage}, region; frame::Union{Nothing, TanGrid} = nothing, scale = nothing,
         overlap = :auto, options::JointLoopOptions = JointLoopOptions(), products = (), coadd_options::NamedTuple = (;),
         product_eltype::Type{<:AbstractFloat} = Float32, backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, show_trace::Bool = false,
-        columns = ())
+        columns = (), initial_catalog = nothing)
+    initial_catalog === nothing || throw(ArgumentError("initial_catalog is not supported by fit_joint_region; warm-start fit_joint_multipass"))
     isempty(images) && throw(ArgumentError("no images"))
     (frame === nothing || scale === nothing) || throw(ArgumentError("give `frame` or `scale`, not both: a frame has its own scale"))
     options.psf_refine === nothing || throw(ArgumentError("psf_refine is not supported by fit_joint_region: refine with fit_joint_multipass on cutouts"))

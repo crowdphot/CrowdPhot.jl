@@ -42,4 +42,5 @@ import CrowdPhot
 @safetestset "Joint cutouts" include("jointfit/cutout_tests.jl")
 @safetestset "Joint background covariance" include("jointfit/bkgcov_tests.jl")
 @safetestset "Joint statistics" include("jointfit/statistics_tests.jl")
+@safetestset "Joint warm start" include("jointfit/warmstart_tests.jl")
 @safetestset "Doctests" include("doctests.jl")

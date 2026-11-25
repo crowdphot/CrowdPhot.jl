@@ -450,6 +450,45 @@ free!(lin::Linearization) = foreach(KA.unsafe_free!, (lin.g, lin.D, lin.hdiag, l
     end
 end
 
+# Fixed positions (`JointLoopOptions(initial_fixed_positions)`): the (u, v) of a source with `fixed[s] != 0` leave the
+# equilibrated system exactly.  Its gradient entries are zero, its own block's position rows and columns the identity,
+# and its raw diagonal 0 (so the error estimates leave the coordinates out, for it and as a neighbor); every pair
+# block loses those rows where it is the row source and those columns where it is the column source, since CG reads
+# both `Ho` and its transpose.  CG from x = 0 then keeps the position entries at exactly 0.
+@kernel function fix_own_kernel!(g, Hd, hdiag, @Const(fixed))
+    s = @index(Global)
+    if fixed[s] != 0
+        T = eltype(Hd); P = size(Hd, 1)
+        for k in 1:2
+            g[k, s] = zero(T); hdiag[k, s] = zero(T)
+            for c in 1:P
+                Hd[k, c, s] = zero(T); Hd[c, k, s] = zero(T)
+            end
+            Hd[k, k, s] = one(T)
+        end
+    end
+end
+
+@kernel function fix_pair_kernel!(Ho, @Const(row), @Const(nbr), @Const(fixed))
+    q = @index(Global)
+    T = eltype(Ho); P = size(Ho, 1)
+    if fixed[row[q]] != 0
+        for c in 1:P, k in 1:2; Ho[k, c, q] = zero(T); end
+    end
+    if fixed[nbr[q]] != 0
+        for k in 1:2, r in 1:P; Ho[r, k, q] = zero(T); end
+    end
+end
+
+"Remove the fixed sources' positions from `lin` (`fixed`: a device vector, nonzero for a fixed source; `nothing`: none)."
+function fix_positions!(lin::Linearization, fixed, be)
+    fixed === nothing && return lin
+    N = size(lin.g, 2); np = size(lin.Ho, 3)
+    N > 0 && launch!(fix_own_kernel!, be, N, lin.g, lin.Hd, lin.hdiag, fixed)
+    np > 0 && launch!(fix_pair_kernel!, be, np, lin.Ho, lin.pat.row, lin.pat.nbr, fixed)
+    return lin
+end
+
 @kernel function equilibrate_pair_kernel!(Ho, @Const(D), @Const(row), @Const(nbr))
     q = @index(Global)
     P = size(D, 1)

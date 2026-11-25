@@ -77,6 +77,14 @@
   grows in proportion to the number of images per band.  Requires `fit.grad_support = :fit`
 - `background_covariance_tol = 0.01`: how close to the best this background model allows each flux error is
   certified to be (relative excess); it states the result's accuracy and rarely needs changing
+- `detect = true`: `false` skips detection in every pass, so the run fits, prunes, and refines the sources of
+  `fit_joint_multipass`'s `initial_catalog` only (the `initial_catalog` is required). The growth rule does not
+  apply, so the run takes `max_iter` passes
+- `initial_prune = true`: if `false`, never drops a source of `initial_catalog` for its significance. Such a source is
+  not pruned below `prune_snr_min`, wins a close pair against a detected source (two given sources both stay), and is
+  kept by the terminal step even when its combined flux is not positive. A source no pixel constrains is still dropped
+- `initial_fixed_positions = false`: `true` holds every source of `initial_catalog` at its given position, so only
+  its fluxes are fitted (detected sources stay free)
 """
 Base.@kwdef struct JointLoopOptions
     detector::JointDetector = JointDetector()
@@ -101,6 +109,9 @@ Base.@kwdef struct JointLoopOptions
     psf_refine::Union{Nothing, PSFRefineOptions} = nothing
     background_covariance::Bool = false
     background_covariance_tol::Float64 = 0.01
+    detect::Bool = true
+    initial_prune::Bool = true
+    initial_fixed_positions::Bool = false
     # the background options are checked when the options are made (`_background_settings`, which also resolves them)
     function JointLoopOptions(args...)
         o = new(args...)
@@ -299,12 +310,18 @@ function _flux_significance(θh::AbstractMatrix, hdiag::AbstractMatrix)
     return js
 end
 
-"Keep mask: significance >= snr_min, then close pairs (greedy by significance)."
-function _prune_keep(θh, js, snr_min, separation)
-    keep = [isfinite(j) && j >= snr_min for j in js]
+"""
+Keep mask: finite parameters and significance >= snr_min, then close pairs (greedy by significance).  `protect[s]`:
+kept whatever its finite significance, and kept in every close pair (protected sources are not tested against
+each other).
+"""
+function _prune_keep(θh, js, snr_min, separation, protect = nothing)
+    prot(s) = protect !== nothing && protect[s]
+    keep = [all(isfinite, view(θh, :, s)) && isfinite(js[s]) && (prot(s) || js[s] >= snr_min) for s in eachindex(js)]
     n_snr = count(!, keep)
     ix = _sep_index(separation); n_close = 0
-    for s in sort(findall(keep); by = s -> -js[s])
+    for s in findall(keep); prot(s) && _sep_add!(ix, θh[1, s], θh[2, s]); end
+    for s in sort(filter(!prot, findall(keep)); by = s -> -js[s])
         if _sep_hit(ix, θh[1, s], θh[2, s])
             keep[s] = false; n_close += 1
         else
@@ -312,6 +329,110 @@ function _prune_keep(θh, js, snr_min, separation)
         end
     end
     return keep, n_snr, n_close
+end
+
+"Why a given source `s` left the catalog in a pass's prune (`keep[s]` false), by the precedence of `initial_dropped`."
+_prune_reason(θh, js, s, o::JointLoopOptions) = !all(isfinite, view(θh, :, s)) ? :nonfinite : !isfinite(js[s]) ? :unconstrained :
+                                                 o.initial_prune && js[s] < o.prune_snr_min ? :pruned_snr : :pruned_close
+
+"""
+`fit_joint_multipass`'s `initial_catalog`, validated: `θ` (`nparams x N`, unknown fluxes 0), `known` (`B x N`, false
+where a flux is to be seeded), and the `psf_star` and `psf_reserve` flags (`nothing` without the column).  Its
+columns are read as properties (a NamedTuple of vectors, a StructArray such as a run's catalog, a DataFrame).
+"""
+function _initial_catalog(tbl, sc::JointScene{T}) where {T}
+    for c in (:u, :v); c in Symbol.(propertynames(tbl)) || throw(ArgumentError("initial_catalog needs a column $c (frame coordinates)")); end
+    # only the columns read here (a run's catalog has dozens more)
+    names = filter(in(Symbol.(propertynames(tbl))), [:u, :v, (Symbol(:flux_, b) for b in sc.bands)..., :psf_star, :psf_reserve])
+    cols = NamedTuple{Tuple(names)}(Tuple(collect(getproperty(tbl, c)) for c in names))
+    N = length(cols.u); B = nbands(sc)
+    all(c -> length(c) == N, cols) || throw(ArgumentError("initial_catalog's columns must have equal lengths"))
+    θ = zeros(2 + B, N); known = trues(B, N)
+    num(c, i) = (x = cols[c][i]; x isa Real ? Float64(x) : x === missing ? NaN : throw(ArgumentError("initial_catalog column $c row $i is not a number: $(repr(x))")))
+    for (k, c) in enumerate((:u, :v)), i in 1:N
+        x = num(c, i)
+        isfinite(T(x)) || throw(ArgumentError("initial_catalog column $c row $i is not finite in $T: $x"))
+        θ[k, i] = x
+    end
+    for (b, band) in enumerate(sc.bands)
+        c = Symbol(:flux_, band)
+        if c in names
+            for i in 1:N
+                x = num(c, i)
+                isnan(x) && (known[b, i] = false; continue)
+                isfinite(T(x)) || throw(ArgumentError("initial_catalog column $c row $i is not finite in $T: $x"))
+                θ[2 + b, i] = x
+            end
+        else
+            known[b, :] .= false
+        end
+    end
+    flag(c) = c in names ? Bool[x isa Bool ? x : throw(ArgumentError("initial_catalog column $c must hold Bools, got $(repr(x))")) for x in cols[c]] : nothing
+    return (; θ, known, psf_star = flag(:psf_star), psf_reserve = flag(:psf_reserve))
+end
+
+"""
+How far a tabulated PSF reaches from its center in its shortest direction (native px): over its four table edges and,
+for a `GriddedPSFModel`, over every node.  `Inf` for an analytic PSF, which has no edge.
+"""
+_psf_reach(p) = Inf
+_psf_reach(p::GriddedPSFModel) = minimum(_psf_reach, p.psfs)
+function _psf_reach(p::ImagePSF)
+    ny, nx = size(p.data); sx, sy = p.oversampling; ox, oy = p.origin.x, p.origin.y   # as PSF.extent reads them
+    return Float64(min((oy - 1) / sy, (ny - oy) / sy, (ox - 1) / sx, (nx - ox) / sx))
+end
+
+"""
+A tabulated PSF (an `ImagePSF`, or a `GriddedPSFModel` of them) must reach the fit stamp's edge in every direction
+(images `idx` of `psfs`).  Beyond its table a PSF is 0, so a smaller table can only be a wrong input (its oversampling
+or size, say), which would bias every fit rather than just shorten the stamps.
+"""
+function _check_psf_extent(psfs, fit_rad, idx = eachindex(psfs))
+    for e in idx
+        r = _psf_reach(psfs[e])
+        r >= fit_rad || throw(ArgumentError("image $e's PSF table reaches $(round(r; digits = 2)) px from its center (in its shortest " *
+                                            "direction), less than fit_rad = $fit_rad px; set fit_rad <= $(floor(Int, r)), or check the PSF " *
+                                            "(its oversampling and size)"))
+    end
+    return nothing
+end
+
+"""
+Which sources of `θ` have a usable pixel (positive weight) within their fit stamp (half-width `R`) in some image,
+as `linearize` builds the stamps (`stamp_eligible_kernel!`, `stamp_pixel`); `w` is the scene's weight on the host.
+"""
+function _supported(sc::JointScene, θ::AbstractMatrix, rt::RadiusTable, R::Integer, w = Array(sc.weight))
+    N = size(θ, 2); E = nimages(sc)
+    N == 0 && return Bool[]
+    fp = footprint(sc, to_device(sc.backend, eltype(sc), θ), rt)
+    ay, ax, mR = Array(fp.ay), Array(fp.ax), Array(fp.mR); foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
+    return map(1:N) do s
+        any(1:E) do e
+            mR[s, e] > 0 || return false
+            ny, nx = sc.dims[e]; o = sc.offsets[e]
+            any(w[o + i + (j - 1) * ny] > 0 for j in max(1, ax[s, e] - R):min(nx, ax[s, e] + R), i in max(1, ay[s, e] - R):min(ny, ay[s, e] + R))
+        end
+    end
+end
+
+"""
+Seed the unknown fluxes of the given sources (`known[b, s]` false) as `_detect_new` seeds a new peak's: the
+detector's flux without its local level at the source's position, on the residual of a background estimated with
+the known fluxes modeled.  Where no image of the band has data the seed is 0, as for new detections.
+"""
+function _seed_fluxes!(θh, known, st, o::JointLoopOptions)
+    sc = st.sc; T = eltype(sc); B = nbands(sc)
+    todo = findall(s -> !all(view(known, :, s)), axes(θh, 2))
+    isempty(todo) && return θh
+    _backgrounds!(st, to_device(sc.backend, T, θh), 1, o)        # the unknown fluxes are 0, so they model nothing
+    uv = to_device(sc.backend, T, θh[1:2, todo])
+    jp = Array(joint_point(_without_level(st.jd), sc, st.det_data, st.det_iv, uv))
+    for (k, s) in enumerate(todo), b in 1:B
+        known[b, s] && continue
+        x = jp[3 + b, k]
+        θh[2 + b, s] = isfinite(x) ? Float64(x) : 0.0
+    end
+    return θh
 end
 
 # Rough peak memory (bytes) of a pass over `npix` image pixels of `E` images in `B` bands with N sources and
@@ -326,7 +447,8 @@ _memory_estimate(sc::JointScene, N, np) = _memory_estimate(length(sc.data), nima
 
 """
     fit_joint_multipass(images, frame; backend = KernelAbstractions.CPU(), T = Float64, product_eltype = Float32,
-                        options = JointLoopOptions(), show_trace = false, products = (), coadd_options = (;), columns = ()) -> NamedTuple
+                        options = JointLoopOptions(), show_trace = false, products = (), coadd_options = (;), columns = (),
+                        initial_catalog = nothing) -> NamedTuple
 
 Joint multipass photometry of `images` (`JointImage`s) with source positions on `frame`.
 Results are reproducible run to run and across thread counts; `backend`, `T` and package versions change
@@ -360,6 +482,18 @@ times `t_estimate`, `t_solve` and `t_steps`.
 An unknown name, or one whose option is off, throws.  `t_setup`, `t_final` and `t_statistics` (part of `t_final`) are
 the seconds spent.
 
+`initial_catalog` starts the run from given sources (a warm start) instead of an empty catalog. Its columns are read
+by name, so it may be a NamedTuple of vectors, a `StructArray` such as a run's `catalog`, or a DataFrame. `u` and `v`
+(frame px) are required; sky positions convert with `world_to_grid(frame, ra, dec)`. A band's `flux_<band>` is its
+starting flux, and a missing column, `NaN`, or `missing` means the flux is unknown, which the run then seeds as it
+seeds a new detection's. `psf_star` flags the stars that `PSFRefineOptions(star_selection = :flagged)` may use, and
+`psf_reserve` sets the refinement's reserved stars. Other columns are ignored. The first pass's background is
+estimated with the given sources modeled, and `JointLoopOptions`' `detect`, `initial_prune`, and
+`initial_fixed_positions` control detection, the given sources' pruning, and their positions. The catalog then gains
+`initial_row`, and `initial_dropped` lists the given sources the run dropped and why (see
+[Joint Output](@ref joint_output)); without an `initial_catalog` it is `nothing`. A warm start is a new fit from the
+given catalog, not a continuation of the run that made it.
+
 `products` lists the arrays to return, on the host in `product_eltype` regardless of `T` (the image
 counts `:nimg` and `:coadd_nimg` in `Int32`), at the final catalog (the background and RMS are
 the terminal pass's, the ones the final fit used); `products.grid` is always the detection grid
@@ -382,8 +516,12 @@ the terminal pass's, the ones the final fit used); `products.grid` is always the
 """
 function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGrid; backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64,
         product_eltype::Type{<:AbstractFloat} = Float32, options::JointLoopOptions = JointLoopOptions(), show_trace::Bool = false, products = (),
-        coadd_options::NamedTuple = (;), columns = ())
+        coadd_options::NamedTuple = (;), columns = (), initial_catalog = nothing)
     o = options
+    warm = initial_catalog !== nothing
+    o.detect || warm || throw(ArgumentError("detect = false needs an initial_catalog: there is nothing to fit"))
+    o.psf_refine !== nothing && o.psf_refine.star_selection === :flagged && !warm &&
+        throw(ArgumentError("psf_refine star_selection = :flagged needs an initial_catalog with a psf_star column"))
     products = _check_run_args(o, products, coadd_options)
     request = _catalog_request(columns, o)
     _check_epochs(images, request)
@@ -392,6 +530,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         _check_bands(sc.bands, request)
         psfs = [im.psf for im in images]; offs = [Float64.(im.origin) for im in images]
         f = o.fit
+        _check_psf_extent(psfs, f.fit_rad)
         rt = RadiusTable(sc, psfs, [im.weight for im in images]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
         jd = JointDetection(sc, psfs, offs, o.detector; weights = o.band_weights)
         bset = _background_settings(o.background)
@@ -408,46 +547,81 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
                 det_data, det_iv, psfs, offs, ivs)
         groups = o.psf_refine === nothing ? nothing : _refine_setup(sc, psfs, o.psf_refine, f.fit_rad)
     end
-    P = nparams(sc)
+    P = nparams(sc); B = nbands(sc)
     θh = zeros(P, 0); born = Int[]; disc = NTuple{3, Float64}[]   # (u, v, pass pruned)
     # reserved PSF stars, drawn per source at detection in detection order; the last refinement's star rows
     rrng = groups === nothing ? nothing : Random.MersenneTwister(o.psf_refine.reserve_seed)
     resv = Bool[]; psf_stars = nothing
+    # warm start: each source's initial_catalog row (0: detected) and psf_star flag, and the given sources dropped
+    irow = Int32[]; pstar = Bool[]; dropped = (; initial_row = Int32[], pass = Int[], reason = Symbol[]); uv0 = zeros(2, 0)
+    drop!(rows, pass, why) = (append!(dropped.initial_row, rows); append!(dropped.pass, fill(pass, length(rows))); append!(dropped.reason, fill(why, length(rows))))
+    if warm
+        ini = _initial_catalog(initial_catalog, sc)
+        groups !== nothing && o.psf_refine.star_selection === :flagged && ini.psf_star === nothing &&
+            throw(ArgumentError("psf_refine star_selection = :flagged needs a psf_star column in initial_catalog"))
+        sup = _supported(sc, ini.θ, rt, f.fit_rad)
+        drop!(Int32.(findall(!, sup)), 0, :no_support)
+        θh = ini.θ[:, sup]; irow = Int32.(findall(sup)); n = length(irow); born = zeros(Int, n); uv0 = ini.θ[1:2, :]
+        pstar = ini.psf_star === nothing ? falses(n) : ini.psf_star[sup]
+        resv = ini.psf_reserve !== nothing ? ini.psf_reserve[sup] : rrng === nothing ? falses(n) : rand(rrng, n) .< o.psf_refine.reserve_frac
+        _seed_fluxes!(θh, ini.known[:, sup], st, o)
+        nd = let ix = _sep_index(o.min_separation), c = 0
+            for s in 1:n; _sep_hit(ix, θh[1, s], θh[2, s]) ? (c += 1) : _sep_add!(ix, θh[1, s], θh[2, s]); end; c
+        end
+        nd > 0 && @info "initial_catalog: $nd sources lie within min_separation = $(o.min_separation) of another given source"
+    end
+    n_given = length(irow)
+    # fixed positions: out of every fit's solve (`fixed`), and restored from the input after each fit and refinement,
+    # in Float64 (a fit in T = Float32 would round them)
+    fixpos = warm && o.initial_fixed_positions
+    restore!(θ) = (fixpos && for s in axes(θ, 2); irow[s] > 0 && (θ[1, s] = uv0[1, irow[s]]; θ[2, s] = uv0[2, irow[s]]); end; θ)
+    warm_h() = warm ? (; n_initial = n_given, n_initial_surviving = count(>(0), irow)) : (;)
+    no_det = (; u = Float64[], v = Float64[], flux = zeros(B, 0), n_peaks = 0, n_gated = 0, n_blend = 0, nd_cat = 0, nd_disc = 0)
     λ = f.damping_init; history = NamedTuple[]; converged = false; pass_run = 0; mem_warned = false
     for pass in 1:o.max_iter
         pass_run = pass
         t_bkg = @elapsed _backgrounds!(st, to_device(backend, T, θh), pass, o)
         o.discard_passes === nothing || filter!(d -> pass - d[3] <= o.discard_passes, disc)
-        t_det = @elapsed dn = _detect_new(st, θh, disc, o, pass)
+        t_det = @elapsed dn = o.detect ? _detect_new(st, θh, disc, o, pass) : no_det
         θh = hcat(θh, vcat(dn.u', dn.v', dn.flux)); append!(born, fill(pass, length(dn.u)))
         append!(resv, rrng === nothing ? falses(length(dn.u)) : rand(rrng, length(dn.u)) .< o.psf_refine.reserve_frac)
+        append!(irow, zeros(Int32, length(dn.u))); append!(pstar, falses(length(dn.u)))
         n_new = length(dn.u)
         # an empty catalog leaves the model blank, so every later pass would repeat this one exactly: done
         # (an empty field or tile is a result, not an error)
         if isempty(born)
-            push!(history, (; pass, dn.n_peaks, n_new = 0, n_catalog = 0))
+            push!(history, merge((; pass, dn.n_peaks, n_new = 0, n_catalog = 0), warm_h()))
             converged = true
             break
         end
-        t_fit = @elapsed r = fit_pass(sc, to_device(backend, T, θh), rt, f, λ; n_new, work = st.work)
+        # the given sources are new to the first fit's damping floor, as a cold run's first detections are
+        fx = fixpos ? to_device(backend, UInt8, irow .> 0) : nothing
+        t_fit = @elapsed r = fit_pass(sc, to_device(backend, T, θh), rt, f, λ; n_new = n_new + (pass == 1 ? n_given : 0), work = st.work, fixed = fx)
         mem_est = _memory_estimate(sc, size(r.θ, 2), size(r.lin.Ho, 3))
-        θh = Float64.(Array(r.θ)); λ = r.damping
+        θh = restore!(Float64.(Array(r.θ))); λ = r.damping
         hd = Array(r.lin.hdiag)
         js = _flux_significance(θh, hd)
         js[Array(r.lin.nimg) .== 0] .= NaN
-        free!(r.lin)                               # its host reads above have synchronized
-        keep, n_snr, n_close = _prune_keep(θh, js, o.prune_snr_min, o.prune_separation)
+        free!(r.lin); fx === nothing || KA.unsafe_free!(fx)   # the host reads above have synchronized
+        keep, n_snr, n_close = _prune_keep(θh, js, o.prune_snr_min, o.prune_separation, o.initial_prune ? nothing : irow .> 0)
         # pass 1 fits against a background that still holds every star's light, so its prunes include
         # real faint stars; logging them would block their re-detection for the rest of the run (on
-        # a crowded Roman tile, leaving them out kept 123 more true sources for 10 more spurious ones)
-        pass > 1 && for s in findall(!, keep); push!(disc, (θh[1, s], θh[2, s], pass)); end
-        θh = θh[:, keep]; born = born[keep]; resv = resv[keep]
+        # a crowded Roman tile, leaving them out kept 123 more true sources for 10 more spurious ones).
+        # Given sources were modeled in pass 1's background, so their prunes are logged
+        for s in findall(!, keep)
+            (pass > 1 || irow[s] > 0) && push!(disc, (θh[1, s], θh[2, s], pass))
+            irow[s] > 0 && drop!(irow[s], pass, _prune_reason(θh, js, s, o))
+        end
+        θh = θh[:, keep]; born = born[keep]; resv = resv[keep]; irow = irow[keep]; pstar = pstar[keep]
         psf_stars = _remap_psf_stars(psf_stars, keep)
         n_surv = count(==(pass), born)
         # PSF refinement after the prune (refining before it hurt on undithered data); the stars' updates are kept
         t_refine = 0.0; refine = nothing
         if groups !== nothing && pass in o.psf_refine.passes && size(θh, 2) > 0
-            t_refine = @elapsed (st, θh, refine, psf_stars) = _refine!(st, groups, θh, hd[:, keep], o; reserve = resv)
+            # the refinement moves fixed sources as nuisance parameters; their positions are restored after it
+            flagged = o.psf_refine.star_selection === :flagged ? pstar : nothing
+            t_refine = @elapsed (st, θh, refine, psf_stars) = _refine!(st, groups, θh, hd[:, keep], o; reserve = resv, flagged)
+            restore!(θh)
             rt = st.rt
             # the fit's arrays are still live during the refinement, whose groups run one at a time
             mem_est += maximum(g -> g.mem_est, refine)
@@ -459,6 +633,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         h = (; pass, dn.n_peaks, dn.n_gated, n_blend_rejected = dn.n_blend, n_dup_cat = dn.nd_cat, n_dup_disc = dn.nd_disc, n_new, n_pruned_snr = n_snr,
                n_pruned_close = n_close, n_catalog = length(born), n_new_surviving = n_surv, damping = λ, r.stats..., mem_est, t_bkg, t_det, t_fit,
                t_refine, refine)
+        h = merge(h, warm_h())
         push!(history, h)
         if show_trace
             println(Base.structdiff(h, (; refine = 0)))
@@ -473,17 +648,20 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
             converged = true
             break
         end
-        # growth after passes 1 and 2 is always large, so the rule starts at pass 3
-        if pass >= 3 && o.min_growth > 0 && n_surv <= o.min_growth * length(born)
+        # growth after passes 1 and 2 is always large, so the rule starts at pass 3; without detection nothing grows
+        if o.detect && pass >= 3 && o.min_growth > 0 && n_surv <= o.min_growth * length(born)
             converged = true
             break
         end
     end
     t_final = @elapsed begin
-        cat, prods, ok, bkgcov, forced, t_statistics = _terminal_and_finalize(st, θh, born, λ, pass_run + 1, o, products, coadd_options,
-                                                                              product_eltype, request)
+        cat, prods, ok, why, bkgcov, forced, t_statistics = _terminal_and_finalize(st, θh, born, λ, pass_run + 1, o, products, coadd_options,
+                                                                                   product_eltype, request; irow = warm ? irow : nothing,
+                                                                                   fixuv = fixpos ? [irow[s] > 0 ? uv0[k, irow[s]] : NaN for k in 1:2, s in eachindex(irow)] : nothing)
         psf_stars = _remap_psf_stars(psf_stars, ok)
+        for s in findall(!, ok); irow[s] > 0 && drop!(irow[s], pass_run + 1, why[s]); end
     end
+    initial_dropped = warm ? StructArray(map(x -> x[sortperm(dropped.initial_row)], dropped)) : nothing
     # every result is on the host: return the device memory now, since a GPU array's is otherwise held
     # until the GC finalizes it, which host memory pressure barely drives (a no-op on the CPU)
     bk = st.jd.banks
@@ -492,7 +670,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     psf_stars = psf_stars === nothing ? nothing : StructArray(merge((; row = psf_stars.col), Base.structdiff(psf_stars, (; col = 0))))
     maps = [_shift(m, im.origin) for (m, im) in zip(sc.maps, images)]      # in the parents' pixels
     return (; catalog = cat, bands = sc.bands, history, converged, products = prods, psfs = st.psfs, psf_stars, maps, background_covariance = bkgcov,
-            forced, t_setup, t_final, t_statistics)
+            forced, initial_dropped, t_setup, t_final, t_statistics)
 end
 
 # The `coadd_options` `fit_joint_multipass` passes to `coadd`, with the types a plan file reads them as.
@@ -579,17 +757,32 @@ The terminal pass (background, refit, no detection or pruning), finalize (with t
 error when `background_covariance` is on) and the requested products; the sources kept; and the background covariance's summary (`nothing` when
 off).  `request`: the optional catalog statistics (`_catalog_request`).
 """
-function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, products, coadd_options, product_eltype, request)
+function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, products, coadd_options, product_eltype, request; irow = nothing,
+        fixuv = nothing)
     sc = st.sc; be = sc.backend; T = eltype(sc); f = o.fit
     _backgrounds!(st, to_device(be, T, θh), pass, o)
-    ok = trues(size(θh, 2))
+    ok = trues(size(θh, 2)); why = fill(:ok, size(θh, 2))
     if size(θh, 2) > 0
-        r = fit_pass(sc, to_device(be, T, θh), st.rt, f, λ; work = st.work)
+        # fixuv: each fixed source's given position (NaN for the free ones)
+        fx = fixuv === nothing ? nothing : to_device(be, UInt8, isfinite.(view(fixuv, 1, :)))
+        r = fit_pass(sc, to_device(be, T, θh), st.rt, f, λ; work = st.work, fixed = fx)
         θh = Float64.(Array(r.θ))
+        fixuv === nothing || for s in axes(θh, 2); isfinite(fixuv[1, s]) && (θh[1:2, s] .= view(fixuv, :, s)); end
         js = _flux_significance(θh, Array(r.lin.hdiag))
-        free!(r.lin)
-        ok = [all(isfinite, view(θh, :, s)) && isfinite(js[s]) && js[s] > 0 for s in axes(θh, 2)]
-        θh = θh[:, ok]; born = born[ok]
+        free!(r.lin); fx === nothing || KA.unsafe_free!(fx)
+        given(s) = irow !== nothing && irow[s] > 0
+        # r.lin is from before the fit's last accepted step, so a given source that step moved off its last pixels
+        # still shows information there; nothing after this step would catch it.  A usable pixel has information, since
+        # a tabulated PSF reaches the fit stamp's edge (`_check_psf_extent`), except in a table's zero samples or the
+        # stamp's outer half pixel (its anchor is rounded): a source left only those is kept, with NaN errors
+        if irow !== nothing
+            sup = _supported(sc, θh, st.rt, f.fit_rad)
+            for s in axes(θh, 2); given(s) && !sup[s] && (js[s] = NaN); end
+        end
+        why = [!all(isfinite, view(θh, :, s)) ? :nonfinite : !isfinite(js[s]) ? :unconstrained :
+               js[s] > 0 || (given(s) && !o.initial_prune) ? :ok : :nonpositive for s in axes(θh, 2)]
+        ok = why .=== :ok
+        θh = θh[:, ok]; born = born[ok]; irow = irow === nothing ? nothing : irow[ok]; fixuv = fixuv === nothing ? nothing : fixuv[:, ok]
     end
     N = size(θh, 2); B = nbands(sc)
     σ = fill(NaN, 2 + B, N); uv_cov = fill(NaN, N); nimg = zeros(Int32, N)
@@ -597,14 +790,23 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
     if N > 0
         θd = to_device(be, T, θh)
         lin = linearize(sc, θd, st.rt, st.work; f.fit_rad, f.stamp_budget, f.grad_support)
+        fixed = fixuv === nothing ? nothing : isfinite.(view(fixuv, 1, :))
+        # fixed positions: the errors are conditional on them, except with the background covariance, whose correction
+        # (V_GLS - V_diagonal, positions free) needs the position-free base; there they are nuisance parameters
+        if fixed !== nothing && !o.background_covariance
+            fx = to_device(be, UInt8, fixed); fix_positions!(lin, fx, be); KA.synchronize(be); KA.unsafe_free!(fx)
+        end
         Σ = marginal_covariances(HostH(lin); k = o.error_neighbors)
         fp = lin.fp                       # work.model is the model at θh, on this footprint
         if o.background_covariance
             # θh's positions and fluxes and Σ updated in place; the sources moved, so the final model is rendered again
             (; stats, summary) = _bkgcov!(θh, Σ, st, lin, θd, o)
             bkgcov = summary
+            fixed === nothing || for s in axes(θh, 2); fixed[s] && (θh[1:2, s] .= view(fixuv, :, s)); end
             θd = to_device(be, T, θh); fp = footprint(sc, θd, st.rt); render!(st.work.model, sc, θd, fp)
         end
+        # fixed sources' position covariance is 0 (marginal_covariances leaves coordinates it omits NaN)
+        fixed === nothing || for s in axes(θh, 2); fixed[s] && (Σ[1:2, :, s] .= 0; Σ[:, 1:2, s] .= 0); end
         # the residual raw - bkg - model at the final positions and fluxes: the statistics measure it, the products share it
         launch!(post_background_kernel!, be, length(sc.data), st.det_data, st.det_iv, sc.data, st.bkg, st.work.model, st.rms, sc.weight)
         rendered = true
@@ -625,8 +827,8 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
     core = merge((; source_id = Int32.(1:N), u = θh[1, :], v = θh[2, :], ra = first.(radec), dec = last.(radec), u_err = σ[1, :], v_err = σ[2, :], uv_cov,
                   ra_err = getindex.(sky, 1), dec_err = getindex.(sky, 2), radec_cov = getindex.(sky, 3)),
                  perband(:flux, permutedims(θh[3:end, :])), perband(:flux_err, permutedims(σ[3:end, :])), (; significance = joint),
-                 perband(:significance, sb), (; nimg, pass_number = born))
+                 perband(:significance, sb), (; nimg, pass_number = born), irow === nothing ? (;) : (; initial_row = irow))
     :flux_forced in request && forced === nothing && (forced = _empty_forced())
-    return (_build_catalog(sc.bands, request, core, stats), _products(st, θh, products, coadd_options, product_eltype; rendered), ok, bkgcov,
+    return (_build_catalog(sc.bands, request, core, stats), _products(st, θh, products, coadd_options, product_eltype; rendered), ok, why, bkgcov,
             forced, t_statistics)
 end

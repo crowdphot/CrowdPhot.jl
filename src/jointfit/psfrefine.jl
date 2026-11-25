@@ -43,6 +43,9 @@ refined PSFs (`psfs`).  Not supported by `fit_joint_tiled`.
   of the band's PSF groups), a fixed random subset.  A finite `snr_max` excludes the brightest stars,
   e.g. when flux-dependent effects (non-linearity, brighter-fatter) make them fit any single PSF
   worse than their S/N implies and there are enough fainter stars to constrain the PSF
+- `star_selection = :snr`: `:flagged` limits the stars to the sources of `fit_joint_multipass`'s `initial_catalog`
+  whose `psf_star` column is true (a star choice made beforehand, e.g. from a first run's statistics); the S/N
+  range and `max_stars` still apply, so set them wide to keep the flagged set as given
 - `prior_width = 0.1`, `node_prior_width = 0.02`, `prior_floor = 1e-3`: prior on the correction of each sample of the reference
   PSF `P0` (its node samples): a part common to the group's nodes with scale
   `prior_width mean|P0| + prior_floor max P0` and one per node with scale `node_prior_width |P0| + prior_floor max P0`.  The defaults
@@ -113,6 +116,7 @@ Base.@kwdef struct PSFRefineOptions
     star_max_remove::Float64 = 0.01
     max_masked::Float64 = 0.25
     gauge::Symbol = :moment
+    star_selection::Symbol = :snr
 end
 
 function _check_refine_options(o::PSFRefineOptions)
@@ -122,6 +126,7 @@ function _check_refine_options(o::PSFRefineOptions)
     0 <= o.star_max_remove <= 1 || throw(ArgumentError("psf_refine star_max_remove must be in [0, 1]"))
     0 <= o.max_masked <= 1 || throw(ArgumentError("psf_refine max_masked must be in [0, 1]"))
     o.gauge in (:moment, :derivative) || throw(ArgumentError("psf_refine gauge must be :moment or :derivative, got :$(o.gauge)"))
+    o.star_selection in (:snr, :flagged) || throw(ArgumentError("psf_refine star_selection must be :snr or :flagged, got :$(o.star_selection)"))
     (o.star_nsigma === nothing || o.star_nsigma > 0) || throw(ArgumentError("psf_refine star_nsigma must be positive or nothing"))
     return o
 end
@@ -797,9 +802,9 @@ end
 
 const RF_CHUNK = 256          # stars per adjoint workgroup
 
-"Band `b`'s selected stars (catalog indices), shared by its PSF groups: snr_min <= S/N <= snr_max, a fixed random subset beyond max_stars."
-function _refine_select(snr, b, o::PSFRefineOptions)
-    cand = [s for s in axes(snr, 2) if o.snr_min <= snr[b, s] <= o.snr_max]
+"Band `b`'s selected stars (catalog indices), shared by its PSF groups: snr_min <= S/N <= snr_max, a fixed random subset beyond max_stars; `flagged[s]` false excludes a source (`star_selection = :flagged`)."
+function _refine_select(snr, b, o::PSFRefineOptions, flagged = nothing)
+    cand = [s for s in axes(snr, 2) if (flagged === nothing || flagged[s]) && o.snr_min <= snr[b, s] <= o.snr_max]
     length(cand) > o.max_stars && (cand = Random.shuffle(Random.MersenneTwister(b), cand)[1:o.max_stars])
     sort!(cand; by = s -> -snr[b, s])
     return cand
@@ -915,9 +920,9 @@ with residual, weight and model, the CSR lists between rows and stamp pixels and
 and entries, the adjoint's chunks and each window sample's list of adjoint partials.  `nothing` without selected stars.  `reserve` (per catalog
 source) marks reserved stars: in the step, their PSF coefficients are zero (`smask`).
 """
-function _refine_problem(st, g, θd, snr, ay, ax, mR, o::PSFRefineOptions; reserve = nothing)
+function _refine_problem(st, g, θd, snr, ay, ax, mR, o::PSFRefineOptions; reserve = nothing, flagged = nothing)
     sc = st.sc; be = sc.backend; T = eltype(sc)
-    cand = _refine_select(snr, g.band, o)
+    cand = _refine_select(snr, g.band, o, flagged)
     eimg = Int32[]; estar = Int32[]; erb = Int32[]
     for e in g.images, s in cand
         mR[s, e] > 0 || continue
@@ -1275,13 +1280,13 @@ const RF_SNR_EDGES = (20.0, 50.0, 200.0, Inf)
 
 """
 One refinement after a pass's fit and prune at catalog `θh` (`hd`: the fit's precision diagonal
-for `θh`; `reserve`: the reserved sources): every group's step, the node update, and the stars'
+for `θh`; `reserve`: the reserved sources; `flagged`: the sources that may be stars, `nothing` for all): every group's step, the node update, and the stars'
 updates combined over groups (positions by their information blocks, capped at `max_step`; band
 fluxes from their band's group).  Returns the updated state (PSF-dependent pieces rebuilt), `θh`
 with the star updates, per-group statistics, and one row per (star, group) of the step's stars
 (`col`: the star's column of `θh`).
 """
-function _refine!(st, groups, θh, hd, lo; reserve = nothing)
+function _refine!(st, groups, θh, hd, lo; reserve = nothing, flagged = nothing)
     o = lo.psf_refine; sc = st.sc; be = sc.backend; T = eltype(sc)
     N = size(θh, 2); B = nbands(sc)
     θd = to_device(be, T, θh)
@@ -1296,7 +1301,7 @@ function _refine!(st, groups, θh, hd, lo; reserve = nothing)
     nsb = length(RF_SNR_EDGES) - 1
     for (gi, g) in enumerate(groups)
         nbin = g.window + 1
-        t_build = @elapsed p = _refine_problem(st, g, θd, snr, ay, ax, mR, o; reserve)
+        t_build = @elapsed p = _refine_problem(st, g, θd, snr, ay, ax, mR, o; reserve, flagged)
         if p === nothing
             push!(stats, (; band = sc.bands[g.band], nsel = 0, n_reserve = 0, n_masked = 0, n_rejected = 0, rows = 0, iters = Int[], wfrac = NaN,
                           chi2_fit = NaN, chi2_reserve = NaN, prof_fit = fill(NaN, nbin, nsb), prof_reserve = fill(NaN, nbin, nsb), t_build, t_solve = 0.0,

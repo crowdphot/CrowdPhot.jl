@@ -22,7 +22,8 @@ The catalog is a `StructArray`, which is a Tables.jl table with one row per sour
 | `flux_<band>`, `flux_err_<band>` | the source's flux in each band, in that band's flux units, and its error |
 | `significance`, `significance_<band>` | the detection significance, over all bands and per band |
 | `nimg` (Int32) | the number of images with data at the source |
-| `pass_number` | the detection pass that found the source |
+| `pass_number` | the detection pass that found the source, or 0 for a source of the `initial_catalog` |
+| `initial_row` (Int32) | with an `initial_catalog` only: the source's row in it, or 0 for a source the run detected |
 | statistics | the joint statistics below: the default set, then those requested by `columns` |
 | `bkg_*_<band>` | with `options.background_covariance` (below) |
 
@@ -33,6 +34,22 @@ not (`spread_model`). An error column is the statistic's name with `_err` before
 The keyword `columns` adds statistics to the default set by name. A name ending in `_b` asks for the per-band
 version of a statistic that is pooled by default, such as `:spread_model_b`, which gives `spread_model_<band>` and
 `spread_model_err_<band>` for every band. An unknown name throws, listing the names available.
+
+### Warm starts
+
+With an `initial_catalog`, [`fit_joint_multipass`](@ref) also returns `initial_dropped`, a table with one row for
+each given source that is not in the catalog. Its columns are `initial_row`, the `pass` the source was dropped in (0
+before the fit), and the `reason`. A reason is one of `:no_support` (no usable pixel near the source in any image,
+so it is dropped before the fit), `:pruned_snr` or `:pruned_close` (the passes' pruning), `:nonpositive` (the final
+fit's combined flux is not positive), `:unconstrained` (the source lost every usable pixel during the fit), and
+`:nonfinite` (a numerical failure). Every row of the `initial_catalog` is in exactly one of `catalog.initial_row` and
+`initial_dropped.initial_row`. A starting catalog may therefore cover more sky than the images, and the result keeps
+only the sources inside them.
+
+With `initial_fixed_positions`, a given source's `u` and `v` are its given values exactly, and its position errors
+(`u_err`, `v_err`, `uv_cov`, and the sky's) are 0. Its flux error is then conditional on that position, except with
+`background_covariance`, which treats the fixed positions as free while it corrects the errors, so the flux errors
+there include the position's uncertainty.
 
 ### Sky errors
 
