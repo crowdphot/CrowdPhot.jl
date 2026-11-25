@@ -357,3 +357,28 @@ if get(ENV, "CROWDPHOT_TEST_MAST", "") in ("1", "true")
         @test all(i -> gaia_source_range(12, gaia_pixel(r.columns.source_id[i], 12))[1] <= r.columns.source_id[i], eachindex(r.columns.source_id))
     end
 end
+
+@testset "sky errors through any map" begin
+    J = CrowdPhot.Joint
+    sky_errors = CrowdPhot.Sky.sky_errors
+    to_world = J.grid_to_world          # the maps call it, not J.grid_to_world: a closure over the module looks it up per call
+    # against the closed form on a TanGrid (the joint catalog's): mid-sky, near the pole, across RA = 0
+    for (g, pts) in ((J.TanGrid(10.0, -30.0, 0.11, 4088, 4088), ((1.0, 1.0), (2044.5, 2044.5), (4088.0, 17.0))),
+                     (J.TanGrid(45.0, 89.9, 0.11, 4088, 4088), ((1.0, 4088.0), (500.0, 900.0))),
+                     (J.TanGrid(0.0001, 12.0, 0.11, 4088, 4088), ((2044.5, 2044.5), (2044.5, 2100.0))))
+        to_sky = (r, c) -> to_world(g, r, c)
+        for (r, c) in pts, (σu, σv, cuv) in ((0.01, 0.02, 0.0), (0.03, 0.01, 2e-4))
+            e = sky_errors(to_sky, r, c, σu, σv, cuv)
+            t = J._sky_errors(g, r, c, σu, σv, cuv)
+            @test all(isapprox.(e[1:2], t[1:2]; rtol = 1e-6)) && isapprox(e[3], t[3]; rtol = 1e-5, atol = 1e-6 * t[1] * t[2])
+        end
+    end
+    # NaN in, NaN out; no allocation; any map (an anisotropic linear one, in degrees per pixel)
+    g = J.TanGrid(10.0, -30.0, 0.11, 100, 100); to_sky = (r, c) -> to_world(g, r, c)
+    @test all(isnan, sky_errors(to_sky, 50.0, 50.0, NaN, 0.01, 0.0))
+    allocs(f, m::M) where {M} = (f(m, 50.0, 50.0, 0.01, 0.01, 0.0); @allocated f(m, 50.0, 50.0, 0.01, 0.01, 0.0))   # M: specialize on the map
+    @test allocs(sky_errors, to_sky) == 0
+    lin = (y, x) -> (100.0 + 2e-5 * x / cosd(20.0), 20.0 + 3e-5 * y)        # 2e-5 deg/px in α cos δ, 3e-5 in δ
+    e = sky_errors(lin, 0.0, 10.0, 0.1, 0.2, 0.0)                              # at δ = 20 exactly
+    @test isapprox(e[1], 2e-5 * 0.2; rtol = 1e-6) && isapprox(e[2], 3e-5 * 0.1; rtol = 1e-6) && abs(e[3]) < 1e-18
+end

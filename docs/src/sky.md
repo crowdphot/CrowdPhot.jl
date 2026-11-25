@@ -42,6 +42,7 @@ image's metadata: [`CrowdPhot.Roman.load_metadata`](@ref) a Roman L2 file's, and
 ```@docs
 footprint_polygon
 sky_map
+sky_errors
 ```
 
 ## HEALPix

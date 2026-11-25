@@ -59,3 +59,23 @@ function _icrs_wcs(wcs)
     any(isnothing, scale) && throw(ArgumentError("the WCS's celestial axes are in $(join(f.unit, " and ")), not in angle units"))
     return icrs, f.axes_order, scale
 end
+
+"""
+    sky_errors(to_sky, y, x, σy, σx, cyx; h = 0.5) -> (ra_err, dec_err, radec_cov)
+
+A position's covariance `[σy² cyx; cyx σx²]`, in the pixels `to_sky` takes, carried to the sky through the map
+`to_sky(y, x) -> (ra, dec)` (degrees): `(ra_err, dec_err, radec_cov)` in degrees and degrees², with `ra_err` the
+error of α times cos δ, as Gaia's `ra_error`.  The map's Jacobian is taken by central differences of `h` pixels, so
+any smooth map serves: a WCS, or one composed with a correction or a frame.  Their error is about (h / L)² relative,
+with L the scale over which the map's derivative changes, and rounding adds about 1e-9 for a 0.1″ pixel.  NaN in,
+NaN out.  Within about `h` pixels of a celestial pole, where α is undefined, the result is not meaningful.
+"""
+function sky_errors(to_sky::F, y, x, σy, σx, cyx; h::Real = 0.5) where {F}   # F: the keyword wrapper only passes to_sky on, so Julia would not specialize on it
+    (a1, d1), (a0, d0) = to_sky(y + h, x), to_sky(y - h, x)
+    (a3, d3), (a2, d2) = to_sky(y, x + h), to_sky(y, x - h)
+    c = cosd((d0 + d1) / 2)
+    dα(a, b) = rem(a - b, 360, RoundNearest)          # across RA = 0
+    J = SMatrix{2, 2}(c * dα(a1, a0), d1 - d0, c * dα(a3, a2), d3 - d2) / 2h
+    C = J * SMatrix{2, 2}(σy^2, cyx, cyx, σx^2) * J'
+    return sqrt(C[1, 1]), sqrt(C[2, 2]), C[1, 2]
+end

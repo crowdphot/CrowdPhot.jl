@@ -10,7 +10,7 @@ import Downloads
 import FITSIO
 import GWCS
 using LinearAlgebra: cross, dot, norm
-using StaticArrays: SVector
+using StaticArrays: SMatrix, SVector
 using XML: FlatNode, eachelement, tag, string_value
 
 export SkyPolygon, SkyCone, SkyArea, healpix_cover, footprint_polygon, query_gaia_dr3
@@ -22,7 +22,7 @@ include("tap.jl")
 include("gaia.jl")
 
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :healpix_center, :healpix_pixel, :healpix_max_radius, :healpix_npix, :healpix_ranges, :sky_vector, :sky_distance, :sky_map,
+    eval(Expr(:public, :healpix_center, :healpix_pixel, :healpix_max_radius, :healpix_npix, :healpix_ranges, :sky_vector, :sky_distance, :sky_map, :sky_errors,
               :TAPError, :tap_request, :read_votable, :GAIA_DR3_MAST, :GAIA_DR3_COLUMNS, :gaia_source_range, :gaia_pixel))
 end
 
