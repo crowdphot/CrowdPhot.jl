@@ -22,6 +22,9 @@ makedocs(;
     format = Documenter.HTML(;
         prettyurls = CI,
         assets = String[],
+        size_threshold_warn = 200 * 2^10,         # Documenter's defaults: 100 KiB, 200 KiB, and 500 KiB
+        size_threshold = 400 * 2^10,
+        search_size_threshold_warn = 2^20,
     ),
     authors = "Chris Garling",
     # repo = GitHub("crowdphot/CrowdPhot.jl"),
