@@ -236,6 +236,33 @@ function extent(model::ImagePSF{T}) where {T}
 end
 extent(model::ImagePSF, _) = extent(model) # ignore extra argument (fwhm_factor) if provided.
 
+"""
+    core_fwhm(psf::ImagePSF)
+    core_fwhm(image::AbstractMatrix; oversampling = 1)
+
+The width of a tabulated PSF's core in native pixels: the diameter of the circle whose area equals that of the samples
+at or above half the peak.  Unlike [`effective_fwhm`](@ref), it ignores the wings, so it does not grow with the stamp
+or the light the wings carry (on a Roman ePSF `effective_fwhm` is about 60% larger, and grows by half again as the
+stamp grows from 6 to 20 px).  A pixel-integrated PSF (an ePSF, a PRF) measures its integrated core, which is wider
+than the optical PSF's.  It counts samples, so it is quantized by the sample area: about ±2.5% in width at a FWHM of
+1.3 px and oversampling 4.
+
+```jldoctest
+julia> using CrowdPhot.PSF: core_fwhm
+
+julia> g = [exp(-4log(2) * ((y - 21)^2 + (x - 21)^2) / 10^2) for y in 1:41, x in 1:41];  # FWHM 10 samples
+
+julia> round(core_fwhm(g; oversampling = 4); digits = 2)                                 # 2.5 native px
+2.54
+```
+"""
+function core_fwhm(image::AbstractMatrix; oversampling::Real = 1)
+    pk = maximum(image)
+    pk > 0 || throw(ArgumentError("core_fwhm needs a positive peak, got $pk"))
+    return 2 * sqrt(count(>=(pk / 2), image) / oversampling^2 / π)
+end
+core_fwhm(psf::ImagePSF) = core_fwhm(psf.data; oversampling = sqrt(prod(psf.oversampling)))
+
 function effective_area(model::ImagePSF{T}) where {T}
     # The samples sit on a 1/oversampling lattice, so ∫P ≈ Σd/os² and ∫P² ≈ Σd²/os²; the ratio
     # does not assume the data are normalized (CRDS stamps loaded with `normalize = false` sum to

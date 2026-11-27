@@ -34,7 +34,8 @@ images' PSFs must be `ImagePSF`s or `GriddedPSFModel`s of them; the run's result
 refined PSFs (`psfs`).  Not supported by `fit_joint_tiled`.
 
 - `passes = 1:typemax(Int)`
-- `window = nothing`: half-width (native px) of the refinement box, by default the fit's `fit_rad`.
+- `window = nothing`: half-width (native px) of the refinement box, by default the fit's `fit_rad`.  The PSF tables
+  must reach 2 samples beyond it (the renderer's cubic stencil), else setup throws.
   Each star contributes its pixels within `min(window, model radius)`.  A window beyond `fit_rad` is logged
   as a warning: its samples outside the fit stamp are constrained only by this step and its prior,
   which can lead to the fit and the PSF refinement diverging when running many passes
@@ -46,6 +47,27 @@ refined PSFs (`psfs`).  Not supported by `fit_joint_tiled`.
 - `star_selection = :snr`: `:flagged` limits the stars to the sources of `fit_joint_multipass`'s `initial_catalog`
   whose `psf_star` column is true (a star choice made beforehand, e.g. from a first run's statistics); the S/N
   range and `max_stars` still apply, so set them wide to keep the flagged set as given
+- `wing_prior_width = Inf`, `wing_ramp = (2.5, 4.0)`: a smoothness prior on the PSF's wings, for building an ePSF out
+  to a wide `window` (the PSF bootstrap). It is a Gaussian prior of width `wing_prior_width` on each second difference
+  of the PSF itself (reference plus correction) along each axis of the oversampled grid, relative to the reference's
+  value there plus `prior_floor` times its peak, so a curvature is judged against the PSF's own level. Like the node
+  priors' widths, a larger width is a looser prior, and `Inf` turns it off. Useful widths are large (of order 10³):
+  where stars constrain the PSF their information far exceeds the prior's, which decides only what the data leave
+  nearly free, chiefly the per-phase grid pattern of sparsely sampled wings. A ramp scales it from 0 inside
+  `wing_ramp[1]` to 1 beyond `wing_ramp[2]`, in units of the reference's [`core_fwhm`](@ref
+  CrowdPhot.PSF.core_fwhm), leaving the core to the data. It damps the noise and the per-phase grid pattern a wide
+  window's sparsely constrained wings pick up. With it on, a `window` beyond `fit_rad` is not warned
+  about: that is the builder's deliberate choice, and the prior constrains the outer samples but does not make the
+  fit and the refinement agree there
+- `steps = 1`, `step_tol = nothing`: linearized steps per refinement. Each step re-renders the scene with the current
+  PSF and stars, rebuilds the problem from the current radii, and solves again. With `step_tol` the steps stop early
+  once no PSF changed by more than `step_tol` times its peak, provided the step's CG converged; a refinement that
+  uses all its steps without that logs a warning. Each step's record is in the refinement statistics (`steps`):
+  `dx_max` and `dx_rms` (the PSF change written, relative to the reference's peak and rms), `objective` (the MAP
+  objective's data, node-prior and wing-prior terms), `cg_converged`, `n_short` (the fraction of the stars' entries
+  whose render box stops short of the window, so their wing pixels are not fitted) and `support` (per 1 px ring of the
+  window, the median data, wing-prior and node-prior information per sample: where the data's falls below the
+  priors', the wings are the priors')
 - `prior_width = 0.1`, `node_prior_width = 0.02`, `prior_floor = 1e-3`: prior on the correction of each sample of the reference
   PSF `P0` (its node samples): a part common to the group's nodes with scale
   `prior_width mean|P0| + prior_floor max P0` and one per node with scale `node_prior_width |P0| + prior_floor max P0`.  The defaults
@@ -117,6 +139,10 @@ Base.@kwdef struct PSFRefineOptions
     max_masked::Float64 = 0.25
     gauge::Symbol = :moment
     star_selection::Symbol = :snr
+    wing_prior_width::Float64 = Inf
+    wing_ramp::NTuple{2, Float64} = (2.5, 4.0)
+    steps::Int = 1
+    step_tol::Union{Nothing, Float64} = nothing
 end
 
 function _check_refine_options(o::PSFRefineOptions)
@@ -127,6 +153,15 @@ function _check_refine_options(o::PSFRefineOptions)
     0 <= o.max_masked <= 1 || throw(ArgumentError("psf_refine max_masked must be in [0, 1]"))
     o.gauge in (:moment, :derivative) || throw(ArgumentError("psf_refine gauge must be :moment or :derivative, got :$(o.gauge)"))
     o.star_selection in (:snr, :flagged) || throw(ArgumentError("psf_refine star_selection must be :snr or :flagged, got :$(o.star_selection)"))
+    o.steps >= 1 || throw(ArgumentError("psf_refine steps must be >= 1, got $(o.steps)"))
+    o.step_tol === nothing || (isfinite(o.step_tol) && o.step_tol > 0) || throw(ArgumentError("psf_refine step_tol must be finite and > 0, got $(o.step_tol)"))
+    # Inf (any float type: the field is Float64) is off; NaN, 0 and -Inf are not widths
+    o.wing_prior_width > 0 || throw(ArgumentError("psf_refine wing_prior_width must be > 0 (Inf turns the prior off), got $(o.wing_prior_width)"))
+    r1, r2 = o.wing_ramp
+    isfinite(r2) && 0 <= r1 < r2 || throw(ArgumentError("psf_refine wing_ramp must satisfy 0 <= start < end, finite, got $(o.wing_ramp)"))
+    # the prior's fractional weights divide by |reference| + prior_floor * peak
+    isfinite(o.wing_prior_width) && !(isfinite(o.prior_floor) && o.prior_floor > 0) &&
+        throw(ArgumentError("psf_refine wing_prior_width needs a finite prior_floor > 0, got $(o.prior_floor)"))
     (o.star_nsigma === nothing || o.star_nsigma > 0) || throw(ArgumentError("psf_refine star_nsigma must be positive or nothing"))
     return o
 end
@@ -153,8 +188,10 @@ function _refine_group_setup(sc, g, imgs, band, nodes, window, o::PSFRefineOptio
     oyf, oxf = Float64(n1.origin.y), Float64(n1.origin.x)
     r0 = round(Int, oyf) - hw; c0 = round(Int, oxf) - hw; nw = 2hw + 1
     nd1, nd2 = size(n1.data)
-    (r0 >= 1 && c0 >= 1 && r0 + nw - 1 <= nd1 && c0 + nw - 1 <= nd2) ||
-        throw(ArgumentError("psf_refine window ($window px) exceeds the PSF's $(nd1)x$(nd2) node data"))
+    # the window and the 2-sample reach of the renderer's cubic stencil inside the table: the renderer clamps stencil
+    # indices to the table, so a clamped index that landed on a refined sample would make J x disagree with the render
+    (r0 >= 3 && c0 >= 3 && r0 + nw + 1 <= nd1 && c0 + nw + 1 <= nd2) ||
+        throw(ArgumentError("psf_refine window ($window px) and its 2-sample interpolation margin exceed the PSF's $(nd1)x$(nd2) node data"))
     N = length(g.psfs); ns = nw * nw
     ref = [Float64(nd.data[r0 + r - 1, c0 + c - 1]) for r in 1:nw, c in 1:nw, nd in g.psfs]
     τ = o.prior_floor * maximum(maximum(Float64, nd.data) for nd in g.psfs)
@@ -187,9 +224,66 @@ function _refine_group_setup(sc, g, imgs, band, nodes, window, o::PSFRefineOptio
     for c in 1:nw; ca[phx(c) + 1] == 0 && (ca[phx(c) + 1] = c); end
     hpsf = GriddedPSFModel([ImagePSF(copy(nd.data); origin = nd.origin, oversampling = nd.oversampling, fill_value = nd.fill_value) for nd in g.psfs],
                            g.grid_y, g.grid_x)
+    prior = isfinite(o.wing_prior_width) ? _wing_prior(g, ref, r0, c0, oyf, oxf, sx, sy, nw, τ, o, be, T) : nothing
     return (; images = imgs, band, nodes, window, N, sy, sx, r0, c0, nw, ref, Pk, gq = to_device(be, T, gq), ra = to_device(be, ra),
               ca = to_device(be, ca), rph = to_device(be, Int32[phy(r) + 1 for r in 1:nw]), cph = to_device(be, Int32[phx(c) + 1 for c in 1:nw]),
-              hpsf, xcur = zeros(N * ns))
+              hpsf, xcur = zeros(N * ns), prior,
+              srad = [hypot((r0 + r - 1 - oyf) / sy, (c0 + c - 1 - oxf) / sx) for r in 1:nw, c in 1:nw] |> vec)
+end
+
+"""
+The radial wing prior's weights for a group, on each node's window (`nw x nw x N`, the layout of `x`): at every
+interior sample, the weight of the second difference centered there along y (`wy`) and along x (`wx`),
+`a / (wing_prior_width · (|ref| + τ))²`, with `a` the ramp at the sample's radius (0 inside `wing_ramp[1]`, 1 beyond
+`wing_ramp[2]`, in units of the mean reference's `core_fwhm`).  Zero at the window's edge rows and columns, so no
+difference reaches outside it.  Returns those on the device with `S ref` and `diag(S)` (`S` the prior's normal
+matrix, `_wing_apply`) and the reference itself (`refv`).
+"""
+function _wing_prior(g, ref, r0, c0, oyf, oxf, sx, sy, nw, τ, o::PSFRefineOptions, be, ::Type{T}) where {T}
+    N = size(ref, 3)
+    P0 = sum(nd -> Float64.(nd.data), g.psfs) / N
+    maximum(P0) > 0 || throw(ArgumentError("psf_refine wing_prior_width needs a reference PSF with a positive peak"))
+    fw = PSF.core_fwhm(P0; oversampling = sqrt(sx * sy))
+    r1, r2 = o.wing_ramp .* fw
+    wy = zeros(nw, nw, N); wx = zeros(nw, nw, N)
+    for n in 1:N, c in 1:nw, r in 1:nw
+        den = abs(ref[r, c, n]) + τ
+        (isfinite(den) && den > 0) || throw(ArgumentError("psf_refine wing_prior_width: the reference's weight denominator |P0| + prior_floor·peak is $den"))
+        rad = hypot((r0 + r - 1 - oyf) / sy, (c0 + c - 1 - oxf) / sx)
+        w = clamp((rad - r1) / (r2 - r1), 0.0, 1.0) / (o.wing_prior_width * den)^2
+        1 < r < nw && (wy[r, c, n] = w)
+        1 < c < nw && (wx[r, c, n] = w)
+    end
+    refv = vec(ref)
+    dS = _wing_diag(wy, wx)
+    return (; wy = to_device(be, T, vec(wy)), wx = to_device(be, T, vec(wx)), sref = to_device(be, T, _wing_apply(refv, wy, wx)),
+              dS = to_device(be, T, dS), refv = to_device(be, T, refv), fwhm = fw, dS_host = dS)
+end
+
+# S v = Dᵀ diag(w) D v for the second differences along y and x on each node's window (host; the device kernel
+# rf_prior_kernel! applies the same sums)
+function _wing_apply(v::AbstractVector, wy::AbstractArray{<:Real, 3}, wx::AbstractArray{<:Real, 3})
+    nw, _, N = size(wy); V = reshape(v, nw, nw, N); out = zeros(nw, nw, N)
+    for n in 1:N, c in 1:nw, r in 1:nw
+        if 1 < r < nw
+            d = wy[r, c, n] * (V[r - 1, c, n] - 2V[r, c, n] + V[r + 1, c, n])
+            out[r - 1, c, n] += d; out[r, c, n] -= 2d; out[r + 1, c, n] += d
+        end
+        if 1 < c < nw
+            d = wx[r, c, n] * (V[r, c - 1, n] - 2V[r, c, n] + V[r, c + 1, n])
+            out[r, c - 1, n] += d; out[r, c, n] -= 2d; out[r, c + 1, n] += d
+        end
+    end
+    return vec(out)
+end
+
+function _wing_diag(wy, wx)
+    nw, _, N = size(wy); out = zeros(nw, nw, N)
+    for n in 1:N, c in 1:nw, r in 1:nw
+        1 < r < nw && (out[r - 1, c, n] += wy[r, c, n]; out[r, c, n] += 4wy[r, c, n]; out[r + 1, c, n] += wy[r, c, n])
+        1 < c < nw && (out[r, c - 1, n] += wx[r, c, n]; out[r, c, n] += 4wx[r, c, n]; out[r, c + 1, n] += wx[r, c, n])
+    end
+    return vec(out)
 end
 
 "Groups of the run's PSFs (the device's node sharing), each set up by `_refine_group_setup` with the window (`fit_rad` by default)."
@@ -197,7 +291,8 @@ function _refine_setup(sc::JointScene, psfs, o::PSFRefineOptions, fit_rad)
     _check_refine_options(o)
     sc.dev.psf isa DevGridded || throw(ArgumentError("psf_refine needs ImagePSF or GriddedPSFModel PSFs (not CircularGaussianPRF)"))
     window = something(o.window, fit_rad)
-    window > fit_rad && @warn "psf_refine window ($window px) exceeds fit_rad ($fit_rad px): the PSF samples outside the fit stamp are constrained only by the refinement and its prior, and can diverge over the passes"
+    # with the wing prior the wide window is deliberate (the PSF builder's): suppressed, not made safe
+    window > fit_rad && isinf(o.wing_prior_width) && @warn "psf_refine window ($window px) exceeds fit_rad ($fit_rad px): the PSF samples outside the fit stamp are constrained only by the refinement and its prior, and can diverge over the passes"
     gs = map(_as_gridded, psfs)
     units = [unit_psf(g, 0, 0) for g in gs]
     reps, slot = _groups((r, e) -> _same_content(units[r], units[e]), length(gs))   # as `device_psf`
@@ -489,6 +584,25 @@ end
 end
 
 # z[:, s] = Hi[:, :, s] r[:, s] per star.
+# The wing prior's S v on the x block (one work item per sample of every node's window, `x`'s layout): the second
+# differences centered at the sample and its neighbors along y and x, weighted (`_wing_prior`), as `_wing_apply`.
+@inline function _rf_d2(v, w, k, step)
+    return w[k] * (v[k - step] - 2v[k] + v[k + step])
+end
+@kernel function rf_prior_kernel!(out, @Const(v), @Const(wy), @Const(wx), nw, add::Bool)
+    k = @index(Global)
+    T = eltype(out)
+    q = (k - 1) % (nw * nw); r = q % nw + 1; c = q ÷ nw + 1
+    acc = zero(T)
+    r > 2 && (acc += _rf_d2(v, wy, k - 1, 1))
+    1 < r < nw && (acc -= 2 * _rf_d2(v, wy, k, 1))
+    r < nw - 1 && (acc += _rf_d2(v, wy, k + 1, 1))
+    c > 2 && (acc += _rf_d2(v, wx, k - nw, nw))
+    1 < c < nw && (acc -= 2 * _rf_d2(v, wx, k, nw))
+    c < nw - 1 && (acc += _rf_d2(v, wx, k + nw, nw))
+    out[k] = add ? out[k] + acc : acc
+end
+
 @kernel function rf_star_prec_kernel!(z, @Const(r), @Const(Hi))
     s = @index(Global)
     a = r[1, s]; b = r[2, s]; c = r[3, s]
@@ -1007,7 +1121,8 @@ function _refine_problem(st, g, θd, snr, ay, ax, mR, o::PSFRefineOptions; reser
     KA.synchronize(be)
     foreach(KA.unsafe_free!, (values(dv)..., pos, jac, ks, L, ph))
     Pmax = Int(maximum(bP))
-    return (; n, nf, nq, nr, nb, ns = ns_, stars, reserve = res, masked, smask, fstar, M = 64 * Pmax^2, nx = go, npart = po, nchunk = length(cb), d = dd, A, S, r, W, m)
+    return (; n, nf, nq, nr, nb, ns = ns_, stars, reserve = res, masked, smask, fstar, M = 64 * Pmax^2, nx = go, npart = po, nchunk = length(cb), d = dd, A, S, r, W, m,
+              n_short = count(<(g.window), erb))
 end
 
 # The operators' work buffers for problem p (Y padded for rf_adj_kernel!'s tiles).
@@ -1147,6 +1262,8 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
     rob!(ρ, e) = launch!(rf_robust_kernel!, be, p.nr, ρ, e, p.W, p.m, T(o.huber_z), T(o.model_error), T(o.reject_z))
     rob!(ρ, e)
     H = KA.zeros(be, T, 9, ns); Hi = KA.zeros(be, T, 9, ns); Bi = KA.zeros(be, T, N, N, nws); dJb = KA.zeros(be, T, np)
+    # the wing prior (nothing when off): S in the operator, -S ref in the right-hand side, diag(S) in the preconditioner
+    wp = g.prior; dJp = wp === nothing ? nothing : KA.zeros(be, T, np)
     # the gauge in the preconditioner's metric (rf_gauge_G_kernel!)
     nsub = g.sy * g.sx; K = 3N
     Gi = KA.zeros(be, T, K, K, nsub); cv = KA.zeros(be, T, K, nsub); yv = KA.zeros(be, T, K, nsub)
@@ -1161,6 +1278,7 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
         mul!_(tmp, tmp, Wρ)
         _rf_Jt!(vx(out), vy(out), tmp, p, g, buf, be)
         launch!(rf_block_kernel!, be, nws, vx(out), vx(v), Pk, N, nws, true)
+        wp === nothing || launch!(rf_prior_kernel!, be, np, vx(out), vx(v), wp.wy, wp.wx, g.nw, true)
         lc!(view(out, (np + 1):nz), view(out, (np + 1):nz), view(v, (np + 1):nz), 1, 1e-9)
         return out
     end
@@ -1178,12 +1296,14 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
                          p.d.ebatch, p.d.bP, p.fstar, T(o.model_error))
     rejected = copy(p.masked)
     cnts = KA.zeros(be, T, o.irls + 1)            # CG iterations per round, read with the diagnostics
+    r00 = 0.0
     for round in 0:o.irls
         mul!_(Wρ, p.W, ρ)
         # preconditioner: star blocks and, per sample, inv(diag(Jᵀ W J) + prior block)
         launch!(rf_sgather_kernel!, be, p.nf, buf.Y, Wρ, p.d.srow)
         launch!(rf_star_block_kernel!, be, ns, H, Hi, p.S, buf.Y, p.d.sptr, p.d.slist, p.d.soff, p.d.ebatch, p.d.bP)
         dJ = _rf_Jt!(dJb, nothing, Wρ, p, g, buf, be; sq = true)
+        dJ = wp === nothing ? dJ : (lc!(dJp, dJ, wp.dS, 1, 1); dJp)       # dJb keeps the data's own diagonal
         if N <= RF_NMAX
             launch!(rf_precond_kernel!, be, nws, Bi, dJ, Pk, N, nws)
         else
@@ -1196,6 +1316,7 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
         _rf_gauge_G!(Gi, Bi, g, be)
         mul!_(tmp, Wρ, t)
         _rf_Jt!(vx(b), vy(b), tmp, p, g, buf, be)
+        wp === nothing || lc!(vx(b), vx(b), wp.sref, 1, -1)
         lc!(r, b, Aop!(q, z), 1, -1); proj!(r)
         Mi!(zz, r); copyto!(pk, zz)
         # cg_iterations sweeps with the scalars on the device, no host read: once ‖r‖ <= cg_tol r0 a
@@ -1203,6 +1324,7 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
         fill!(sv, zero(T))
         a, bz = 1, 2
         ddot!(a, r, zz, 0); ddot!(RF_RR, r, r, 2)
+        round == 0 && (r00 = Float64(Array(view(sv, RF_R0:RF_R0))[1]))     # the step's initial residual, for cg_converged
         for _ in 1:o.cg_iterations
             Aop!(q, pk); proj!(q)
             ddot!(RF_PQ, pk, q, 3)
@@ -1231,10 +1353,26 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
     # per-star diagnostics at the solution
     lc!(e, t, _rf_J!(tmp, vx(z), vy(z), p, g, buf, be), 1, -1)
     rob!(ρ, e); starchi!()
+    # the step's record: whether its CG converged, and the MAP objective at the solution with the last round's weights,
+    # by term.  Converged: the last round met its own test (RF_ACT 0 once ‖r‖ <= cg_tol r0), or its final residual is
+    # within cg_tol of the step's initial one; the later rounds start near the solution, where their own relative test
+    # can be beyond the arithmetic (when the weights barely change)
+    svh = Array(sv); rfin = sqrt(max(Float64(svh[RF_RR]), 0.0))
+    # a NaN or Inf norm makes the device's comparison read as stopped: never convergence
+    cg_converged = isfinite(r00) && isfinite(rfin) && (svh[RF_ACT] == 0 || rfin <= o.cg_tol * r00)
+    mul!_(tmp, Wρ, e); obj_data = dot_(e, tmp) / 2
+    launch!(rf_block_kernel!, be, nws, vx(q), vx(z), Pk, N, nws, false); obj_pk = dot_(vx(z), vx(q)) / 2
+    obj_prior = 0.0
+    if wp !== nothing                               # ½ Pᵀ S P at P = ref + x, with S P = S ref + S x
+        launch!(rf_prior_kernel!, be, np, vx(q), vx(z), wp.wy, wp.wx, g.nw, false); lc!(vx(q), vx(q), wp.sref, 1, 1)
+        obj_prior = (dot_(wp.refv, vx(q)) + dot_(vx(z), vx(q))) / 2
+    end
     zh = Array(z); iters = Int.(Array(cnts))
     out = (; x = Float64.(zh[1:np]), d = Float64.(reshape(zh[(np + 1):nz], 3, ns)), H = Float64.(Array(H)), iters, wfrac,
-             chi2 = Float64.(Array(chi)), npix = Int.(Array(cnt)), rejected, prof = Float64.(Array(prof)), pcnt = Int.(Array(pcnt)))
+             chi2 = Float64.(Array(chi)), npix = Int.(Array(cnt)), rejected, prof = Float64.(Array(prof)), pcnt = Int.(Array(pcnt)),
+             cg_converged, objective = (; data = obj_data, pk = obj_pk, prior = obj_prior), dJ = Float64.(Array(dJb)))
     foreach(KA.unsafe_free!, (buf..., Pk, tmp, Wρ, ρ, e, H, Hi, Bi, Gi, cv, yv, r, q, zz, pk, b, z, t, part, sv, cnts, dJb, chi, cnt, prof, pcnt))
+    dJp === nothing || KA.unsafe_free!(dJp)
     return out
 end
 
@@ -1287,15 +1425,57 @@ with the star updates, per-group statistics, and one row per (star, group) of th
 (`col`: the star's column of `θh`).
 """
 function _refine!(st, groups, θh, hd, lo; reserve = nothing, flagged = nothing)
-    o = lo.psf_refine; sc = st.sc; be = sc.backend; T = eltype(sc)
+    o = lo.psf_refine; sc = st.sc; f = lo.fit
+    # a new vector, not setindex!: a run of plain ImagePSFs has a Vector{ImagePSF}, which cannot hold the GriddedPSFModels
+    psfs_now() = (hp = Dict(e => g.hpsf for g in groups for e in g.images); [get(hp, e, p) for (e, p) in enumerate(st.psfs)])
+    radii(psfs) = RadiusTable(sc, psfs, [im.weight for im in st.images]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
+    rt = st.rt; stats = []; rows = nothing; met = false
+    steplog = [NamedTuple[] for _ in groups]
+    for step in 1:o.steps
+        # a step is one sweep over every group at one catalog snapshot; it reads the radius table of the current PSF, as
+        # the next pass's fit would
+        step > 1 && (rt = radii(psfs_now()))
+        stats, rows, Δθ, rec = _refine_sweep(st, rt, groups, θh, hd, o; reserve, flagged)
+        θh = θh .+ Δθ
+        for (gi, r) in enumerate(rec); r === nothing || push!(steplog[gi], r); end
+        # a successful small step: some group had stars, and each such group's step was finite, its CG converged, and
+        # it changed the PSF by at most step_tol (a stalled or skipped solve is not convergence)
+        ran = filter(!isnothing, rec)
+        met = o.step_tol !== nothing && !isempty(ran) && all(r -> r.cg_converged && isfinite(r.dx_max) && r.dx_max <= o.step_tol, ran)
+        met && break
+    end
+    if o.step_tol !== nothing && !met
+        last = join(("$(sc.bands[g.band]): dx_max $(round(log[end].dx_max; sigdigits = 3)), CG $(log[end].cg_converged ? "converged" : "not converged")"
+                     for (g, log) in zip(groups, steplog) if !isempty(log)), "; ")
+        @warn "psf_refine took all $(o.steps) step(s) without one within step_tol = $(o.step_tol); last step per group: $(isempty(last) ? "no stars" : last)"
+    end
+    stats = [merge(st_g, (; steps = steplog[gi], steps_converged = met)) for (gi, st_g) in enumerate(stats)]
+    # the PSF-dependent pieces after the last step: radius table, detection banks, wing template (the device nodes are
+    # already updated)
+    psfs = psfs_now()
+    rt = radii(psfs)
+    bk = st.jd.banks
+    foreach(KA.unsafe_free!, (bk.P, bk.c, bk.cχ, bk.rng))
+    jd = JointDetection(sc, psfs, st.offs, lo.detector; weights = lo.band_weights)
+    tmpl = lo.gate > 0 ? wing_template(jd, sc, st.ivs; data = st.det_data, iv = st.det_iv) : nothing
+    return merge(st, (; rt, jd, tmpl, psfs)), θh, stats, rows
+end
+
+"""
+One step of the refinement: every group's problem built and solved at the catalog `θh` and radius table `rt`, the
+nodes written, and the stars' updates combined over the groups.  Returns the groups' statistics, the (star, group)
+rows, the catalog update `Δθ`, and per group the step's record (`nothing` for a group without stars).
+"""
+function _refine_sweep(st, rt, groups, θh, hd, o::PSFRefineOptions; reserve = nothing, flagged = nothing)
+    sc = st.sc; be = sc.backend; T = eltype(sc)
     N = size(θh, 2); B = nbands(sc)
     θd = to_device(be, T, θh)
-    fp = footprint(sc, θd, st.rt)
+    fp = footprint(sc, θd, rt)
     render!(st.work.model, sc, θd, fp)
     ay = Array(fp.ay); ax = Array(fp.ax); mR = Array(fp.mR)
     snr = [hd[2 + b, s] > 0 ? θh[2 + b, s] * sqrt(hd[2 + b, s]) : -Inf for b in 1:B, s in 1:N]
     Hp = zeros(3, N); gp = zeros(2, N); Hf = zeros(size(θh)); gf = zeros(size(θh))
-    stats = []
+    stats = []; rec = Vector{Any}(nothing, length(groups))
     rows = (; col = Int[], group = Int[], band = Symbol[], reserve = Bool[], rejected = Bool[], fit = Bool[], snr = Float64[],
               chi2 = Float64[], dof = Int[])
     nsb = length(RF_SNR_EDGES) - 1
@@ -1309,7 +1489,9 @@ function _refine!(st, groups, θh, hd, lo; reserve = nothing, flagged = nothing)
             continue
         end
         t_solve = @elapsed sol = _refine_solve(p, g, o, be, T)
+        x0 = copy(g.xcur)
         _refine_apply!(g, sol.x, sc)
+        rec[gi] = _refine_record(g, sol, p, x0)
         row = 2 + g.band
         for (i, s) in enumerate(p.stars)
             d = view(sol.d, :, i); h = view(sol.H, :, i)
@@ -1353,17 +1535,29 @@ function _refine!(st, groups, θh, hd, lo; reserve = nothing, flagged = nothing)
         Δθ[1, s] = du; Δθ[2, s] = dv
     end
     for i in eachindex(Hf); Hf[i] > 0 && (Δθ[i] = gf[i] / Hf[i]); end
-    # the PSF-dependent pieces: radius table, detection banks, wing template (the device nodes are already updated)
-    # a new vector, not setindex!: a run of plain ImagePSFs has a Vector{ImagePSF}, which cannot hold the GriddedPSFModels
-    hp = Dict(e => g.hpsf for g in groups for e in g.images)
-    psfs = [get(hp, e, p) for (e, p) in enumerate(st.psfs)]
-    f = lo.fit
-    rt = RadiusTable(sc, psfs, [im.weight for im in st.images]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
-    bk = st.jd.banks
-    foreach(KA.unsafe_free!, (bk.P, bk.c, bk.cχ, bk.rng))
-    jd = JointDetection(sc, psfs, st.offs, lo.detector; weights = lo.band_weights)
-    tmpl = lo.gate > 0 ? wing_template(jd, sc, st.ivs; data = st.det_data, iv = st.det_iv) : nothing
-    return merge(st, (; rt, jd, tmpl, psfs)), θh .+ Δθ, stats, rows
+    foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
+    return stats, rows, Δθ, rec
+end
+
+"""
+A group's step record: the PSF change actually written (`dx_max`, the largest |change| relative to the reference's
+peak; `dx_rms`, the rms change relative to the reference's rms), the MAP `objective` by term, whether the last round's
+CG converged, the fraction of the stars' entries whose render box stops short of the window (`n_short`), and the
+`support` diagnostic: per 1 native px ring of the window, the median over its samples of the data's diagonal, of the
+wing prior's, and of the node prior's.  The data's drops the cross terms between stars that read the same sample in the
+same pixel, which only stars within the cubic stencil's reach (4 samples) of each other do; there it is neither a
+bound nor a test.
+"""
+function _refine_record(g, sol, p, x0)
+    dx = g.xcur .- x0
+    nws = g.nw^2; ring = floor.(Int, g.srad) .+ 1; nring = maximum(ring)
+    dS = g.prior === nothing ? zeros(length(sol.dJ)) : g.prior.dS_host
+    med(v) = isempty(v) ? NaN : median(v)
+    ringmed(val) = [med([val(n, s) for n in 1:g.N for s in 1:nws if ring[s] == k]) for k in 1:nring]
+    support = (; data = ringmed((n, s) -> sol.dJ[(n - 1) * nws + s]), wing = ringmed((n, s) -> dS[(n - 1) * nws + s]),
+                 node = ringmed((n, s) -> g.Pk[n, n, s]))
+    return (; dx_max = maximum(abs, dx) / maximum(g.ref), dx_rms = sqrt(sum(abs2, dx) / sum(abs2, g.ref)), sol.objective,
+              sol.cg_converged, n_short = p.n_short / p.n, support)
 end
 
 # The (star, group) rows of a refinement after a catalog keep mask: rows of dropped stars removed,

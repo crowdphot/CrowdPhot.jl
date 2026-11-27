@@ -10,7 +10,7 @@ using StaticArrays: SA, SVector, MMatrix
 using Statistics: median, mean, quantile, std
 
 export AbstractPSFModel, AiryPSF, CircularGaussianPSF, GaussianPSF, CircularGaussianPRF, GaussianPRF, CircularMoffatPSF, MoffatPSF, ImagePSF, GriddedPSFModel
-export evaluate, evaluate_fg, centroid, integral, render, peak, amplitude, effective_area, effective_fwhm, fit_star, fit_psf, broaden
+export evaluate, evaluate_fg, centroid, integral, render, peak, amplitude, effective_area, effective_fwhm, core_fwhm, fit_star, fit_psf, broaden
 export LMResult, MADScale, FixedScale, MScale, estimate_scale, TukeyLoss, weight, KnownWeightsCovarianceEstimator, ReweightedCovarianceEstimator
 
 """AbstractPSFModel{T}: Abstract type for PSF models with element type `T`. All PSF models should be subtypes of this abstract type, and implement the following methods:"""
