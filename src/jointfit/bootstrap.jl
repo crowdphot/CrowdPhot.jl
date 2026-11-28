@@ -235,6 +235,12 @@ several-fold. Calling `LinearAlgebra.BLAS.set_num_threads(1)` beforehand avoids 
 of the result; by default every star builds it.  A start with several nodes (a `GriddedPSFModel`) is built into one
 constant ePSF, with a warning.
 
+For a PSF that varies across the detector, start the fit from a `GriddedPSFModel` whose nodes are all the result, for
+example `GriddedPSFModel(fill(psf, 9), ys, xs)` for a 3 x 3 grid at the positions `ys`, `xs`, and refine it there
+([`PSFRefineOptions`](@ref)). The refinement corrects each node within its window (`fit_rad` by default), where most of
+a PSF's spatial variation lies (on Roman's CRDS grids, about four fifths of it in all but the reddest band), while the
+wings stay common to the nodes.
+
 `report` holds the sizes (`R`, the padded reference's `Rp`, the FWHM used, the result's `core_fwhm`), the star counts
 after each cut (`stars`), the smoothing choice and its scores, the refinement's statistics and step records
 (`refine`), the fit's in-sample reduced χ² of the PSF stars (`chi2_fit`, from the warm-started fit's catalog, as
