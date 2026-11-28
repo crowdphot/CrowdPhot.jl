@@ -610,3 +610,12 @@ end
             Dict("photometry" => Dict("conversion_megajanskys" => nothing, "pixel_area" => nothing)))
     end
 end
+
+@testset "band_limit" begin
+    # D / λ_min in cycles per native pixel: 2.36 m, 0.11"/px, F146's 0.927 µm edge
+    @test CrowdPhot.Roman.band_limit("F146") ≈ 2.36 * deg2rad(0.11 / 3600) / 0.927e-6 rtol = 1e-9
+    @test CrowdPhot.Roman.band_limit(:F158) ≈ CrowdPhot.Roman.band_limit("f158")
+    @test CrowdPhot.Roman.band_limit("F087"; pixel_scale = 0.22) ≈ 2 * CrowdPhot.Roman.band_limit("F087")
+    @test CrowdPhot.Roman.band_limit("F087") > CrowdPhot.Roman.band_limit("F158") > CrowdPhot.Roman.band_limit("F213")
+    @test_throws "Roman.band_limit knows the imaging filters" CrowdPhot.Roman.band_limit("PRISM")
+end

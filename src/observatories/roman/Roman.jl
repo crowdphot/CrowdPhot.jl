@@ -29,10 +29,11 @@ include("io.jl")
 include("photom.jl")
 include("epsf.jl")
 include("skycells.jl")
+include("optics.jl")
 
 # The loader API every loader module provides, called qualified (`Roman.load_image`), so not exported.
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :recognizes, :load_image, :load_metadata))
+    eval(Expr(:public, :recognizes, :load_image, :load_metadata, :band_limit))
 end
 
 end # module Roman

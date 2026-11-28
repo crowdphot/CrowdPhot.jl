@@ -225,6 +225,14 @@ stamps = [ImagePSF(permutedims(view(data, :, :, i, spectral_idx, defocus_idx));
 model = GriddedPSFModel(stamps, afr["meta"]["pixel_y"] .- 3, afr["meta"]["pixel_x"] .- 3)
 ```
 
+## The filters' band limits
+
+[`band_limit`](@ref) gives an imaging filter's optical cutoff in cycles per native pixel, the frequency above which
+its ePSF has no power: `D θ / λ`, with `D = 2.36` m the aperture stop's diameter, `θ` the 0.11″ pixel scale in radians,
+and `λ` the filter's short-wavelength edge. For F062, 2.36 m × 5.33e-7 / 0.48 µm = 2.62 cycles per pixel.
+It is the `band_limit` of the PSF bootstrap's band prior ([`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf)):
+for F146, 1.36 cycles per pixel; F158, 0.91; F087, 1.66.
+
 ## Public API
 
 ```@docs
@@ -239,4 +247,5 @@ dq_mask_value
 parse_dq_mask
 bad_pixel_mask
 crds_gridded_epsf
+band_limit
 ```
