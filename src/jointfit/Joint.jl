@@ -18,6 +18,7 @@ using StructArrays: StructArrays, StructArray
 using SHA: sha256
 import TOML
 import FITSIO
+import ConstructionBase
 using LinearAlgebra: opnorm, dot, svd, Diagonal, cross, eigen, Symmetric, eigvals, det, tr, pinv, mul!
 import Random
 using Statistics: median, median!
@@ -30,7 +31,7 @@ using ..Background: MeanBackground, MedianBackground, SExtractorBackground, MMMB
 
 export TanGrid, world_to_grid, grid_to_world, oversample, fits_wcs, write_fits, PolyMap, JointImage, JointScene, cutout
 export JointDetector, JointFitOptions, JointLoopOptions, PSFRefineOptions, fit_joint_multipass, fit_joint_tiled, fit_joint_region, plan_tiles, coadd
-export ImageFootprint, fit_tile, merge_tiles, write_plan, read_plan, read_job
+export ImageFootprint, fit_tile, merge_tiles, write_plan, read_plan, read_job, bootstrap_psf
 export NeighborList, pairs_within, cross_pairs, nearest_within
 # Public but not exported (Julia 1.11+; on 1.10 they are simply internal): the options reader and writer, for the
 # command line (CrowdPhotCLI), which may use only public API since it can be installed with a later CrowdPhot.
@@ -58,6 +59,7 @@ include("bkgcov.jl")
 include("statistics.jl")
 include("tiling.jl")
 include("region.jl")
+include("bootstrap.jl")
 include("planfile.jl")
 
 end # module Joint

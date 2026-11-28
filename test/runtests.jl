@@ -44,4 +44,5 @@ import CrowdPhot
 @safetestset "Joint statistics" include("jointfit/statistics_tests.jl")
 @safetestset "Joint warm start" include("jointfit/warmstart_tests.jl")
 @safetestset "Joint PSF builder mode" include("jointfit/builder_tests.jl")
+@safetestset "Joint PSF bootstrap" include("jointfit/bootstrap_tests.jl")
 @safetestset "Doctests" include("doctests.jl")

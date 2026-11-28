@@ -167,7 +167,7 @@ with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
 | `format` | detected | overrides the detected format of `file` |
 | `model` | none | an analytic profile to tabulate as an ePSF (below): `{profile = "CircularMoffatPSF", fwhm = 4.2, beta = 2.8}` |
 | `broaden` | `0` | a Gaussian convolved into the starting PSF: σ (native px), `[σy, σx]`, or a table of either by band (below) |
-| `oversampling`, `size`, `nodes` | | the ePSF `model` is tabulated on (below) |
+| `oversampling`, `size`, `nodes` | `oversampling` and `size` required with the bootstrap | the ePSF `model` is tabulated on, `size` in FWHM; the bootstrap's sampling and half-width (below) |
 | `bootstrap` | `"empirical"` with `model`, else `"none"` | planned: build the start from the stars a first pass finds (below) |
 | `spectral_type` | `"G2V"` | Roman, CRDS ePSF: its spectral type |
 | `defocus` | `0` | Roman, CRDS ePSF: its defocus (waves; `0` is in focus) |
@@ -204,12 +204,19 @@ The profile is not fitted: it is tabulated once as an ePSF, integrated over the 
 is an ePSF like one read from a file. Its only purpose is to be close enough to the real PSF for the first detection
 pass to find good stars; PSF refinement then makes the PSF.
 
-- `oversampling` (default `4`): the ePSF's oversampling.
-- `size` (default 4 times the model's FWHM, the larger of `y_fwhm` and `x_fwhm` for an elliptical one, rounded up): the
-  half-width (native px) of the tabulated stamps, which are `2 size + 1` native pixels across, and of the ePSF the
-  bootstrap builds, which carries the PSF's wings; as in DAOPHOT, whose PSF RADIUS sets the extent of its empirical
-  PSF, it should reach somewhat beyond the visible extent of the brightest stars of interest.  For a Moffat profile
-  with beta 3, 4 FWHM leaves 0.3% of the light outside.
+- `oversampling`: the ePSF's oversampling. Required with the bootstrap (the default with `model`): undersampled
+  space data want 4, well-sampled ground data 2 or less (at 4 the stars are split over 16 sub-pixel phases for
+  nothing). With `bootstrap = "none"`, `4` by default.
+- `size`: the half-width of the stamps in units of the model's FWHM (the larger of `y_fwhm` and `x_fwhm` for an
+  elliptical one), `ceil(size × FWHM)` native px, the stamps `2 ceil(size × FWHM) + 1` native pixels across; for the
+  bootstrap, the half-width of the ePSF it builds, which carries the PSF's wings. Required with the bootstrap, since
+  the right value differs about twofold between data: about 9 for a space PSF with diffraction wings (12 px at
+  Roman's F146 and F158), about 4 for a seeing-limited one (a Moffat with beta 3 leaves 0.3% of its light beyond 4
+  FWHM). Too small loses the light beyond the stamp: the ePSF is normalized within it, so every flux comes out low by
+  about that light, silently (about 8% for Roman at 4 FWHM). As in DAOPHOT, whose PSF RADIUS sets the extent of its
+  empirical PSF, it should reach somewhat beyond the visible extent of the brightest stars of interest. With
+  `bootstrap = "none"`, `4` by default. In Julia, the bootstrap's [`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf)
+  takes it as `size_fwhm`.
 - `nodes` (default `[1, 1]`): the grid of ePSF nodes over the image, `[ny, nx]`, for a PSF that varies. The nodes
   are placed as STPSF places a grid's, evenly from the image's first pixel to its last in each direction, so a grid
   of CrowdPhot's looks like one of STPSF's; a single node sits at the image's center.
@@ -231,28 +238,43 @@ typically undesirable. Each image's σ is in its record, so changing `broaden` m
 In Julia, the same is [`CrowdPhot.PSF.broaden`](@ref)`(psf, σ)`, with `σ` a number or `(σy, σx)`.
 
 **`bootstrap`** (planned). `"empirical"`, the default with `model`: the starting PSF only finds the stars. The stage
-runs the joint fitter twice: first a single detection pass with the starting PSF and no refinement, whose catalog
-gives each source's S/N and its quality and shape statistics; from it the good, bright, isolated stars build an
-empirical ePSF (CrowdPhot.PSF's ePSF builder, `fit_psf`, at the first pass's positions); then the stage's own fit,
-with its passes and refinement, starts from that ePSF. The builder's stars:
-- S/N above 100, no masked pixel in the cutout, and isolated: no source within the cutout's half-width plus 1.5 px
-  brighter than a thirtieth of the star (fainter neighbors are allowed, so thousands of bright stars still pass on a
-  confusion-limited Roman detector);
-- not outliers from the stellar locus in sharpness (low), `chisq / npix` (high, in log), or `compactness_core` (low),
-  each 3 robust sigma from the candidates' running median in magnitude. The statistics are measured against the
-  start, so the locus trends with magnitude; on a sparse Roman detector these cuts removed the galaxies and fragments
-  of bright stars among the candidates.
+calls [`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf) on the image, then runs its own fit, with its passes and
+refinement, from the ePSF it returns. The bootstrap:
+1. runs one detection pass of the joint fitter with the starting PSF and no refinement, whose catalog gives each
+   source's S/N and its quality and shape statistics;
+2. chooses the PSF stars: S/N above 100, a cutout of the stamp's size inside the image with every pixel within the
+   stamp usable, and isolated (no source within the stamp's half-width plus 1.5 px brighter than a thirtieth of the
+   star; fainter neighbors are allowed, so thousands of bright stars still pass on a confusion-limited Roman
+   detector); then not outliers from the stellar locus in sharpness (low), the reduced χ² `chisq` (high, in log), or
+   `compactness_core` (low), each 3 robust sigma from the running median of the 25 candidates nearest in magnitude.
+   The statistics are measured against the start, so the locus trends with magnitude; on a sparse Roman detector these
+   cuts removed the galaxies and fragments of bright stars among the candidates;
+3. builds a median ePSF (CrowdPhot.PSF's ePSF builder, `fit_psf`, one vote per star) from the stars' cutouts of the
+   data less the detection pass's background, with no per-star background (`fit_psf`'s `local_bkg = false`: each
+   star's own sky, the median of its cutout's edge, holds its wings and unresolved stars, and stripped the ePSF's
+   wings, by up to 16% of the flux in a confusion-limited field). Whether to smooth it is chosen on held-out stars:
+   the stars are split in seeded halves, one half builds a smoothed and an unsmoothed ePSF, the other half's fits score
+   them, and the better choice builds the median ePSF from all the stars;
+4. runs a second detection pass with that median ePSF, every source rendered to the stamp's half-width, and repeats
+   steps 2 and 3 on its catalog and background (the held-out stars drawn again). The starting PSF lacks structure the
+   stars have, such as a Roman PSF's diffraction features, and a deep detection takes that structure for faint
+   sources around every bright star, whose fitted fluxes would then take its light out of the ePSF; with the median
+   ePSF it is in the model instead, and the star statistics are measured against a closer PSF;
+5. refines that median ePSF in a series of fits warm-started from the second detection pass's catalog, every source rendered
+   to the stamp's half-width so that the stars' neighbors are subtracted to their wings, each fit with one step of the
+   PSF refinement in builder mode on the PSF stars (its window the stamp's half-width; for a Roman image, a prior that
+   the PSF has no power beyond the filter's optical cutoff, D / λ at its short-wavelength edge, which removes the
+   noise and the per-phase grid of the sparsely constrained samples; other images go without it). Each fit
+   starts from the last one's catalog and PSF and re-estimates the background with them: the wings and a background
+   mesh near the stamp's size are degenerate, and with the background held, the light the median ePSF's wings lack
+   stays in it. The fits stop once one no longer changes the PSF. The last refined PSF is the built ePSF.
 
-The builder stacks the stars' raw cutouts (neighbors included: the clipped median rejects their cores; cutouts cleaned
-of neighbors with a start that lacks wings did worse) of the data minus the first pass's background, with no per-star
-background (`fit_psf`'s `local_bkg = false`: each star's own sky, the median of its cutout's edge, holds its wings and
-unresolved stars, and stripped the ePSF's wings, by up to 16% of the flux in a confusion-limited field). Whether to smooth the ePSF is
-chosen on held-out stars: the stage builds with and without smoothing from half the stars, fits the other half with
-each, keeps the better, and builds the final ePSF from all of them. The builder's smoothing kernel spans 5 cells of the
+The bootstrap reports its star counts after each cut, the smoothing choice, the refinement's steps, and the PSF stars'
+reduced χ² in the refined fit, as DAOPHOT reports a PSF's fit. The builder's smoothing kernel spans 5 cells of the
 oversampled grid, so 5 / oversampling native pixels: on Roman's F158 (FWHM 1.3 px) it helped a noisy stack at
-oversampling 4, did nothing for a good one, and biased the core at 2. `"none"`,
-the default with `file` or a Roman CRDS ePSF: the starting PSF goes straight into the fit and refinement. With
-`model`, `"none"` uses the analytic profile itself as the PSF.
+oversampling 4, did nothing for a good one, and biased the core at 2. `"none"`, the default with `file` or a Roman CRDS
+ePSF: the starting PSF goes straight into the fit and refinement. With `model`, `"none"` uses the analytic profile
+itself as the PSF.
 
 The builder needs enough bright stars on every sub-pixel phase of the ePSF's oversampling: its error is roughly
 20% / sqrt(stars per phase). With fewer than about 15 usable stars per phase (60 at oversampling 2, 240 at 4), the
@@ -272,14 +294,8 @@ keeps that error; a bootstrapped start had it right (within 0.7%), and the `fit_
 crowded fields refining beyond `fit_rad` diverged over many passes, the fit seeing the wings only through the
 neighbors' subtraction; it remains an option.
 
-**Open:**
-- `oversampling`'s default: 2 suited the simulated tests' few hundred bright stars, but on Roman F158 (a sparse
-  and a crowded detector) 4 fitted held-out stars best, even with under 3 stars per phase, given the cuts.
-  It could be chosen on held-out stars as smoothing is; the warning threshold above (15 per phase) is then too strict.
-- `size`'s default (4 FWHM) suits a seeing-limited Moffat but not Roman's diffraction wings: 4 FWHM of F158 is 6 px,
-  and Roman's CRDS ePSF puts about 8% of its light beyond 7 px. The built ePSF is normalized within its stamp, so that
-  light goes into its core and fluxes come out low by about as much; refinement cannot restore it (it keeps each
-  phase's light within its window).
+**Open:** the defaults of the bootstrap's refinement (the band prior's width, the steps and their tolerance) are
+provisional until its validation on real images.
 
 ### The per-image astrometric fit
 

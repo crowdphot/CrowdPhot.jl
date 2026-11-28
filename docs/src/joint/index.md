@@ -14,6 +14,8 @@ sky. The entry points are
   large area, fitted in overlapping tiles and merged;
 - [`fit_joint_region`](@ref): the fit of one region of the images, with a ring around it so that the region's
   sources are fitted with their neighbors.
+- [`bootstrap_psf`](@ref): an ePSF built from the images' own stars: runs a detection pass, selects the
+  bright, isolated stars on the stellar locus, builds the median ePSF, and runs the PSF refinement in builder mode.
 
 All of them return the same catalog. Its columns, the statistics that describe each source's fit and shape, and the
 forced-photometry table are described in [Joint Output](@ref joint_output).

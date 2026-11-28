@@ -1,0 +1,388 @@
+# The PSF bootstrap: an image's (or a set of same-band images') ePSF built from its own stars, before the stage's
+# fit.  A detection pass with the start PSF; the bright, isolated stars on the stellar locus; a median ePSF stacked
+# from their cutouts (fit_psf, smoothing chosen on half the stars); a second detection pass with it; then a warm-started
+# fit whose PSF refinement, in builder mode (a window to the stamp, the band prior, several steps), refines it with the
+# stars' neighbors modeled.
+
+# The joint fitter's usable pixel (`JointScene`'s cleaning): finite data and a finite, positive weight.
+_valid_pixel(d, w) = isfinite(d) && isfinite(w) && w > 0
+
+# `x` with the fields `kw` changed, for the keyword-constructed option structs.
+_with(x::T; kw...) where {T} = T(; (f => getfield(x, f) for f in fieldnames(T))..., kw...)
+
+"""
+    _locus_keep(v, mag, idx; side::Symbol, w::Integer, k::Real)
+
+The locus cut of one statistic `v` over the candidates `idx`: each candidate's value against the running median
+and scale (1.4826 MAD) of the `w` candidates nearest in magnitude `mag` among those whose value is finite.  `side`:
+`:low` rejects values more than `k` scales below, `:high` above.  A non-finite value fails; a window of fewer than 5
+values cannot judge and passes (counted); a zero-scale window (a constant locus) passes values equal to its median and
+fails any departure on the cut's side.  Returns the kept candidates and the number that could not be judged.
+"""
+function _locus_keep(v, mag, idx; side::Symbol, w::Integer, k::Real)
+    fin = filter(i -> isfinite(v[i]), idx)
+    order = sortperm(mag[fin]); sorted = fin[order]; nf = length(sorted)
+    pos = Dict(s => p for (p, s) in enumerate(sorted))
+    keep = Int[]; unjudged = 0
+    for i in idx
+        isfinite(v[i]) || continue
+        p = pos[i]; lo = clamp(p - w ÷ 2, 1, max(1, nf - w + 1)); win = v[sorted[lo:min(nf, lo + w - 1)]]
+        if length(win) < 5
+            push!(keep, i); unjudged += 1; continue
+        end
+        med = median(win); sc = 1.4826 * median(abs.(win .- med))
+        d = v[i] - med
+        ok = if sc > 0
+            side === :low ? d / sc > -k : d / sc < k
+        else
+            abs(d) <= 1e-12 * max(1.0, abs(med)) || (side === :low ? d > 0 : d < 0)
+        end
+        ok && push!(keep, i)
+    end
+    return keep, unjudged
+end
+
+"""
+    psf_star_candidates(catalog, images, maps, band; R, Rp, snr_min = 100, iso_ratio = 30, iso_pad = 1.5, k_mad = 3,
+                        locus_window = 25) -> (; chosen, entries, counts)
+
+Selects the bootstrap's PSF stars from a run's `catalog` (its sources in `band`). This function is internal and its cuts may change.
+A candidate must have S/N above `snr_min`; at least one image in which its cutout of half-width `Rp` (the padded reference's, the exact
+`floor`/`ceil` bounds `fit_psf` extracts) lies inside the image and every pixel within `R` is valid (finite data,
+finite positive weight); and no source within `R + iso_pad` native px brighter than `1 / iso_ratio` of it.  Then the
+stellar-locus cuts are applied (`_locus_keep`, `k_mad` scales, `locus_window` nearest in magnitude): sharpness (low side),
+`log10(chisq)` (high side; the catalog's reduced χ², with `npix > 0`), and `compactness_core` (low side).  Positions are each image's own
+array pixels (`maps[e]` gives the parent image's, less the image's `origin`).  `entries` lists each chosen star's
+usable (image, y, x); `counts` the sources left after each cut and the stars each locus cut could not judge.
+"""
+function psf_star_candidates(catalog, images, maps, band::Symbol; R::Integer, Rp::Integer, snr_min::Real = 100, iso_ratio::Real = 30,
+        iso_pad::Real = 1.5, k_mad::Real = 3, locus_window::Integer = 25)
+    col(k) = Float64.(getproperty(catalog, k)); pb(k) = col(Symbol(k, :_, band))
+    u = col(:u); v = col(:v); N = length(u)
+    flux = pb(:flux); snr = flux ./ pb(:flux_err)
+    mag = [f > 0 ? -2.5log10(f) : NaN for f in flux]
+    npix = pb(:npix); rchi = [n > 0 && c > 0 ? log10(c) : NaN for (c, n) in zip(pb(:chisq), npix)]   # chisq is already per dof
+    sharp = col(:sharpness); compact = col(:compactness_core)
+    # each source's usable cutouts: (image, y, x) in the image's array pixels
+    usable = [Tuple{Int, Float64, Float64}[] for _ in 1:N]; scale = fill(NaN, N)        # native px per frame px
+    bright = [s for s in 1:N if snr[s] > snr_min]
+    for (e, im) in enumerate(images)
+        # a summed-area table of the image's invalid pixels: a box is usable when it holds none (four lookups, not
+        # the box's (2R + 1)² pixels for each of the bright sources)
+        ny, nx = size(im.data); B = zeros(Int32, ny + 1, nx + 1)
+        for j in 1:nx, i in 1:ny
+            B[i + 1, j + 1] = Int32(!_valid_pixel(im.data[i, j], im.weight[i, j])) + B[i, j + 1] + B[i + 1, j] - B[i, j]
+        end
+        for s in bright
+            yp, xp, Jm = maps[e](u[s], v[s]); y = yp - im.origin[1]; x = xp - im.origin[2]
+            (floor(Int, y - Rp) >= 1 && ceil(Int, y + Rp) <= ny && floor(Int, x - Rp) >= 1 && ceil(Int, x + Rp) <= nx) || continue
+            yc, xc = round(Int, y), round(Int, x); i0, i1, j0, j1 = yc - R, yc + R, xc - R, xc + R
+            B[i1 + 1, j1 + 1] - B[i0, j1 + 1] - B[i1 + 1, j0] + B[i0, j0] == 0 || continue
+            push!(usable[s], (e, y, x)); isnan(scale[s]) && (scale[s] = sqrt(abs(Jm[1, 1] * Jm[2, 2] - Jm[1, 2] * Jm[2, 1])))
+        end
+    end
+    n_snr = count(>(snr_min), snr)
+    cand = [s for s in 1:N if !isempty(usable[s])]; n_cutout = length(cand)
+    # isolation on the frame (catalog positions): no source within R + iso_pad native px brighter than 1/iso_ratio of it
+    ix = Dict{NTuple{2, Int}, Vector{Int}}(); cell = (R + iso_pad + 1) / minimum(filter(isfinite, [scale; 1.0]))
+    for s in 1:N; isfinite(u[s]) && push!(get!(ix, (floor(Int, u[s] / cell), floor(Int, v[s] / cell)), Int[]), s); end
+    isolated = filter(cand) do s
+        r = (R + iso_pad) / scale[s]; cu, cv = floor(Int, u[s] / cell), floor(Int, v[s] / cell)
+        !any(t != s && hypot(u[t] - u[s], v[t] - v[s]) <= r && flux[t] * iso_ratio > flux[s] for a in -1:1, b in -1:1 for t in get(ix, (cu + a, cv + b), Int[]))
+    end
+    kw = (; w = locus_window, k = k_mad)
+    k1, j1 = _locus_keep(sharp, mag, isolated; side = :low, kw...)
+    k2, j2 = _locus_keep(rchi, mag, isolated; side = :high, kw...)
+    k3, j3 = _locus_keep(compact, mag, isolated; side = :low, kw...)
+    chosen = sort(intersect(k1, k2, k3))
+    counts = (; catalog = N, snr = n_snr, cutout = n_cutout, isolated = length(isolated), sharpness = length(k1), chisq = length(k2),
+              compactness = length(k3), chosen = length(chosen), unjudged = (; sharpness = j1, chisq = j2, compactness = j3))
+    return (; chosen, entries = Dict(s => usable[s] for s in chosen), counts)
+end
+
+"""
+    _psf_mosaic(images, sub, entries, Rp; masked = [NTuple{2, Float64}[] for _ in images], mask_rad = 0)
+
+A mosaic of the cutouts `entries` (vectors of (image, y, x) per star), each in its own tile of side `2Rp + 3`, from
+`sub[e]` (image `e`'s data less its background), with each tile's star position.  The mask holds the invalid pixels,
+the tiles' unfilled margins, and the pixels within `mask_rad` of the `masked` positions (per image, (y, x)).
+"""
+function _psf_mosaic(images, sub, entries, Rp; masked = [NTuple{2, Float64}[] for _ in images], mask_rad = 0)
+    n = length(entries); ts = 2Rp + 3; nt = max(1, ceil(Int, sqrt(n)))
+    M = zeros(nt * ts, nt * ts); bad = trues(nt * ts, nt * ts); ym = zeros(n); xm = zeros(n)
+    # per image, the pixels within mask_rad of its masked positions, marked once
+    mk = map(enumerate(images)) do (e, im)
+        isempty(masked[e]) && return nothing
+        m = falses(size(im.data)); r = mask_rad
+        for (py, px) in masked[e], j in floor(Int, px - r):ceil(Int, px + r), i in floor(Int, py - r):ceil(Int, py + r)
+            checkbounds(Bool, m, i, j) && hypot(i - py, j - px) <= r && (m[i, j] = true)
+        end
+        return m
+    end
+    for (k, (e, y, x)) in enumerate(entries)
+        ylo, yhi, xlo, xhi = floor(Int, y - Rp), ceil(Int, y + Rp), floor(Int, x - Rp), ceil(Int, x + Rp)
+        ty = ((k - 1) ÷ nt) * ts; tx = ((k - 1) % nt) * ts
+        im = images[e]
+        for j in xlo:xhi, i in ylo:yhi
+            a, b = ty + i - ylo + 1, tx + j - xlo + 1
+            d = sub[e][i, j]
+            ok = _valid_pixel(d, im.weight[i, j]) && (mk[e] === nothing || !mk[e][i, j])
+            M[a, b] = ok ? d : 0.0; bad[a, b] = !ok
+        end
+        ym[k] = ty + y - ylo + 1; xm[k] = tx + x - xlo + 1
+    end
+    return M, bad, ym, xm
+end
+
+"""
+    _heldout_score(psf::ImagePSF, images, sub, entries; r::Integer)
+
+The direct held-out score of `psf` on the cutouts `entries`: each star fitted alone (position, flux and a background
+free, `fit_star`) on its image less the background, over the valid pixels within `r` of it; the median of χ²/dof
+(dof = valid pixels - 4) over the cutouts with more than 4 valid pixels whose fit converged.
+"""
+function _heldout_score(psf::ImagePSF, images, sub, entries; r::Integer)
+    p0 = ImagePSF(Float64.(psf.data); origin = (y = Float64(psf.origin.y), x = Float64(psf.origin.x)), oversampling = psf.oversampling)
+    chi = fill(NaN, length(entries))
+    Threads.@threads for k in eachindex(entries)
+        e, y, x = entries[k]
+        yc, xc = round(Int, y), round(Int, x); im = images[e]; s = sub[e]
+        rows, cols = yc - r:yc + r, xc - r:xc + r
+        # the circle the builds mask around a held-out star (`_psf_mosaic`'s mask_rad = r), not the square: its corners
+        # could be in a training star's cutout
+        okm = [_valid_pixel(s[i, j], im.weight[i, j]) && hypot(i - y, j - x) <= r for i in rows, j in cols]
+        nv = count(okm); nv > 4 || continue
+        S = [okm[a, b] ? Float64(s[i, j]) : 0.0 for (a, i) in enumerate(rows), (b, j) in enumerate(cols)]
+        Wt = [okm[a, b] ? Float64(im.weight[i, j]) : 0.0 for (a, i) in enumerate(rows), (b, j) in enumerate(cols)]
+        m0 = ConstructionBase.setproperties(p0, (y = y - first(rows) + 1, x = x - first(cols) + 1, flux = max(sum(S), 1.0), bkg = 0.0))
+        best, res = PSF.fit_star(m0, S; inv_var = Wt)
+        res.converged || continue
+        c2 = sum(Wt[a, b] * (S[a, b] - PSF.evaluate(best, a, b))^2 for a in axes(S, 1), b in axes(S, 2) if okm[a, b])
+        isfinite(c2) && (chi[k] = c2 / (nv - 4))
+    end
+    ok = filter(isfinite, chi)         # (a new name: rebinding `chi` would make the threaded loop's capture shared)
+    return isempty(ok) ? NaN : median(ok)
+end
+
+# Per phase sub-lattice of an ePSF's samples (offsets from its origin mod the oversampling), the sums
+function _phase_sums(p::ImagePSF)
+    sx, sy = p.oversampling; oy, ox = round(Int, p.origin.y), round(Int, p.origin.x)
+    sums = zeros(sy, sx)
+    for c in axes(p.data, 2), r in axes(p.data, 1); sums[mod(r - oy, sy) + 1, mod(c - ox, sx) + 1] += p.data[r, c]; end
+    return sums
+end
+
+# Their relative spread (std / mean), the per-phase flux pattern a builder leaves
+_phase_spread(p::ImagePSF) = (sums = _phase_sums(p); m = sum(sums) / length(sums); sqrt(sum(abs2, sums .- m) / length(sums)) / m)
+
+_start_fwhm(p::ImagePSF) = PSF.core_fwhm(p)
+_start_fwhm(p::GriddedPSFModel) = PSF.core_fwhm(sum(nd -> Float64.(nd.data), p.psfs) / length(p.psfs); oversampling = sqrt(prod(p.psfs[1].oversampling)))
+_start_fwhm(p::CircularGaussianPRF) = Float64(p.fwhm)
+_start_fwhm(p) = throw(ArgumentError("bootstrap_psf cannot measure the FWHM of a $(nameof(typeof(p))); pass start_fwhm"))
+
+"""
+    bootstrap_psf(images, frame; size_fwhm, oversampling, options = JointLoopOptions(), start_fwhm = nothing,
+                  band_limit = nothing, band_prior_width = 1e-4, steps = 15, step_tol = 1e-3, smooth = :auto, reserve_frac = 0.0, seed = 1,
+                  snr_min = 100, iso_ratio = 30, iso_pad = 1.5, k_mad = 3, locus_window = 25, cg_iterations = 300, cg_tol = 1e-4,
+                  redetect = true, refine_kw = (;), backend, T) -> (; psf, report)
+
+Build an ePSF from the stars of `images` (`JointImage`s of one band and one detector, whose PSF in their own pixels
+is the same; one image is a one-element vector), starting from their PSF, which only needs to find the stars.  The
+result `psf` is an `ImagePSF` of half-width `R = ceil(size_fwhm · FWHM)` native px at `oversampling`, the FWHM the
+start's (`start_fwhm`, or measured: [`core_fwhm`](@ref CrowdPhot.PSF.core_fwhm) of a tabulated start, the `fwhm` of a
+`CircularGaussianPRF`).  `size_fwhm` and `oversampling` have no defaults: the ePSF's extent and sampling depend on the
+data (about 9 FWHM and 4 for an undersampled space PSF with diffraction wings, about 4 and 2 for a well-sampled
+seeing-limited one).
+
+The procedure:
+1. A detection pass of [`fit_joint_multipass`](@ref) with `options` (one pass, no refinement).
+2. The PSF stars are selected with S/N above `snr_min`, a cutout of the stamp's size inside an image with every pixel within `R` usable,
+   no source within `R + iso_pad` px brighter than `1/iso_ratio` of the star, and on the stellar locus in sharpness,
+   `chisq` (the reduced χ²) and `compactness_core` (`k_mad` robust sigma of the running median of the `locus_window` stars nearest
+   in magnitude).
+3. A median ePSF (`fit_psf`, one vote per star) built from their cutouts in every image, of the data less the detection
+   pass's background, with no per-star sky.  `smooth = :auto` chooses whether to smooth it on held-out stars (seeded
+   halves: one builds a smoothed and an unsmoothed ePSF, the other scores them), and builds from every star; with
+   fewer than four stars it smooths at oversampling 4 and above. `true` and `false` fix the choice.
+4. With `redetect`, a second detection pass with the median ePSF, every source rendered to `R`: the start's missing
+   structure (e.g., a Gaussian start lacks diffraction features) is then in the model, enabling better detection and
+   more robust statistics to define the stellar locus. Steps 2 and 3 are
+   repeated on its catalog and background: the star statistics are measured against the median ePSF, the reserve is
+   drawn again, and the median is rebuilt with the new reserve masked.
+5. Up to `steps` fits are warm-started from that catalog (`initial_catalog`; without `redetect`, the first pass's), the first with the median
+   ePSF and each later one from the last one's catalog and PSF, every source rendered to `R`, each with one step of the
+   PSF refinement in builder mode on the PSF stars: a window to `R` and, with a `band_limit`, the band prior of width
+   `band_prior_width` on the PSF above the band (see [`PSFRefineOptions`](@ref)). The band limit is the optics' cutoff
+   in cycles per native pixel, `D θ / λ` for an aperture of diameter `D`, a pixel scale `θ` in radians, and the band's
+   shortest wavelength `λ`; for Roman, [`CrowdPhot.Roman.band_limit`](@ref) gives it.
+   The gauge holds each sub-pixel phase's sum and the window's center of light fixed, leaving each phase's center to the
+   data (`gauge = :phase_sums`).  Each fit re-estimates
+   the background with the last PSF, which the wings need (a background held fixed keeps the light the start's wings
+   lack).  The steps stop once one changes the PSF by at most `step_tol` of its peak within `R` px; the faint outer
+   wings may still be converging then (on a test field, 0.1% of the flux at the stop, 0.02% after 15 steps).  Each
+   step's conjugate-gradient solve runs to `cg_iterations` or a residual `cg_tol` of its initial one (for debugging).
+   The last refined PSF is the result.
+
+`refine_kw` (a `NamedTuple`) is passed last to the builder's [`PSFRefineOptions`](@ref), overriding the bootstrap's own
+settings of any field: for debugging and experiments only, not normal processing (it can override what the builder
+needs, such as `window`, `star_selection` or `gauge`).
+
+On the CPU with a `band_limit`, a window much larger than 12 px at oversampling 4 makes the band prior's matrix
+products large enough for BLAS to run them on its own threads, which then contend with Julia's and slow the refinement
+several-fold. Calling `LinearAlgebra.BLAS.set_num_threads(1)` beforehand avoids it.
+
+`reserve_frac` holds that fraction of the PSF stars (seeded by `seed`) out of both builds, for an out-of-sample check
+of the result; by default every star builds it.  A start with several nodes (a `GriddedPSFModel`) is built into one
+constant ePSF, with a warning.
+
+`report` holds the sizes (`R`, the padded reference's `Rp`, the FWHM used, the result's `core_fwhm`), the star counts
+after each cut (`stars`), the smoothing choice and its scores, the refinement's statistics and step records
+(`refine`), the fit's in-sample reduced χ² of the PSF stars (`chi2_fit`, from the warm-started fit's catalog, as
+DAOPHOT reports a PSF's fit) and, with `reserve_frac`, of the reserved stars, the direct held-out scores of the median
+ePSF and the result on the reserved stars, the result's per-phase flux spread (`phase_spread`), and the warm start's
+catalog (`catalog`, the second detection pass's with `redetect`), whose rows `psf_stars.row` gives. With `redetect`,
+`stars` counts the second pass's star choice and `first_stars` the first's. `times` holds the wall time (s) of each
+detection pass, each star choice with its median builds, and the builder's run (`build`; of it, the refinement's own
+setup and solves, `build_refine`, over `build_passes` passes).
+"""
+function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; size_fwhm::Real, oversampling::Integer,
+        options::JointLoopOptions = JointLoopOptions(), start_fwhm::Union{Nothing, Real} = nothing,
+        band_limit::Union{Nothing, Real} = nothing, band_prior_width::Real = 1e-4,
+        steps::Integer = 15, step_tol::Union{Nothing, Real} = 1e-3, smooth::Union{Symbol, Bool} = :auto, reserve_frac::Real = 0.0,
+        seed::Integer = 1, snr_min::Real = 100, iso_ratio::Real = 30, iso_pad::Real = 1.5, k_mad::Real = 3, locus_window::Integer = 25,
+        cg_iterations::Integer = 300, cg_tol::Real = 1e-4, redetect::Bool = true,
+        refine_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
+    isempty(images) && throw(ArgumentError("bootstrap_psf needs at least one image"))
+    band = images[1].band
+    all(im -> im.band === band, images) || throw(ArgumentError("bootstrap_psf builds one ePSF from images of one band, got $(unique(im.band for im in images))"))
+    isfinite(size_fwhm) && size_fwhm > 0 || throw(ArgumentError("size_fwhm must be finite and > 0, got $size_fwhm"))
+    oversampling >= 1 || throw(ArgumentError("oversampling must be >= 1, got $oversampling"))
+    0 <= reserve_frac < 1 || throw(ArgumentError("reserve_frac must be in [0, 1), got $reserve_frac"))
+    smooth isa Bool || smooth === :auto || throw(ArgumentError("smooth must be :auto, true or false, got $(repr(smooth))"))
+    start = images[1].psf
+    start isa GriddedPSFModel && length(start.psfs) > 1 &&
+        @warn "bootstrap_psf builds one constant ePSF: the start's $(length(start.psfs)) nodes (its spatial variation) are not kept"
+    fw = start_fwhm === nothing ? _start_fwhm(start) : Float64(start_fwhm)
+    isfinite(fw) && fw > 0 || throw(ArgumentError("the start's FWHM must be finite and > 0, got $fw"))
+    os = Int(oversampling); f = options.fit
+    R = ceil(Int, size_fwhm * fw); Rp = R + ceil(Int, 4 / os)        # the window's 2-sample stencil margin in the table
+    R >= f.fit_rad || throw(ArgumentError("size_fwhm = $size_fwhm gives a stamp half-width of $R px, below fit_rad = $(f.fit_rad) px"))
+    # 1. the detection pass
+    o1 = _with(options; max_iter = 1, psf_refine = nothing, detect = true)
+    t_detect1 = @elapsed (R1 = fit_joint_multipass(images, frame; options = o1, columns = (:compactness_core,), products = (:background,), backend, T))
+    # 2-3. the PSF stars, the reserve and the median reference from a detection pass `Rd` (its catalog, maps and background)
+    function choose(Rd, pass)
+        sub = [Float64.(im.data) .- Float64.(bg) for (im, bg) in zip(images, Rd.products.background)]
+        sel = psf_star_candidates(Rd.catalog, images, Rd.maps, band; R, Rp, snr_min, iso_ratio, iso_pad, k_mad, locus_window)
+        nch = length(sel.chosen)
+        if nch < 2
+            c = sel.counts; steps_ = [(:snr, c.catalog - c.snr), (:cutout, c.snr - c.cutout), (:isolation, c.cutout - c.isolated),
+                                      (:locus, c.isolated - c.chosen)]
+            worst = first(argmax(last, steps_))
+            throw(ArgumentError("bootstrap_psf found $nch PSF star(s)$pass, and needs 2; the $worst cut removed the most ($(sel.counts))"))
+        end
+        rng = Random.MersenneTwister(seed)
+        perm = sel.chosen[Random.randperm(rng, nch)]
+        nres = min(max(round(Int, reserve_frac * nch), reserve_frac > 0 ? 1 : 0), nch - 2)
+        reserve = sort(perm[1:nres]); build = sort(perm[nres + 1:end])
+        ents(ss) = [e for s in ss for e in sel.entries[s]]
+        # the positions of the stars `ss` in every image (array pixels), to mask from the builds wherever they fall, also
+        # in an image where their own cutout is unusable
+        function positions(ss)
+            out = [NTuple{2, Float64}[] for _ in images]
+            for s in ss, (e, im) in enumerate(images)
+                yp, xp, _ = Rd.maps[e](Rd.catalog.u[s], Rd.catalog.v[s]); push!(out[e], (yp - im.origin[1], xp - im.origin[2]))
+            end
+            return out
+        end
+        held = positions(reserve)
+        # the median reference (held-out stars' cores masked from every build)
+        function median_ref(ss, sm; masked = held)
+            M, bad, ym, xm = _psf_mosaic(images, sub, ents(ss), Rp; masked, mask_rad = f.fit_rad)
+            return PSF.fit_psf(ImagePSF, M, ym, xm; psf_rad = Rp, fit_rad = f.fit_rad, oversampling = os, smooth = sm, recenter = true,
+                               fit_bkg = false, local_bkg = false, badmask = bad, maxiters = 8)
+        end
+        scores = nothing
+        if smooth === :auto && length(build) >= 4
+            hp = build[Random.randperm(rng, length(build))]; half = length(hp) ÷ 2
+            a, b = sort(hp[1:half]), sort(hp[half + 1:end])
+            # the scoring half masked from the training builds too (padded cutouts of isolated stars can overlap)
+            mb = positions(vcat(reserve, b))
+            sc = Dict(sm => _heldout_score(first(median_ref(a, sm; masked = mb)), images, sub, ents(b); r = f.fit_rad) for sm in (true, false))
+            # a score without one converged fit falls back to the fixed rule
+            sm_used = isfinite(sc[true]) && isfinite(sc[false]) ? !(sc[false] < sc[true]) : os >= 4
+            scores = (; smoothed = sc[true], unsmoothed = sc[false])
+        else
+            sm_used = smooth === :auto ? os >= 4 : smooth
+        end
+        ref, res = median_ref(build, sm_used)
+        n_used = count(res.used)
+        n_used >= 2 || throw(ArgumentError("bootstrap_psf: only $n_used PSF star cutout(s) survived the median build$pass"))
+        return (; sel, build, reserve, nres, held_ents = ents(reserve), n_cut = length(ents(build)), ref, n_used, sm_used, scores, sub,
+                catalog = Rd.catalog)
+    end
+    t_choose1 = @elapsed (ch1 = choose(R1, ""))
+    # 4. with `redetect`, a second detection pass with the median reference, every source rendered to R: the start's
+    # missing structure (a Gaussian start's diffraction features) is then in the model, not the residual, where a deep
+    # detection takes it for sources that the builder would fit and the ePSF lose. The PSF stars, the reserve and the
+    # median are chosen again from it: S/N, isolation and the locus statistics are measured against the better PSF,
+    # and the first catalog's fragments no longer veto candidates
+    ch = ch1; t_detect2 = 0.0; t_choose2 = 0.0
+    if redetect
+        imgs_r = [JointImage(im.data, im.weight, ch1.ref, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
+        o1r = _with(o1; fit = _with(f; model_rad = Float64(R), model_rad_max = R))
+        t_detect2 = @elapsed (Rr = fit_joint_multipass(imgs_r, frame; options = o1r, columns = (:compactness_core,), products = (:background,), backend, T))
+        t_choose2 = @elapsed (ch = choose(Rr, " in the second detection pass"))
+    end
+    (; build, reserve, nres, held_ents, n_cut, ref, n_used, sm_used, scores, sub) = ch; c1 = ch.catalog; sel = ch.sel
+    per_phase = n_cut / os^2
+    per_phase < 15 && @warn "bootstrap_psf has $(round(per_phase; digits = 1)) PSF star cutouts per sub-pixel phase at oversampling $os (below 15): the ePSF will be noisy; a lower oversampling needs fewer"
+    # 5. the builder call, warm-started from that detection pass's catalog
+    N = length(c1.u)
+    flag = falses(N); flag[build] .= true; flag[reserve] .= true; rflag = falses(N); rflag[reserve] .= true
+    ini = merge((; u = c1.u, v = c1.v), NamedTuple{Tuple(Symbol(:flux_, b) for b in R1.bands)}(Tuple(getproperty(c1, Symbol(:flux_, b)) for b in R1.bands)),
+                (; psf_star = collect(flag), psf_reserve = collect(rflag)))
+    # CG to 300 iterations and a relative tolerance of 1e-4: the window to the stamp has (2·os·R + 5)² samples per node,
+    # which the refinement's defaults (10 and 1e-6, sized for one step in a fit_rad window) leave unconverged, and
+    # step_tol counts only converged steps. Later steps start near the solution, where 1e-6 of their small initial
+    # residual is out of reach although the PSF no longer moves (a single image's 147 stars at R = 8, os = 4: 1e-4 gave
+    # the same PSF in fewer steps)
+    ro = PSFRefineOptions(; window = R, star_selection = :flagged, gauge = :phase_sums, band_limit = band_limit === nothing ? nothing : Float64(band_limit),
+                          band_prior_width = Float64(band_prior_width), steps = 1,
+                          step_tol = step_tol === nothing ? nothing : Float64(step_tol), passes = 1:steps, snr_min = 0.0, snr_max = Inf,
+                          max_stars = typemax(Int), cg_iterations, cg_tol = Float64(cg_tol), refine_kw...)
+    # Each step is one pass (the background of data - model, the fit, one refinement step), so that the background is
+    # re-estimated with the last step's PSF and fluxes: the wings and a background mesh near the stamp's size are
+    # degenerate, and with the background held, light the start's wings lack stays in it and the refinement confirms the
+    # wrong wings, even from the true PSF when the fluxes are the start's. One run, so the refinement's priors and its
+    # correction stay anchored to the median reference; without detection, the run ends at the pass within step_tol
+    o2 = _with(options; detect = false, max_iter = steps, initial_fixed_positions = false, initial_prune = false, psf_refine = ro,
+               fit = _with(f; model_rad = Float64(R), model_rad_max = R))
+    imgs2 = [JointImage(im.data, im.weight, ref, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
+    t_build = @elapsed (R2 = fit_joint_multipass(imgs2, frame; options = o2, initial_catalog = ini, backend, T))
+    hs = filter(h -> h.refine !== nothing, R2.history)
+    (!isempty(hs) && R2.psf_stars !== nothing && any(R2.psf_stars.fit) && (nres == 0 || any(R2.psf_stars.reserve))) ||
+        throw(ArgumentError("bootstrap_psf: the builder's refinement did not run on the PSF stars"))
+    built = only(R2.psfs[1].psfs)
+    records = reduce(vcat, (h.refine[1].steps for h in hs)); met = last(hs).refine[1].steps_converged   # refine_kw may set steps > 1
+    refine = [merge(last(hs).refine[1], (; steps = records, steps_converged = met))]
+    # the PSF stars' rows in the warm start's catalog (the report's `catalog`), not the builder's
+    c2 = R2.catalog
+    ps = StructArray(merge(StructArrays.components(R2.psf_stars), (; row = c2.initial_row[R2.psf_stars.row])))
+    # the report
+    rows = Dict(r => k for (k, r) in enumerate(c2.initial_row))
+    # the catalog's chisq is already per degree of freedom
+    rchi(ss) = (v = [Float64(c2[rows[s]][Symbol(:chisq_, band)]) for s in ss if haskey(rows, s)]; v = filter(isfinite, v); isempty(v) ? NaN : median(v))
+    held_scores = nres == 0 ? nothing : (; reference = _heldout_score(ref, images, sub, held_ents; r = f.fit_rad),
+                                          built = _heldout_score(built, images, sub, held_ents; r = f.fit_rad))
+    report = (; R, Rp, oversampling = os, fwhm = fw, core_fwhm = PSF.core_fwhm(built), size_fwhm = Float64(size_fwhm),
+              stars = merge(sel.counts, (; build = length(build), reserve = nres, cutouts = n_cut, cutouts_used = n_used,
+                                       refined = count(ps.fit), per_phase)),
+              smooth = (; used = sm_used, chosen = scores !== nothing, scores), refine,
+              chi2_fit = rchi(build), chi2_reserve = nres == 0 ? NaN : rchi(reserve), heldout = held_scores,
+              phase_spread = (; reference = _phase_spread(ref), built = _phase_spread(built)),
+              reference = ref, psf_stars = ps, catalog = c1, first_stars = redetect ? ch1.sel.counts : nothing,
+              times = (; detect1 = t_detect1, choose1 = t_choose1, detect2 = t_detect2, choose2 = t_choose2, build = t_build,
+                       build_refine = sum(r -> r.t_build + r.t_solve, (h.refine[1] for h in hs)), build_passes = length(R2.history)))
+    return (; psf = built, report)
+end
