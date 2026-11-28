@@ -491,7 +491,7 @@ end
             @test all(n -> Base.ispublic(J, n) && !Base.isexported(J, n), (:read_options, :options_table, :check_options, :option_subtables))
         end
         @test_throws "accept must be :nu or :snm" J.check_options(JointLoopOptions(accept = :typo))
-        @test_throws "gauge must be :moment or :derivative" J.check_options(JointLoopOptions(psf_refine = PSFRefineOptions(gauge = :typo)))
+        @test_throws "gauge must be :moment, :derivative or :phase_sums" J.check_options(JointLoopOptions(psf_refine = PSFRefineOptions(gauge = :typo)))
         @test_throws "unknown option bogus" J.read_options(JointDetector, Dict{String, Any}("bogus" => 1))
         @test J.options_table(J.read_options(JointLoopOptions, d2)) == J.options_table(J._options_from(JointLoopOptions, d2, ""; strict = false))
         # background keywords and estimator fields read by their schema: `nothing` and tuples survive, estimator

@@ -18,7 +18,7 @@ using StructArrays: StructArrays, StructArray
 using SHA: sha256
 import TOML
 import FITSIO
-using LinearAlgebra: opnorm, dot, svd, Diagonal, cross, eigen, Symmetric, eigvals, det, tr, pinv
+using LinearAlgebra: opnorm, dot, svd, Diagonal, cross, eigen, Symmetric, eigvals, det, tr, pinv, mul!
 import Random
 using Statistics: median, median!
 

@@ -79,7 +79,8 @@
   certified to be (relative excess); it states the result's accuracy and rarely needs changing
 - `detect = true`: `false` skips detection in every pass, so the run fits, prunes, and refines the sources of
   `fit_joint_multipass`'s `initial_catalog` only (the `initial_catalog` is required). The growth rule does not
-  apply, so the run takes `max_iter` passes
+  apply, so the run takes `max_iter` passes, unless `psf_refine` has a `step_tol`: the run then ends after the first
+  pass whose refinement met it (the PSF bootstrap's builder runs one refinement step per pass this way)
 - `initial_prune = true`: if `false`, never drops a source of `initial_catalog` for its significance. Such a source is
   not pruned below `prune_snr_min`, wins a close pair against a detected source (two given sources both stay), and is
   kept by the terminal step even when its combined flux is not positive. A source no pixel constrains is still dropped
@@ -653,6 +654,15 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
             converged = true
             break
         end
+        # without detection, a pass whose refinement met psf_refine's step_tol ends the run: a later pass would refit the
+        # same sources with a PSF that no longer changes
+        settled = refine !== nothing && o.psf_refine.step_tol !== nothing && all(r -> r.steps_converged, refine)
+        if !o.detect && settled
+            converged = true
+            break
+        end
+        !o.detect && o.psf_refine !== nothing && o.psf_refine.step_tol !== nothing && pass == o.max_iter &&
+            @warn "psf_refine's step_tol = $(o.psf_refine.step_tol) was not met in max_iter = $(o.max_iter) passes without detection"
     end
     t_final = @elapsed begin
         cat, prods, ok, why, bkgcov, forced, t_statistics = _terminal_and_finalize(st, θh, born, λ, pass_run + 1, o, products, coadd_options,

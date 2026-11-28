@@ -134,7 +134,7 @@ end
             abs(sum(val(r, c) * (at(r + 1, c) - at(r - 1, c)) for (r, c) in idx)) < 1e-9
     end
     @test !(Array(g.gq) ≈ Array(refine_state(f).g.gq))
-    @test_throws "gauge must be :moment or :derivative" J._check_refine_options(PSFRefineOptions(gauge = :centroid))
+    @test_throws "gauge must be :moment, :derivative or :phase_sums" J._check_refine_options(PSFRefineOptions(gauge = :centroid))
 end
 
 @testset "PSF star selection" begin
@@ -208,7 +208,9 @@ end
     # an unmodeled companion beside the brightest star: the test rejects that star, and only it
     θ0 = refine_field(; noise = sqrt(20.0), sky = 20.0).θ; b = argmax(θ0[3, :])
     fc = refine_field(; noise = sqrt(20.0), sky = 20.0, extra = [θ0[1, b] + 1.3; θ0[2, b] - 0.8; 0.4 * θ0[3, b];;])
-    ot = PSFRefineOptions(window = 3, star_nsigma = 5.5)
+    # model_error 0.02: at the default (0.002) the companion's pixels are rejected one by one (|z| > reject_z) before
+    # the star-level test, which this exercises, sees them
+    ot = PSFRefineOptions(window = 3, star_nsigma = 5.5, model_error = 0.02)
     sc_ = refine_state(fc; o = ot)
     solc = J._refine_solve(sc_.p, sc_.g, ot, sc_.sc.backend, Float64)
     @test solc.rejected == (sc_.p.stars .== b)

@@ -2,9 +2,10 @@ using CrowdPhot
 using CrowdPhot.Joint
 using CrowdPhot.PSF: CircularGaussianPRF, ImagePSF, GriddedPSFModel, evaluate, core_fwhm, effective_fwhm
 using StableRNGs: StableRNG
-using LinearAlgebra: dot, Diagonal, eigvals, Symmetric, nullspace, norm, I
+using LinearAlgebra: dot, Diagonal, eigvals, Symmetric, nullspace, norm, I, tr
 using Statistics: median
 using Test
+using Logging: with_logger, NullLogger
 
 const J = CrowdPhot.Joint
 
@@ -90,48 +91,44 @@ end
     @test_throws "core_fwhm needs a positive peak" core_fwhm(-g)
 end
 
-@testset "the wing prior's operator" begin
-    # B2: the device kernel equals the host sums, which equal Dᵀ diag(w) D assembled densely; S is symmetric PSD
-    f = field(; ref = gridded(2.2; os = 2))
-    o = PSFRefineOptions(window = 3, wing_prior_width = 1.2, wing_ramp = (0.3, 0.8))
-    lo = JointLoopOptions(psf_refine = o)
-    st, groups = run_state(f.imgs, f.frame, lo); g = groups[1]
-    wy = reshape(Array(g.prior.wy), g.nw, g.nw, g.N); wx = reshape(Array(g.prior.wx), g.nw, g.nw, g.N)
-    np = g.N * g.nw^2; rng = StableRNG(1)
-    @test count(>(0), wy) > 0 && all(>=(0), wy)
-    v = randn(rng, np)
-    out = zeros(np); J.launch!(J.rf_prior_kernel!, st.sc.backend, np, out, v, vec(wy), vec(wx), g.nw, false)
-    @test out ≈ J._wing_apply(v, wy, wx) rtol = 1e-12
-    D = zeros(0, np); w = Float64[]; idx(r, c, n) = (n - 1) * g.nw^2 + (c - 1) * g.nw + r
-    for n in 1:g.N, c in 1:g.nw, r in 1:g.nw
-        if 1 < r < g.nw; d = zeros(1, np); d[idx(r - 1, c, n)] = 1; d[idx(r, c, n)] = -2; d[idx(r + 1, c, n)] = 1; D = [D; d]; push!(w, wy[r, c, n]); end
-        if 1 < c < g.nw; d = zeros(1, np); d[idx(r, c - 1, n)] = 1; d[idx(r, c, n)] = -2; d[idx(r, c + 1, n)] = 1; D = [D; d]; push!(w, wx[r, c, n]); end
-    end
-    S = D' * Diagonal(w) * D
-    @test J._wing_apply(v, wy, wx) ≈ S * v rtol = 1e-12
-    @test S ≈ S' && minimum(eigvals(Symmetric(S))) > -1e-10 * maximum(abs, S)
-    @test J._wing_diag(wy, wx) ≈ [S[i, i] for i in 1:np] rtol = 1e-12
-    @test Array(g.prior.sref) ≈ S * vec(g.ref) rtol = 1e-12
-    # the weights, computed independently: ramp(radius) / (wing_prior_width · (|ref| + τ))² at every interior sample, the ramp
-    # 0 inside wing_ramp[1] and 1 beyond wing_ramp[2] times the mean reference's core_fwhm, τ = prior_floor · peak
-    nds = f.imgs[1].psf.psfs
-    fw = core_fwhm(sum(nd -> nd.data, nds) / length(nds); oversampling = 2)
-    @test g.prior.fwhm == fw
-    τ = o.prior_floor * maximum(maximum(nd.data) for nd in nds); oy, ox = nds[1].origin.y, nds[1].origin.x
-    r1, r2 = o.wing_ramp .* fw
-    expect = [clamp((hypot((g.r0 + r - 1 - oy) / 2, (g.c0 + c - 1 - ox) / 2) - r1) / (r2 - r1), 0, 1) /
-              (o.wing_prior_width * (abs(nds[n].data[g.r0 + r - 1, g.c0 + c - 1]) + τ))^2 for r in 1:g.nw, c in 1:g.nw, n in 1:g.N]
-    inner(k) = [k == 1 ? (1 < r < g.nw) : (1 < c < g.nw) for r in 1:g.nw, c in 1:g.nw, n in 1:g.N]
-    @test wy ≈ expect .* inner(1) rtol = 1e-12
-    @test wx ≈ expect .* inner(2) rtol = 1e-12
-    @test any(>(0), expect) && any(==(0), expect[inner(1)])                  # the ramp starts inside the window
+"The projector Π onto one node's window's unitary 2D DFT coefficients above `kc` cycles per native px (dense, `nw² x nw²`)."
+function band_projector(nw, os, kc)
+    F1 = [cispi(-2 * (a - 1) * (b - 1) / nw) for a in 1:nw, b in 1:nw] ./ sqrt(nw)
+    U = kron(F1, F1)                                   # vec(F1 V F1) for a column-major vec(V), F1 symmetric
+    fr(a) = (a - 1 <= nw ÷ 2 ? a - 1 : a - 1 - nw) / nw * os
+    mask = vec([hypot(fr(a), fr(b)) > kc for a in 1:nw, b in 1:nw])
+    return real(U' * Diagonal(mask) * U)
 end
 
-@testset "a refinement step with the wing prior is the constrained MAP" begin
+@testset "the band prior's operator" begin
+    # B2: S v = w Π v per node, Π the projector onto the window's DFT coefficients above band_limit (assembled densely
+    # from the DFT matrix), w = 1 / (band_prior_width · peak)²; S symmetric PSD, its diagonal, S ref
+    f = field(; ref = gridded(2.2; os = 2))
+    o = PSFRefineOptions(window = 3, band_limit = 0.4, band_prior_width = 1e-2)
+    st, groups = run_state(f.imgs, f.frame, JointLoopOptions(psf_refine = o)); g = groups[1]
+    nw = g.nw; np = g.N * nw^2
+    Π = band_projector(nw, 2, 0.4)
+    @test Π ≈ Π' && isapprox(Π * Π, Π; atol = 1e-10) && 0 < tr(Π) < nw^2
+    w = 1 / (1e-2 * maximum(maximum(nd.data) for nd in f.imgs[1].psf.psfs))^2
+    S = kron(Matrix(1.0I, g.N, g.N), w .* Π)
+    v = randn(StableRNG(1), np)
+    @test J._band_apply(v, g.prior) ≈ S * v rtol = 1e-10
+    @test Array(g.prior.dS) ≈ [S[i, i] for i in 1:np] rtol = 1e-10
+    @test Array(g.prior.sref) ≈ S * vec(g.ref) rtol = 1e-10
+    # a pattern within the band passes untouched; one beyond it is all penalized (exact DFT frequencies of the window:
+    # index 1 is 2 / nw = 0.12 cycles/px at oversampling 2, index nw ÷ 2 is 0.94 along each axis)
+    m = nw ÷ 2
+    low = vec([cospi(2 * (r - 1) / nw) for r in 1:nw, c in 1:nw]); high = vec([cospi(2m * (r - 1) / nw) * cospi(2m * (c - 1) / nw) for r in 1:nw, c in 1:nw])
+    @test norm(Π * low) < 1e-10 * norm(low) && Π * high ≈ high
+    @test PSFRefineOptions(window = 3).band_limit === nothing &&
+          last(run_state(f.imgs, f.frame, JointLoopOptions(psf_refine = PSFRefineOptions(window = 3))))[1].prior === nothing
+end
+
+@testset "a refinement step with the band prior is the constrained MAP" begin
     # B2: one step (CG run to its floating-point floor, Huber weights all 1) equals the dense solution of the projected normal
     # equations: J, W, the node prior Pk, S, and the gauge assembled independently; from xcur = 0 and from a nonzero xcur
     f = field(; ref = gridded(2.2; os = 2), truth = gridded(2.3; os = 2), N = 12, noise = 5.0)
-    o = PSFRefineOptions(window = 2, wing_prior_width = 0.6, wing_ramp = (0.3, 0.8), huber_z = 1e9, reject_z = 1e10, cg_iterations = 3000, cg_tol = 1e-14)
+    o = PSFRefineOptions(window = 2, band_limit = 0.4, band_prior_width = 1e-2, huber_z = 1e9, reject_z = 1e10, cg_iterations = 3000, cg_tol = 1e-14)
     lo = JointLoopOptions(psf_refine = o)
     st, groups = run_state(f.imgs, f.frame, lo); g = groups[1]
     p, buf = problem(st, groups, f.θ, o)
@@ -144,8 +141,7 @@ end
     W = Array(p.W)
     Pkd = zeros(np, np); nws = g.nw^2
     for s in 1:nws, n in 1:g.N, m in 1:g.N; Pkd[(n - 1) * nws + s, (m - 1) * nws + s] = g.Pk[n, m, s]; end
-    wy = reshape(Array(g.prior.wy), g.nw, g.nw, g.N); wx = reshape(Array(g.prior.wx), g.nw, g.nw, g.N)
-    S = reduce(hcat, [J._wing_apply((e = zeros(np); e[k] = 1; e), wy, wx) for k in 1:np])
+    S = kron(Matrix(1.0I, g.N, g.N), band_projector(g.nw, 2, 0.4) ./ (1e-2 * maximum(maximum(nd.data) for nd in f.imgs[1].psf.psfs))^2)
     A = Jd' * (W .* Jd); A[1:np, 1:np] .+= Pkd .+ S; A[(np + 1):end, (np + 1):end] .+= 1e-9 * I(ny)
     Z = cat(nullspace(gauge_rows(g)), Matrix(1.0I, ny, ny); dims = (1, 2))
     ZAZ = Symmetric(Z' * A * Z)
@@ -202,37 +198,33 @@ end
     @test norm((vec(g.ref) .+ sol.x .- tw)[m]) < 0.05 * norm(δ[m])
 end
 
-@testset "the wing prior removes a grid in the wings and leaves the core" begin
-    # B4: a reference whose wings (beyond the ramp's end) carry a pattern alternating between phases, made
-    # gauge-compatible, and noisy stars that barely constrain the wings: without the prior the refinement keeps most of
-    # it (86%), at width 1 almost none (0.5%), while the core (inside the ramp's start) moves by well under its own noise
-    # error (0.3% of the peak against 2.3%); CG run to convergence
+@testset "the band prior removes what lies beyond the band and leaves the rest" begin
+    # B4: a reference carrying noise beyond the band (out-of-band, made gauge-compatible), noisy stars: without the prior
+    # the refinement's out-of-band error grows past the reference's (the noise), with it almost none is left, and the
+    # in-band error is no worse; the truth (a Gaussian, FWHM 2.2 px) has no power above 1 cycle/px within the window
+    # (a window of 5 px; at 3 px its truncation leaks out-of-band light)
     truth = gridded(2.2; os = 4)
-    ramp = (0.8, 1.4)
-    mk(w) = PSFRefineOptions(window = 5, wing_prior_width = w, wing_ramp = ramp, cg_iterations = 300)
+    mk(kc) = PSFRefineOptions(window = 5, band_limit = kc, cg_iterations = 300)
     f0 = field(; ref = truth, N = 60)
-    _, groups = @test_logs run_state(f0.imgs, f0.frame, JointLoopOptions(psf_refine = mk(1.0))); g = groups[1]
-    fw = g.prior.fwhm; rad = reshape(g.srad, g.nw, g.nw)
-    pat = zeros(g.nw, g.nw, g.N)
-    for n in 1:g.N, c in 1:g.nw, r in 1:g.nw
-        rad[r, c] > ramp[2] * fw && (pat[r, c, n] = (-1)^(r + c) * (1 + r % 3) * 2e-4 * maximum(g.ref))
-    end
-    Zx = nullspace(gauge_rows(g)); pv = Zx * (Zx' * vec(pat))                  # the pattern's gauge-allowed part
+    _, groups = run_state(f0.imgs, f0.frame, JointLoopOptions(psf_refine = mk(1.0))); g = groups[1]
+    Π1 = band_projector(g.nw, 4, 1.0); Π = kron(Matrix(1.0I, g.N, g.N), Π1)
+    Zx = nullspace(gauge_rows(g))
+    pv = Zx * (Zx' * (Π * randn(StableRNG(3), g.N * g.nw^2))); pv .*= 2e-3 * maximum(g.ref) / maximum(abs, pv)
     ref = deepcopy(truth)
     for n in 1:g.N, c in 1:g.nw, r in 1:g.nw
         ref.psfs[n].data[g.r0 + r - 1, g.c0 + c - 1] += pv[(n - 1) * g.nw^2 + (c - 1) * g.nw + r]
     end
     f = field(; ref, truth, N = 80, noise = 20.0)
-    res = map((Inf, 1.0)) do w
-        st, groups = run_state(f.imgs, f.frame, JointLoopOptions(psf_refine = mk(w))); g = groups[1]
-        p, _ = problem(st, groups, f.θ, mk(w))
-        sol = J._refine_solve(p, g, mk(w), st.sc.backend, Float64)
-        P = vec(g.ref) .+ sol.x
-        (; amp = dot(P .- vec(window(g, truth)), pv) / dot(pv, pv), P)
+    T = vec(window(g, truth))
+    res = map((nothing, 1.0)) do kc
+        st, groups = with_logger(NullLogger()) do; run_state(f.imgs, f.frame, JointLoopOptions(psf_refine = mk(kc))); end; g = groups[1]
+        p, _ = problem(st, groups, f.θ, mk(kc))
+        vec(g.ref) .+ J._refine_solve(p, g, mk(kc), st.sc.backend, Float64).x
     end
-    @test res[1].amp > 0.7 && abs(res[2].amp) < 0.05
-    core = [rad[mod1(k, g.nw^2)] < ramp[1] * fw for k in 1:length(pv)]
-    @test maximum(abs, res[2].P[core] .- res[1].P[core]) < 0.2 * maximum(abs, res[1].P[core] .- vec(window(g, truth))[core])
+    out(P) = norm(Π * (P .- T)) / norm(Π * pv)
+    @test out(res[1]) > 1 && out(res[2]) < 0.05
+    inb(P) = (I - Π) * P
+    @test norm(inb(res[2]) .- inb(T)) < norm(inb(res[1]) .- inb(T)) && norm(res[2] .- T) < 0.5 * norm(res[1] .- T)
 end
 
 @testset "the table's interpolation margin" begin
@@ -310,7 +302,7 @@ end
     s5 = @test_logs (:warn, r"took all 2 step") refine_once(fe, PSFRefineOptions(window = 3, steps = 2, step_tol = 1.0, snr_min = 1e9, snr_max = Inf))
     @test isempty(s5.steps) && s5.nsel == 0
     # an overflowing prior (Float32, strength 1e15) gives non-finite residuals, never convergence (copilot's case)
-    let o = PSFRefineOptions(window = 3, wing_prior_width = 3e-8, wing_ramp = (0.3, 0.8), cg_iterations = 0, steps = 3, step_tol = 1e-5)
+    let o = PSFRefineOptions(window = 3, band_limit = 0.4, band_prior_width = 1e-20, cg_iterations = 0, steps = 3, step_tol = 1e-5)
         lo = JointLoopOptions(fit = JointFitOptions(model_rad = 3.0), psf_refine = o)
         st, g = run_state(fp_.imgs, fp_.frame, lo; T = Float32)
         s6 = (@test_logs (:warn, r"took all 3 step") match_mode = :any J._refine!(st, g, copy(fp_.θ), hd1, lo))[3][1]
@@ -320,7 +312,7 @@ end
     # parameters through the steps and come back exactly
     ini = (; u = f.θ[1, :] .+ 0.123456789, v = f.θ[2, :], flux_A = f.θ[3, :], flux_B = f.θ[4, :])
     o = JointLoopOptions(detect = false, max_iter = 1, initial_fixed_positions = true, fit = JointFitOptions(model_rad = 5.0),
-                         psf_refine = PSFRefineOptions(window = 5, wing_prior_width = 1.0, steps = 3))
+                         psf_refine = PSFRefineOptions(window = 5, band_limit = 1.0, steps = 3))
     R = fit_joint_multipass(f.imgs, f.frame; options = o, initial_catalog = ini)
     @test R.catalog.u == ini.u[R.catalog.initial_row]
     @test all(r -> length(r.steps) >= 1, R.history[1].refine)
@@ -338,9 +330,12 @@ end
         st, groups = run_state(f.imgs, f.frame, JointLoopOptions(psf_refine = o)); g = groups[1]
         before = window(g)
         _, _, stats, _ = J._refine!(st, groups, copy(f.θ), fill(1e6, 3, 30), JointLoopOptions(psf_refine = o))
-        dx = window(g) .- before
+        # over the samples within the window's radius (the square's corners left out)
+        disc = repeat(reshape(g.srad .<= g.window, g.nw, g.nw), 1, 1, g.N)
+        dx = (window(g) .- before)[disc]
         r = only(stats[1].steps)
-        @test r.dx_max == maximum(abs, dx) / maximum(g.ref) && isapprox(r.dx_rms, sqrt(sum(abs2, dx) / sum(abs2, g.ref)); rtol = 1e-12)
+        @test r.dx_max == maximum(abs, dx) / maximum(g.ref) && isapprox(r.dx_rms, sqrt(sum(abs2, dx) / sum(abs2, g.ref[disc])); rtol = 1e-12)
+        @test count(disc) < length(disc)
         @test r.n_short == 0.0 && length(r.support.data) == maximum(floor.(Int, g.srad)) + 1
     end
     f = field(; ref = gridded(2.2), N = 30)
@@ -363,7 +358,7 @@ end
 
 @testset "a corrupted reference keeps its phase sums" begin
     # B7: the gauge keeps each phase sub-lattice's sum: a reference whose sub-lattice sums are off by a known amount
-    # keeps that offset after the refinement (with and without the wing prior)
+    # keeps that offset after the refinement (with and without the band prior)
     truth = gridded(2.2; os = 2)
     f0 = field(; ref = truth)
     _, groups = run_state(f0.imgs, f0.frame, JointLoopOptions(psf_refine = PSFRefineOptions(window = 3))); g = groups[1]
@@ -373,8 +368,8 @@ end
         rph[r] == 1 && cph[c] == 1 && (ref.psfs[n].data[g.r0 + r - 1, g.c0 + c - 1] *= 1.02)
     end
     f = field(; ref, truth, noise = 2.0)
-    for w in (Inf, 1 / sqrt(10))
-        o = PSFRefineOptions(window = 3, wing_prior_width = w, wing_ramp = (0.3, 0.8))
+    for kc in (nothing, 0.4)
+        o = PSFRefineOptions(window = 3, band_limit = kc, band_prior_width = 1e-3)
         st, groups = run_state(f.imgs, f.frame, JointLoopOptions(psf_refine = o)); g = groups[1]
         before = window(g)
         J._refine!(st, groups, copy(f.θ), fill(1e6, 3, size(f.θ, 2)), JointLoopOptions(psf_refine = o))
@@ -389,20 +384,12 @@ end
     f = field(; ref = gridded(2.2), N = 20)
     lo(o) = JointLoopOptions(psf_refine = o)
     @test_logs (:warn, r"psf_refine window \(5 px\) exceeds fit_rad") run_state(f.imgs, f.frame, lo(PSFRefineOptions(window = 5)))
-    @test_logs run_state(f.imgs, f.frame, lo(PSFRefineOptions(window = 5, wing_prior_width = 1.0)))
+    @test_logs run_state(f.imgs, f.frame, lo(PSFRefineOptions(window = 5, band_limit = 1.0)))
     chk(o) = J._check_refine_options(o)
-    # Inf of any float type is off (the field is Float64); 0, a negative width, -Inf and NaN are not widths
-    @test chk(PSFRefineOptions(wing_prior_width = Inf32)) isa PSFRefineOptions && isinf(PSFRefineOptions(wing_prior_width = Inf32).wing_prior_width)
-    for bad in (0.0, -1.0, -Inf, NaN)
-        @test_throws "wing_prior_width must be > 0 (Inf turns the prior off)" chk(PSFRefineOptions(wing_prior_width = bad))
+    for bad in (0.0, -1.0, Inf, NaN)
+        @test_throws "band_limit must be finite and > 0 or nothing" chk(PSFRefineOptions(band_limit = bad))
     end
-    @test_throws "wing_prior_width needs a finite prior_floor > 0, got 0.0" chk(PSFRefineOptions(wing_prior_width = 1, prior_floor = 0))
-    @test_throws "wing_prior_width needs a finite prior_floor > 0, got Inf" chk(PSFRefineOptions(wing_prior_width = 1, prior_floor = Inf))
-    @test chk(PSFRefineOptions(prior_floor = 0)) isa PSFRefineOptions     # the floor checks run only with the prior on
+    @test_throws "band_prior_width must be > 0" chk(PSFRefineOptions(band_limit = 1.0, band_prior_width = 0))
     @test_throws "steps must be >= 1, got 0" chk(PSFRefineOptions(steps = 0))
     @test_throws "step_tol must be finite and > 0, got 0.0" chk(PSFRefineOptions(step_tol = 0))
-    @test_throws "wing_ramp must satisfy 0 <= start < end" chk(PSFRefineOptions(wing_ramp = (4.0, 2.0)))
-    neg = GriddedPSFModel([ImagePSF(-nd.data; oversampling = 4) for nd in gridded(2.2).psfs], [0.0, 0.0, 90.0, 90.0], [0.0, 90.0, 0.0, 90.0])
-    fn = field(; ref = neg, N = 5)
-    @test_throws "wing_prior_width needs a reference PSF with a positive peak" run_state(fn.imgs, fn.frame, lo(PSFRefineOptions(window = 3, wing_prior_width = 1.0)))
 end
