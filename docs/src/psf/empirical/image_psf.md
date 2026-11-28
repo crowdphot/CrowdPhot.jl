@@ -166,7 +166,18 @@ stacks normalized samples rather than residuals, uses a median statistic
 direct-stack approach requires fewer stacking iterations but depends on
 having a good initial flux estimate. The median is more robust to outliers
 than the sigma-clipped mean, which may be advantageous when fewer training
-stars are available.
+stars are available. Stacking the samples themselves assigns each to its nearest grid cell, up to half a cell from
+its true offset, which on an undersampled PSF's steep core shifts each sub-pixel phase's center by a few hundredths of
+a pixel. The residual stack of [Anderson2000](@citet) avoids this: each residual is measured against the current ePSF
+at the sample's true offset, so assigning it to the nearest cell misplaces only the small residual, not the steep
+profile. We stack the samples directly anyway because the residual stack, which builds each iteration on the last
+one's ePSF, was fragile in our tests. With the quartic smoothing applied at every iteration it diverged (the kernel's
+response is negative at high diagonal frequencies, so repeating it amplifies those modes). With photon noise its updates
+accumulated noise, and with the stars refit at each iteration they drifted along the degeneracy between a sub-pixel
+phase's center and the stars' positions. It did better only with noiseless stars held at their true positions. The
+direct stack rebuilds from the data at each iteration and carries no such memory. In the PSF bootstrap
+([`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf)), the refinement that follows the median build evaluates the
+ePSF at each pixel's exact offset and so removes the nearest-cell shift; `fit_psf` used alone keeps it.
 
 **2c. Hole filling:** [`fill_grid_holes!`](@ref) repairs `NaN` cells in
 three stages: (i) interior holes with finite support on both sides along both
@@ -211,11 +222,12 @@ sample one side of the grid more densely). For well-distributed stellar
 samples the two should agree closely.
 
 **2f. Normalization:** [`normalize_grid_to_oversampling_area!`](@ref)
-optionally clips negative values and rescales the grid so that
-$\sum \mathrm{data} = \mathrm{os}_x \cdot \mathrm{os}_y$. This enforces the
-convention that a unit-flux star's ePSF integrates to one detector-pixel
-flux per oversampling cell — the same convention used by
-[`evaluate`](@ref) for [`ImagePSF`](@ref).
+optionally clips negative values and rescales each sub-pixel phase bank (the samples whose offsets from the origin
+agree modulo the oversampling) to sum to one, so the grid sums to
+$\mathrm{os}_x \cdot \mathrm{os}_y$, the convention [`evaluate`](@ref) uses for [`ImagePSF`](@ref). A star at any
+sub-pixel position puts its whole flux on the detector's pixels, so every phase bank of an ePSF has the same sum (the
+pixel response's transform vanishes at every nonzero integer frequency); normalizing only the total would leave the
+banks' stacking noise as a flux that depends on a star's sub-pixel position.
 
 ```@docs
 normalize_grid_to_oversampling_area!

@@ -186,6 +186,9 @@ end
     truth = _truth_grid(truth_model, psf)
     @test size(psf.data) == (21, 21)
     @test sum(psf.data) ≈ 4.0
+    # every sub-pixel phase bank sums to one (a star at any sub-pixel position keeps its whole flux)
+    banks = [sum(psf.data[i, j] for i in axes(psf.data, 1), j in axes(psf.data, 2) if mod(i - 11, 2) == a && mod(j - 11, 2) == b) for a in 0:1, b in 0:1]
+    @test all(≈(1.0), banks)
     @test count(result.used) ≥ 65
     @test mean(abs.(psf.data .- truth)) < 0.003
     @test mean(hypot.(sources.x[result.used] .- result.x[result.used], sources.y[result.used] .- result.y[result.used])) < 0.05
@@ -329,6 +332,30 @@ end
     img4 = zeros(21, 21); img4[10:12, 10:12] .= -2.0; img4[9, 9] = NaN
     s4 = only(extract_stars(img4, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0))
     @test isfinite(s4.flux) && s4.flux > 0
+end
+
+@testset "ePSF builder: badmask from the start" begin
+    extract_stars = CrowdPhot.PSF.extract_stars
+    # masked pixels are left out of the initial flux, its peak fallback and the edge sky, whatever their values
+    img = fill(5.0, 21, 21); img[11, 11] += 100.0
+    m = falses(21, 21); m[10, 11] = true; m[8, 8] = true
+    for v in (0.0, 1e6, -1e6, NaN)
+        im2 = copy(img); im2[10, 11] = v; im2[8, 8] = v
+        s = only(extract_stars(im2, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0, badmask = m))
+        @test s.flux == 100.0 && s.bkg == 5.0
+    end
+    # through fit_psf: a masked pixel's value cannot change the built ePSF (both the stack and the initial fluxes see
+    # the mask); a mask of the wrong size throws before extraction
+    ys, xs = [16.3, 16.7, 47.2, 48.6], [15.8, 48.1, 16.4, 47.5]
+    prf = CircularGaussianPRF(; y = 0.0, x = 0.0, fwhm = 2.4, flux = 1.0, bkg = 0.0)
+    sim = [sum(2e4 * evaluate(prf, i - yk, j - xk) for (yk, xk) in zip(ys, xs)) for i in 1:64, j in 1:64]
+    bm = falses(64, 64); bm[17, 16] = true; bm[13, 13] = true          # in a star's aperture, and in its cutout's edge
+    built = map((0.0, 3e5, -3e5)) do v
+        s2 = copy(sim); s2[17, 16] = v; s2[13, 13] = v
+        first(fit_psf(ImagePSF, s2, ys, xs; psf_rad = 6, fit_rad = 3, badmask = bm, maxiters = 2)).data
+    end
+    @test built[1] == built[2] == built[3]
+    @test_throws "`badmask` must have the same size as `image`" fit_psf(ImagePSF, sim, ys, xs; psf_rad = 6, badmask = falses(10, 10))
 end
 
 @testset "ePSF builder: local_bkg" begin
