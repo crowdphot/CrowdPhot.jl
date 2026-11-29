@@ -141,7 +141,7 @@ end
                         ("[loop.background]\nbkg_box_size = \"x\"\n", "option [loop].background.bkg_box_size"),
                         ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"),
                         ("[loop]\naccept = \"typo\"\n", "the fitting options of [photometry.image]: accept must be :nu or :snm"),
-                        ("[photometry.image.psf_refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment or :derivative"))
+                        ("[photometry.image.psf_refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment, :derivative or :phase_sums"))
         _, f = scratch_run(BASE * toml)
         @test_throws msg fitting_options(load_config(f), "photometry.image"; psf_refine = true)
     end
@@ -670,6 +670,7 @@ end
         @test [f["image"] for f in q["area"]["footprints"]] == ["a", "b"] && length(q["area"]["footprints"][1]["ra"]) == 32
         @test all(r -> length(r) == 3 && r[1] < r[2], q["ranges"]) && occursin("{first}", q["adql"]["fetch"])
         @test !haskey(rec, "backend")
+        @test CrowdPhotCLI.BLAS.get_num_threads() == 1        # main sets it, for the whole process
         # finished: skipped without a query; stale on a change of options or images
         n = length(queries)
         code, text = runq()

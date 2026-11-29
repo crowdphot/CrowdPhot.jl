@@ -12,6 +12,7 @@ using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetector, PSFRefi
 using CrowdPhot.Sky: SkyArea, SkyCone, SkyPolygon, footprint_polygon, query_gaia_dr3, gaia_pixel, gaia_source_range, tap_request
 import Dates
 import KernelAbstractions
+using LinearAlgebra: BLAS
 using Logging: Logging, AbstractLogger, ConsoleLogger, current_logger, with_logger, @warn, @info, @error, @debug
 import Parquet2
 using PrecompileTools: @setup_workload, @compile_workload

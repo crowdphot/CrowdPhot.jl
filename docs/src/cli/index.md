@@ -82,7 +82,9 @@ By default, `crowdphot` runs with Julia's automatically chosen number of threads
 allocation). Arguments before a `--` go to Julia, so `crowdphot -t 4,1 -- photometry image config.toml` runs with 4
 threads for the work and 1 interactive thread, which the stages that run in parallel need for their claims: without
 one (`-t 1`, or `-t N,0`), they stop with an error. `JULIA_NUM_THREADS` has no effect on `crowdphot`. Each unit's
-record states the threads it ran with.
+record states the threads it ran with. BLAS (the linear algebra library) runs on one thread: the stages parallelize
+over their own work with Julia's threads, and BLAS's own threads would compete with them for the cores (fitting
+images in parallel measured 31% faster with BLAS on one thread).
 
 ## Configuration
 
