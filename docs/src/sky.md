@@ -64,6 +64,7 @@ healpix_ranges
 query_gaia_dr3
 GAIA_DR3_MAST
 GAIA_DR3_COLUMNS
+gaia_at_epoch
 gaia_source_range
 gaia_pixel
 tap_request

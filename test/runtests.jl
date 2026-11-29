@@ -20,6 +20,7 @@ import CrowdPhot
 @safetestset "Generic FITS loader" include("observatories/generic_fits_tests.jl")
 @safetestset "Roman skycells" include("observatories/skycells_tests.jl")
 @safetestset "Sky areas, HEALPix and Gaia" include("sky_tests.jl")
+@safetestset "Astrometry" include("astrometry_tests.jl")
 @safetestset "Catalog files" include("catalogs_tests.jl")
 @safetestset "Simulation tests" include("simulation_test.jl")
 @safetestset "Background estimation" include("background_tests.jl")
