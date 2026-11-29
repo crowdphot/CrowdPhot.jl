@@ -268,7 +268,9 @@ that read the old content become stale. The first stage to read an image makes i
 so units running at once never write the same one, and no stage has to run first.
 
 The one change this misses is a file whose content changed while its size and its modification time stayed the same,
-which takes restoring old timestamps onto different content. Deleting `images/`, or one image's file in it, makes the
+which takes restoring old timestamps onto different content. An image must not change while a stage runs: one that
+changes while it is hashed is an error naming it, and one that changes later in a unit's work is not noticed.
+Deleting `images/`, or one image's file in it, makes the
 next stage hash every file it reads again.
 
 An image is identified by its content, and its path is only where to find it, so an image given by a symbolic link is
