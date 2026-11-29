@@ -377,7 +377,7 @@ The positions come from the fit's frame through the same polynomial map from fra
 `x, y` are where the model was evaluated (to 1e-4 px). The position errors are carried through its Jacobian
 ``J``: ``C_{xy} = J\, C_{uv}\, J^\mathsf{T}``.
 
-The sky positions are the file's WCS at the corrected pixels (``x + \delta x``, ``y + \delta y``,
+The sky positions are the file's WCS at the corrected pixels (``y + \delta y``, ``x + \delta x``,
 [`astrometry.toml`](@ref cli_photometry_image_astrometry)), or at `x, y` when there is no correction. Their errors are
 the fit's frame covariance carried to the sky through the Jacobian of that whole map, from the fit's frame to the sky,
 which central differences of half a frame pixel give to about 1e-9 of itself. They are the measurement's errors
@@ -440,15 +440,17 @@ coordinates or on the WCS in an image viewer. CrowdPhot writes no corrected WCS:
 ### [`astrometry.toml`](@id cli_photometry_image_astrometry)
 
 The correction is added to the image's pixel coordinates before the file's WCS is applied, as distortion
-corrections such as SIP are: the sky position at the image's pixel ``(x, y)`` is the file's WCS evaluated at
-``(x + \delta x, y + \delta y)``, with the offsets evaluated at ``(x, y)``:
+corrections such as SIP are: the sky position at the image's pixel ``(y, x)`` is the file's WCS evaluated at
+``(y + \delta y, x + \delta x)``, with the offsets evaluated at ``(y, x)``:
 ```math
-\delta x = \sum_{i + j \le k} c^x_{ij} \left(\frac{y - y_0}{h}\right)^i \left(\frac{x - x_0}{h}\right)^j,
+\delta y = \sum_{i + j \le k} c^y_{ij} \left(\frac{y - y_0}{h}\right)^i \left(\frac{x - x_0}{h}\right)^j,
 ```
-and ``\delta y`` likewise, with coefficients in pixels.
+and ``\delta x`` likewise, with coefficients in pixels. Pairs of pixel quantities are written ``(y, x)``, row first, as
+everywhere in CrowdPhot ([Pixel Coordinate Conventions](@ref pixel_coords)); the catalog's columns are named, so their order
+doesn't matter.
 
-**The center and scale** come from the image's own dimensions, ``n_x \times n_y``: ``x_0 = o + (n_x - 1)/2`` and
-``y_0 = o + (n_y - 1)/2``, with ``o`` the `pixel_origin`, and ``h = \max(n_x, n_y)/2``. Every order of polynomial spans
+**The center and scale** come from the image's own dimensions, ``n_y \times n_x``: ``y_0 = o + (n_y - 1)/2`` and
+``x_0 = o + (n_x - 1)/2``, with ``o`` the `pixel_origin`, and ``h = \max(n_y, n_x)/2``. Every order of polynomial spans
 the same maps whatever the center, so this choice does not change the fit. It keeps the powers well conditioned, and
 it makes the low-order coefficients readable: the constant is the shift at the image's center, and the linear terms
 are a rotation and scale about it.
@@ -461,10 +463,10 @@ are a rotation and scale about it.
 | `image`, `pixel_origin` | the image's name, and the origin of every pixel quantity in the file |
 | `image_hash` | the content hash (SHA-256, in hex) of the image file the map was fitted to ([images as inputs](@ref cli_image_inputs)). Applying the map to an image whose file has a different hash (a file reprocessed since) is an error naming the image |
 | `order` | ``k`` |
-| `x0`, `y0`, `h` | the center and scale |
+| `y0`, `x0`, `h` | the center and scale |
 | `terms` | the terms ``[i, j]``, in order, with ``i`` the power of ``(y - y_0)/h`` and ``j`` that of ``(x - x_0)/h`` |
-| `cx`, `cy` | the coefficients of ``\delta x`` and ``\delta y``, one per term |
-| `covariance` | the covariance of the coefficients, in the order `cx` then `cy` |
+| `cy`, `cx` | the coefficients of ``\delta y`` and ``\delta x``, one per term |
+| `covariance` | the covariance of the coefficients, in the order `cy` then `cx` |
 
 ```toml
 format_version = 1
@@ -472,12 +474,12 @@ image = "image_a"
 pixel_origin = 0
 image_hash = "8a99c8b9..."
 order = 1
-x0 = 2043.5
 y0 = 2043.5
+x0 = 2043.5
 h = 2044.0
 terms = [[0, 0], [1, 0], [0, 1]]
-cx = [0.0213, -0.0011, 0.0004]
 cy = [-0.0087, 0.0002, 0.0009]
+cx = [0.0213, -0.0011, 0.0004]
 covariance = [[...], ...]
 ```
 

@@ -23,17 +23,17 @@ function gaia_table(ra, dec; parallax = zero(ra), pmra = zero(ra), pmdec = zero(
     return t
 end
 
-# An image whose file WCS (rotated, non-square) is off by the correction `δtrue(qx, qy)`: the sky position of a star at
+# An image whose file WCS (rotated, non-square) is off by the correction `δtrue(qy, qx) -> (dy, dx)`: the sky position of a star at
 # pixel (x, y) is the WCS at (x + δx, y + δy).  Gaia (at the image's epoch, no motion) lists those sky positions.
 function synthetic(; ny = 300, nx = 500, nstar = 400, seed = 1, σpx = 0.01, σpx_claimed = σpx, σmas = 0.2, uniform = false, rotation = 25.0, aspect = 1.0, line = false, idx = 1:nstar,
-                   δtrue = (qx, qy) -> (0.3 + 0.1qx - 0.05qy + 0.06qx * qy, -0.2 + 0.04qx + 0.08qy - 0.05qx^2), band = "F158", pixel_origin = 1)
+                   δtrue = (qy, qx) -> (-0.2 + 0.04qx + 0.08qy - 0.05qx^2, 0.3 + 0.1qx - 0.05qy + 0.06qx * qy), band = "F158", pixel_origin = 1)
     rng = StableRNG(seed)
     F = TanGrid(150.0, 20.0, 0.11, ny, nx)
     c, s = cosd(rotation), sind(rotation); cy0, cx0 = (ny + 1) / 2, (nx + 1) / 2
     to_sky(y, x) = grid_to_world(F, F.cy + c * (y - cy0) / aspect - s * (x - cx0), F.cx + s * (y - cy0) / aspect + c * (x - cx0))   # pixels 1/aspect as tall
     mf = map_frame(ny, nx, 1)
     x = 5 .+ (nx - 10) .* rand(rng, nstar); y = line ? fill(ny / 2, nstar) : 5 .+ (ny - 10) .* rand(rng, nstar)
-    sky = [to_sky(y[i] + δtrue((x[i] - mf.x0) / mf.h, (y[i] - mf.y0) / mf.h)[2], x[i] + δtrue((x[i] - mf.x0) / mf.h, (y[i] - mf.y0) / mf.h)[1]) for i in 1:nstar]
+    sky = [to_sky((y[i], x[i]) .+ δtrue((y[i] - mf.y0) / mf.h, (x[i] - mf.x0) / mf.h)...) for i in 1:nstar]
     σg = uniform ? fill(σmas, nstar) : σmas .* (1 .+ 9 .* rand(rng, nstar))   # Gaia's errors, alike or varied by star
     dec = last.(sky) .+ σg .* randn(rng, nstar) ./ 3.6e6
     ra = first.(sky) .+ σg .* randn(rng, nstar) ./ 3.6e6 ./ cosd.(dec)
@@ -43,7 +43,7 @@ function synthetic(; ny = 300, nx = 500, nstar = 400, seed = 1, σpx = 0.01, σp
     stars = (; x = xs[idx] .+ o, y = ys[idx] .+ o, x_err = fill(σpx_claimed, length(idx)), y_err = fill(σpx_claimed, length(idx)), xy_cov = zeros(length(idx)),
              Symbol(:flux_, band) => fill(1e4, length(idx)), Symbol(:flux_err_, band) => fill(100.0, length(idx)))
     image = (; name = "synthetic", ny, nx, to_sky, band, epoch = 57388.5, observer = [1.0, 0.0, 0.0])
-    truth(xp, yp) = δtrue((xp - o - mf.x0) / mf.h, (yp - o - mf.y0) / mf.h)   # at a pixel in `pixel_origin`
+    truth(yp, xp) = δtrue((yp - o - mf.y0) / mf.h, (xp - o - mf.x0) / mf.h)   # at a pixel in `pixel_origin`
     return (; stars, gaia, image, truth, to_sky)
 end
 
@@ -102,10 +102,10 @@ end
         R = fit_image_astrometry(s.stars, s.gaia, s.image; pixel_origin)
         m = R.map
         @test m.pixel_origin == pixel_origin
-        @test (m.x0, m.y0, m.h) == (pixel_origin + 249.5, pixel_origin + 149.5, 250.0)
+        @test (m.y0, m.x0, m.h) == (pixel_origin + 149.5, pixel_origin + 249.5, 250.0)
         @test R.report.order_choice === :auto && m.order >= 2
         # the fitted offsets are the true correction, added to the pixel coordinates
-        @test maximum(hypot((m(x, y) .- s.truth(x, y))...) for (x, y) in zip(s.stars.x, s.stars.y)) < 0.02
+        @test maximum(hypot((m(y, x) .- s.truth(y, x))...) for (y, x) in zip(s.stars.y, s.stars.x)) < 0.02
         @test all(c -> c < 0.01, R.report.map_error)
         # the corrected WCS puts the matched stars on Gaia (to the noise: 0.01 px is 1.1 mas, Gaia's 0.2 to 2 mas)
         sky = corrected_to_sky(m, s.to_sky)
@@ -115,16 +115,16 @@ end
         @test sqrt(sum(abs2, d) / length(d)) < 3.0
     end
     # pixels five times as tall as wide: the match radii are angles, so the matches are the same stars
-    s = synthetic(; aspect = 5.0, ny = 1500, δtrue = (qx, qy) -> (0.3 + 0.1qx, -0.2 + 0.08qy))
+    s = synthetic(; aspect = 5.0, ny = 1500, δtrue = (qy, qx) -> (-0.2 + 0.08qy, 0.3 + 0.1qx))
     R = fit_image_astrometry(s.stars, s.gaia, s.image)
     mt = R.report.matches
     @test R.report.n_matched > 150 && all(mt.source_id[k] == findfirst(==(mt.x[k]), s.stars.x) for k in eachindex(mt.x))
-    @test maximum(hypot((R.map(x, y) .- s.truth(x, y))...) for (x, y) in zip(s.stars.x, s.stars.y)) < 0.03
+    @test maximum(hypot((R.map(y, x) .- s.truth(y, x))...) for (y, x) in zip(s.stars.y, s.stars.x)) < 0.03
     # a correction that is a pure shift is fitted as one
-    s = synthetic(; δtrue = (qx, qy) -> (0.4, -0.25))
+    s = synthetic(; δtrue = (qy, qx) -> (-0.25, 0.4))
     R = fit_image_astrometry(s.stars, s.gaia, s.image)
-    @test R.map.order <= 1 && all(isapprox.(R.map(250.0, 150.0), (0.4, -0.25); atol = 0.005))
-    @test all(isapprox.(R.report.coarse_offset, (0.4, -0.25); atol = 0.05))
+    @test R.map.order <= 1 && all(isapprox.(R.map(150.0, 250.0), (-0.25, 0.4); atol = 0.005))
+    @test all(isapprox.(R.report.coarse_offset, (-0.25, 0.4); atol = 0.05))
 end
 
 @testset "The error model" begin
@@ -172,7 +172,7 @@ end
     # five stars can't fix an order-2 map's six coefficients, nor stars on a line an order-1 map's
     s = synthetic(; idx = 1:5)
     @test_throws "an order-2 map can't be solved" fit_image_astrometry(s.stars, s.gaia, s.image; options = AstrometryOptions(order = 2))
-    sl = synthetic(; nstar = 30, line = true, σpx = 1e-4, δtrue = (qx, qy) -> (0.3, -0.2))
+    sl = synthetic(; nstar = 30, line = true, σpx = 1e-4, δtrue = (qy, qx) -> (-0.2, 0.3))
     @test fit_image_astrometry(sl.stars, sl.gaia, sl.image; options = AstrometryOptions(order = 0)).report.n_matched >= 5
     @test_throws "an order-1 map can't be solved" fit_image_astrometry(sl.stars, sl.gaia, sl.image; options = AstrometryOptions(order = 1))
     # a star without a usable covariance is left out
@@ -208,17 +208,17 @@ end
         write(path, replace(text, r"order = \d+" => "order = $k"))
         @test_throws "the terms of an order-$k map" read_astrometry(path)
         # the file holds the covariance, so a map without one isn't written
-        @test_throws "this map has none" write_astrometry(joinpath(dir, "d.toml"), AstrometricMap(; cx = m.cx, cy = m.cy, m.x0, m.y0, m.h); image = "x")
+        @test_throws "this map has none" write_astrometry(joinpath(dir, "d.toml"), AstrometricMap(; cy = m.cy, cx = m.cx, m.y0, m.x0, m.h); image = "x")
     end
     # a map made by hand: the order from the coefficients' number, and no covariance unless given
-    h = AstrometricMap(; cx = [0.1, 0.0, 0.01], cy = [-0.2, 0.02, 0.0], x0 = 10.0, y0 = 20.0, h = 15.0)
+    h = AstrometricMap(; cy = [-0.2, 0.02, 0.0], cx = [0.1, 0.0, 0.01], y0 = 20.0, x0 = 10.0, h = 15.0)
     @test h.order == 1 && h.pixel_origin == 1 && h.covariance === nothing
-    @test all(h(25.0, 20.0) .≈ (0.11, -0.2))
+    @test all(h(20.0, 25.0) .≈ (-0.2, 0.11))      # (dy, dx) at (y, x): qy = 0, qx = 1
     @test_throws "the map has no covariance" offset_covariance(h, 1.0, 1.0)
-    @test_throws "4 coefficients are no polynomial's" AstrometricMap(; cx = zeros(4), cy = zeros(4), x0 = 0, y0 = 0, h = 1)
-    @test_throws "the scale h must be positive" AstrometricMap(; cx = [0.0], cy = [0.0], x0 = 0, y0 = 0, h = 0)
-    @test_throws "the coefficients must be finite" AstrometricMap(; cx = [NaN], cy = [0.0], x0 = 0, y0 = 0, h = 1)
-    @test_throws "the covariance of an order-0 map is 2 x 2" AstrometricMap(; cx = [0.0], cy = [0.0], x0 = 0, y0 = 0, h = 1, covariance = zeros(3, 3))
+    @test_throws "4 coefficients are no polynomial's" AstrometricMap(; cy = zeros(4), cx = zeros(4), y0 = 0, x0 = 0, h = 1)
+    @test_throws "the scale h must be positive" AstrometricMap(; cy = [0.0], cx = [0.0], y0 = 0, x0 = 0, h = 0)
+    @test_throws "the coefficients must be finite" AstrometricMap(; cy = [0.0], cx = [NaN], y0 = 0, x0 = 0, h = 1)
+    @test_throws "the covariance of an order-0 map is 2 x 2" AstrometricMap(; cy = [0.0], cx = [0.0], y0 = 0, x0 = 0, h = 1, covariance = zeros(3, 3))
     @test poly_terms(2) == [(0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2)]
 end
 

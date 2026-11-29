@@ -4,10 +4,13 @@ CurrentModule = CrowdPhot.Astrometry
 
 # [Astrometric correction](@id astrometry)
 
-The `CrowdPhot.Astrometry` submodule fits an image's astrometric correction: a polynomial ``(\delta x, \delta y)`` added
-to the image's pixel coordinates before its file WCS is applied, so that the sky position of pixel ``(x, y)`` is the
-WCS at ``(x + \delta x, y + \delta y)``. It is what `crowdphot photometry image` fits and writes as `astrometry.toml`
+The `CrowdPhot.Astrometry` submodule fits an image's astrometric correction: a polynomial ``(\delta y, \delta x)`` added
+to the image's pixel coordinates before its file WCS is applied, so that the sky position of pixel ``(y, x)`` is the
+WCS at ``(y + \delta y, x + \delta x)``. It is what `crowdphot photometry image` fits and writes as `astrometry.toml`
 ([the per-image fit](@ref cli_astrometry), [the file](@ref cli_photometry_image_astrometry)).
+
+Pixel positions, offsets, and their covariances are ``(y, x)``, row first, as everywhere in CrowdPhot ([Pixel
+Coordinate Conventions](@ref pixel_coords)): `m(y, x)` returns `(dy, dx)`.
 
 ```julia
 using CrowdPhot
@@ -15,9 +18,9 @@ using CrowdPhot.Astrometry
 
 image = CrowdPhot.Roman.load_metadata("image_cal.asdf")
 gaia = CrowdPhot.Sky.query_gaia_dr3(CrowdPhot.Sky.SkyArea([CrowdPhot.Sky.footprint_polygon(image)]; margin = 1 / 60)).columns
-# `stars`: the image's catalog, with x, y (1-based), x_err, y_err, xy_cov, and flux_<band>, flux_err_<band>
+# `stars`: the image's catalog, with columns y, x (1-based), y_err, x_err, xy_cov, and flux_<band>, flux_err_<band>
 R = fit_image_astrometry(stars, gaia, image; observer_fallback = :l2)
-R.map(2044.5, 2044.5)                       # (dx, dy) at the detector's center, px
+R.map(2044.5, 2044.5)                       # (dy, dx) at the detector's center, px
 to_sky = corrected_to_sky(R.map, image.to_sky)
 write_astrometry("astrometry.toml", R.map; image = image.name)
 ```

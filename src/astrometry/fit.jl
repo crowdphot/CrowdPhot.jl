@@ -67,16 +67,16 @@ end
 # ------------------------------------------------------------------------------------------------ weighted least squares
 
 # The design: column `j` is the basis of order `k` at star j's normalized position.  Lower orders are its first rows.
-function design(qx, qy, k)
-    X = Matrix{Float64}(undef, nterms(k), length(qx))
-    for j in eachindex(qx)
+function design(qy, qx, k)
+    X = Matrix{Float64}(undef, nterms(k), length(qy))
+    for j in eachindex(qy)
         basis!(view(X, :, j), k, qy[j], qx[j])
     end
     return X
 end
 
 # Σ_j X_jᵀ M_j X_j over the stars `idx`, for per-star symmetric 2 x 2 `M`: the 2p x 2p matrix of the coefficients
-# (cx then cy), from its three p x p blocks.
+# (cy then cx), from its three p x p blocks.
 function gram(X, M, idx)
     p = size(X, 1); A = zeros(p, p); B = zeros(p, p); C = zeros(p, p)
     @inbounds for j in idx
@@ -99,11 +99,11 @@ function gram(X, M, idx)
 end
 
 function predict(X, β, j)
-    p = size(X, 1); x = y = 0.0
+    p = size(X, 1); y = x = 0.0
     @inbounds for r in 1:p
-        x += X[r, j] * β[r]; y += X[r, j] * β[p + r]
+        y += X[r, j] * β[r]; x += X[r, j] * β[p + r]
     end
-    return V2(x, y)
+    return V2(y, x)
 end
 chi2(r, S) = dot(r, S \ r)
 
@@ -268,7 +268,7 @@ function choose_order(X, d, Cg, Cr, block, K, a, v; clip, clip_tol)
     loss = [cand[k + 1] ? mean(view(L, :, k + 1)) : NaN for k in 0:K]
     rms = [cand[k + 1] ? sqrt.(vec(mean(view(R, :, :, k + 1); dims = 2))) : [NaN, NaN] for k in 0:K]
     ks = [k for k in 0:K if cand[k + 1]]
-    isempty(ks) && return (; table = [(; order = k, candidate = false, loss = NaN, se = NaN, rms_x = NaN, rms_y = NaN) for k in 0:K], order = nothing)
+    isempty(ks) && return (; table = [(; order = k, candidate = false, loss = NaN, se = NaN, rms_y = NaN, rms_x = NaN) for k in 0:K], order = nothing)
     best = ks[argmin(loss[ks .+ 1])]
     ids = unique(block); bi = [findfirst(==(b), ids) for b in block]
     function se(k)
@@ -282,7 +282,7 @@ function choose_order(X, d, Cg, Cr, block, K, a, v; clip, clip_tol)
     end
     ses = [cand[k + 1] ? (k == best ? 0.0 : se(k)) : NaN for k in 0:K]
     pick = first(k for k in ks if loss[k + 1] <= loss[best + 1] + ses[k + 1])
-    table = [(; order = k, candidate = cand[k + 1], loss = loss[k + 1], se = ses[k + 1], rms_x = rms[k + 1][1], rms_y = rms[k + 1][2]) for k in 0:K]
+    table = [(; order = k, candidate = cand[k + 1], loss = loss[k + 1], se = ses[k + 1], rms_y = rms[k + 1][1], rms_x = rms[k + 1][2]) for k in 0:K]
     return (; table, order = pick)
 end
 
@@ -381,11 +381,11 @@ and photometry_image.md, step 4).  `image` is a loader's image (or its metadata)
    then the chosen order is fitted with its own error model, with clipping at `clip`.
 
 Returns the [`AstrometricMap`](@ref), in `pixel_origin`, or `nothing` with no matches, and
-`report`, the statistics `record.toml` holds: the matches, stars used, the coarse offset (px, as a correction), the
+`report`, the statistics `record.toml` holds: the matches, stars used, the coarse offset (`(dy, dx)` px, as a correction), the
 order and how it was chosen (`:auto`, `:fixed`, or `:fallback` when no order could be solved with every fold left
-out), the held-out table (`cv`: each order's mean loss, its standard error, and held-out rms per axis), the scale and
+out), the held-out table (`cv`: each order's mean loss, its standard error, and held-out rms in y and x), the scale and
 floor and how they were found (`error_model`: `:fitted`, `:held` by the options, `:few` stars, `:dof`,
-`:degenerate`, or `:not_converged`), the clipped rms per axis, whether clipping stopped short (`clip_stopped`: its
+`:degenerate`, or `:not_converged`), the clipped rms in y and x, whether clipping stopped short (`clip_stopped`: its
 next round would have left fewer stars than coefficients, with a warning), the map's error over the image
 ([`map_error`](@ref)), the per-match table (`matches`), and the warnings given.
 """
@@ -398,7 +398,7 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
     warnings = String[]
     warn!(msg) = (push!(warnings, msg); @warn "image $name: $msg")
 
-    # 1. Gaia on the image's pixels (1-based, as `to_sky`), with its covariance in (x, y) px², and on the frame, a
+    # 1. Gaia on the image's pixels (1-based, as `to_sky`), with its covariance in (y, x) px², and on the frame, a
     # tangent plane at the image's scale, where distances are angles whatever the pixels' shape
     obs = observer_position(image.epoch, observer; fallback = observer_fallback, image = name)
     g = Sky.gaia_at_epoch(gaia, gaia_years(image.epoch, reference.epoch), obs)
@@ -419,19 +419,19 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
         y, x, J = pm(u, v)
         (0.5 <= y <= ny + 0.5 && 0.5 <= x <= nx + 0.5) || continue
         Js = inv(3.6e6 * Joint._sky_jacobian(frame, u, v))          # frame px per mas
-        Jxy = M2(0, 1, 1, 0) * J * Js                                # (x, y) px per mas of (α*, δ)
-        push!(gi, i); push!(G, V2(x, y)); push!(GU, V2(u, v)); push!(Cg, Jxy * g.cov[i] * Jxy')
+        Jyx = J * Js                                                 # (y, x) px per mas of (α*, δ)
+        push!(gi, i); push!(G, V2(y, x)); push!(GU, V2(u, v)); push!(Cg, Jyx * g.cov[i] * Jyx')
     end
 
     # 2. the image's stars (positions converted to 1-based)
     s = 1 - pixel_origin
-    xs = Float64.(stars.x) .+ s; ys = Float64.(stars.y) .+ s
+    ys = Float64.(stars.y) .+ s; xs = Float64.(stars.x) .+ s
     f = Float64.(getproperty(stars, Symbol(:flux_, band))); fe = Float64.(getproperty(stars, Symbol(:flux_err_, band)))
     mmin = get(o.mag_min, Symbol(band), nothing)
     mag = mmin === nothing ? nothing : Float64.(getproperty(stars, Symbol(:mag_, band)))
-    busy = crowded(permutedims(hcat(xs, ys)), o.isolation_px, (i, j) -> !(f[j] < o.isolation_flux * f[i]))
-    xe, ye, xyc = Float64.(stars.x_err), Float64.(stars.y_err), Float64.(stars.xy_cov)
-    usable(i) = all(isfinite, (xs[i], ys[i], xe[i], ye[i], xyc[i])) && xe[i] > 0 && ye[i] > 0 && abs(xyc[i]) < xe[i] * ye[i]   # a position and a covariance
+    busy = crowded(permutedims(hcat(ys, xs)), o.isolation_px, (i, j) -> !(f[j] < o.isolation_flux * f[i]))
+    ye, xe, xyc = Float64.(stars.y_err), Float64.(stars.x_err), Float64.(stars.xy_cov)
+    usable(i) = all(isfinite, (ys[i], xs[i], ye[i], xe[i], xyc[i])) && ye[i] > 0 && xe[i] > 0 && abs(xyc[i]) < ye[i] * xe[i]   # a position and a covariance
     sel = findall(i -> usable(i) && !busy[i] && f[i] / fe[i] >= o.snr_min && (mag === nothing || (isfinite(mag[i]) && mag[i] >= mmin)), eachindex(xs))
 
     # 3. the matches, on the frame (in arcsec / frame.scale), around the peak of all offsets
@@ -444,22 +444,22 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
     s0 = coarse_offset(S, Gm, R, r)
     pairs = mutual_matches(S .- s0, Gm, r)
     _, _, Jc = pm(world_to_grid(frame, to_sky((ny + 1) / 2, (nx + 1) / 2)...)...)
-    report = (; image = name, n_reference = length(G), n_stars = length(sel), n_matched = length(pairs), coarse_offset = Tuple(M2(0, 1, 1, 0) * Jc * -s0))
+    report = (; image = name, n_reference = length(G), n_stars = length(sel), n_matched = length(pairs), coarse_offset = Tuple(Jc * -s0))
     if isempty(pairs)
         warn!("no star matches the reference: no astrometric correction")
         return (; map = nothing, report = merge(report, (; reason = "no matches", warnings)))
     end
     st = [sel[i] for (i, _) in pairs]
-    d = [G[j] - V2(xs[k], ys[k]) for ((_, j), k) in zip(pairs, st)]
-    Cr = [M2(xe[k]^2, xyc[k], xyc[k], ye[k]^2) for k in st]
+    d = [G[j] - V2(ys[k], xs[k]) for ((_, j), k) in zip(pairs, st)]
+    Cr = [M2(ye[k]^2, xyc[k], xyc[k], xe[k]^2) for k in st]
     Cgm = [Cg[j] for (_, j) in pairs]
     n = length(d); all_ = collect(1:n)
     mf = map_frame(ny, nx, pixel_origin)
-    qx = (xs[st] .- s .- mf.x0) ./ mf.h; qy = (ys[st] .- s .- mf.y0) ./ mf.h
+    qy = (ys[st] .- s .- mf.y0) ./ mf.h; qx = (xs[st] .- s .- mf.x0) ./ mf.h
     block = [(clamp(floor(Int, (ys[k] - 0.5) / ny * BLOCKS), 0, BLOCKS - 1), clamp(floor(Int, (xs[k] - 0.5) / nx * BLOCKS), 0, BLOCKS - 1)) for k in st]
     fixed = o.order === :auto ? nothing : o.order
     K = max(o.max_order, something(fixed, 0))
-    X = design(qx, qy, K)
+    X = design(qy, qx, K)
     em = (; scale = o.reference_scale, floor = o.reference_floor || o.detection_floor)
     fit_kw = (; clip = o.clip, clip_tol = o.clip_tol)
 
@@ -489,13 +489,13 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
     status in (:dof, :not_converged) && warn!("the error model's terms are held (scale 1, floor 0): $(status === :dof ? "too few degrees of freedom" : "REML did not converge")")
 
     p = nterms(k); Xk = view(X, 1:p, :)
-    m = AstrometricMap(pixel_origin, k, mf.x0, mf.y0, mf.h, w.β[1:p], w.β[(p + 1):(2p)], inv(w.F))
+    m = AstrometricMap(pixel_origin, k, mf.y0, mf.x0, mf.h, w.β[1:p], w.β[(p + 1):(2p)], inv(w.F))   # β is cy, then cx
     res = [d[j] - predict(Xk, w.β, j) for j in 1:n]
     kept = falses(n); kept[w.keep] .= true
     rms = [sqrt(mean(res[j][c]^2 for j in w.keep)) for c in 1:2]
-    matches = (; x = xs[st] .- s, y = ys[st] .- s, dx = first.(d), dy = last.(d), used = kept,
+    matches = (; y = ys[st] .- s, x = xs[st] .- s, dy = first.(d), dx = last.(d), used = kept,
                chi2 = [chi2(res[j], w.a * Cgm[j] + Cr[j] + w.v * I2) for j in 1:n], source_id = gaia.source_id[gi[[j for (_, j) in pairs]]])
     report = merge(report, (; n_used = used, order = k, order_choice = how, cv = cv.table, scale = w.a, floor = sqrt(w.v), error_model = status,
-                            rms_x = rms[1], rms_y = rms[2], clip_stopped = w.stopped, map_error = map_error(m, ny, nx), matches, warnings))
+                            rms_y = rms[1], rms_x = rms[2], clip_stopped = w.stopped, map_error = map_error(m, ny, nx), matches, warnings))
     return (; map = m, report)
 end

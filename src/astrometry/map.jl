@@ -8,51 +8,51 @@ poly_terms(k::Integer) = [(i, n - i) for n in 0:k for i in n:-1:0]
 nterms(k::Integer) = (k + 1) * (k + 2) ÷ 2
 
 """
-    AstrometricMap(; cx, cy, x0, y0, h, pixel_origin = 1, covariance = nothing)
+    AstrometricMap(; cy, cx, y0, x0, h, pixel_origin = 1, covariance = nothing)
 
-An image's astrometric correction: the sky position at the image's pixel ``(x, y)`` is its file WCS at
-``(x + \\delta x, y + \\delta y)``, with
+An image's astrometric correction: the sky position at the image's pixel ``(y, x)`` is its file WCS at
+``(y + \\delta y, x + \\delta x)``, with
 ```math
-\\delta x = \\sum_{(i, j)} c^x_{ij} \\left(\\frac{y - y_0}{h}\\right)^i \\left(\\frac{x - x_0}{h}\\right)^j
+\\delta y = \\sum_{(i, j)} c^y_{ij} \\left(\\frac{y - y_0}{h}\\right)^i \\left(\\frac{x - x_0}{h}\\right)^j
 ```
-and ``\\delta y`` likewise, in pixels.  `cx` and `cy` hold the coefficients in the order of [`poly_terms`](@ref), and
-their number gives the polynomial's `order`.  `x0`, `y0` and the positions the map takes are in `pixel_origin`.
-`covariance` is the coefficients' covariance, in the order `cx` then `cy`, or `nothing` when it is not known; the
-map's errors ([`offset_covariance`](@ref), [`map_error`](@ref)) need it.
+and ``\\delta x`` likewise, in pixels.  Positions and offsets are `(y, x)`, as everywhere in CrowdPhot.  `cy` and `cx`
+hold the coefficients in the order of [`poly_terms`](@ref), and their number gives the polynomial's `order`.  `y0`, `x0`
+and the positions the map takes are in `pixel_origin`.  `covariance` is the coefficients' covariance, in the order `cy`
+then `cx`, or `nothing` when it is not known; the map's errors ([`offset_covariance`](@ref), [`map_error`](@ref)) need it.
 
-`m(x, y)` gives the offsets `(dx, dy)` at a pixel, and [`corrected_to_sky`](@ref) the image's corrected map to the sky.
+`m(y, x)` gives the offsets `(dy, dx)` at a pixel, and [`corrected_to_sky`](@ref) the image's corrected map to the sky.
 [`write_astrometry`](@ref) and [`read_astrometry`](@ref) write and read it as `astrometry.toml`.
 """
 struct AstrometricMap
     pixel_origin::Int
     order::Int
-    x0::Float64
     y0::Float64
+    x0::Float64
     h::Float64
-    cx::Vector{Float64}
     cy::Vector{Float64}
+    cx::Vector{Float64}
     covariance::Union{Nothing, Matrix{Float64}}
-    function AstrometricMap(pixel_origin, order, x0, y0, h, cx, cy, covariance)
+    function AstrometricMap(pixel_origin, order, y0, x0, h, cy, cx, covariance)
         order >= 0 || throw(ArgumentError("the order must not be negative, not $order"))
         p = nterms(order)
-        length(cx) == length(cy) == p || throw(ArgumentError("an order-$order map has $p coefficients per axis, not $(length(cx)) and $(length(cy))"))
-        (isfinite(x0) && isfinite(y0)) || throw(ArgumentError("the center must be finite, not ($x0, $y0)"))
+        length(cy) == length(cx) == p || throw(ArgumentError("an order-$order map has $p coefficients per axis, not $(length(cy)) and $(length(cx))"))
+        (isfinite(y0) && isfinite(x0)) || throw(ArgumentError("the center must be finite, not ($y0, $x0)"))
         (isfinite(h) && h > 0) || throw(ArgumentError("the scale h must be positive, not $h"))
-        (all(isfinite, cx) && all(isfinite, cy)) || throw(ArgumentError("the coefficients must be finite"))
+        (all(isfinite, cy) && all(isfinite, cx)) || throw(ArgumentError("the coefficients must be finite"))
         covariance === nothing || size(covariance) == (2p, 2p) ||
             throw(ArgumentError("the covariance of an order-$order map is $(2p) x $(2p), not $(join(size(covariance), " x "))"))
-        return new(pixel_origin, order, x0, y0, h, cx, cy, covariance)
+        return new(pixel_origin, order, y0, x0, h, cy, cx, covariance)
     end
 end
 
-function AstrometricMap(; cx, cy, x0, y0, h, pixel_origin = 1, covariance = nothing)
-    k = findfirst(k -> nterms(k) == length(cx), 0:20)
-    k === nothing && throw(ArgumentError("$(length(cx)) coefficients are no polynomial's: an order k has (k + 1)(k + 2)/2"))
-    return AstrometricMap(pixel_origin, k - 1, x0, y0, h, cx, cy, covariance)
+function AstrometricMap(; cy, cx, y0, x0, h, pixel_origin = 1, covariance = nothing)
+    k = findfirst(k -> nterms(k) == length(cy), 0:20)
+    k === nothing && throw(ArgumentError("$(length(cy)) coefficients are no polynomial's: an order k has (k + 1)(k + 2)/2"))
+    return AstrometricMap(pixel_origin, k - 1, y0, x0, h, cy, cx, covariance)
 end
 
 # The center and scale of an `ny x nx` image's map: its center in `pixel_origin`, and half its larger side.
-map_frame(ny, nx, pixel_origin) = (; x0 = pixel_origin + (nx - 1) / 2, y0 = pixel_origin + (ny - 1) / 2, h = max(nx, ny) / 2)
+map_frame(ny, nx, pixel_origin) = (; y0 = pixel_origin + (ny - 1) / 2, x0 = pixel_origin + (nx - 1) / 2, h = max(ny, nx) / 2)
 
 # The basis at the normalized position (qy, qx), in the order of `poly_terms(k)`.
 function basis!(b, k, qy, qx)
@@ -62,37 +62,37 @@ function basis!(b, k, qy, qx)
     end
     return b
 end
-function (m::AstrometricMap)(x::Real, y::Real)
-    b = basis!(Vector{Float64}(undef, length(m.cx)), m.order, (y - m.y0) / m.h, (x - m.x0) / m.h)
-    return (dot(m.cx, b), dot(m.cy, b))
+function (m::AstrometricMap)(y::Real, x::Real)
+    b = basis!(Vector{Float64}(undef, length(m.cy)), m.order, (y - m.y0) / m.h, (x - m.x0) / m.h)
+    return (dot(m.cy, b), dot(m.cx, b))
 end
 
 """
-    offset_covariance(m::AstrometricMap, x, y) -> SMatrix{2, 2}
+    offset_covariance(m::AstrometricMap, y, x) -> SMatrix{2, 2}
 
-The covariance of the offsets `(dx, dy)` at the pixel `(x, y)` (px²), from the coefficients' covariance: the map's
+The covariance of the offsets `(dy, dx)` at the pixel `(y, x)` (px²), from the coefficients' covariance: the map's
 own error there, which is not in the catalogs' measurement errors.  A map without a covariance is an error.
 """
-function offset_covariance(m::AstrometricMap, x::Real, y::Real)
+function offset_covariance(m::AstrometricMap, y::Real, x::Real)
     C = m.covariance
     C === nothing && throw(ArgumentError("the map has no covariance, so its errors are not known"))
-    p = length(m.cx)
+    p = length(m.cy)
     b = basis!(Vector{Float64}(undef, p), m.order, (y - m.y0) / m.h, (x - m.x0) / m.h)
-    X = 1:p; Y = (p + 1):(2p)
-    cxy = dot(b, view(C, X, Y), b)
-    return SMatrix{2, 2, Float64, 4}(dot(b, view(C, X, X), b), cxy, cxy, dot(b, view(C, Y, Y), b))
+    Y = 1:p; X = (p + 1):(2p)
+    cyx = dot(b, view(C, Y, X), b)
+    return SMatrix{2, 2, Float64, 4}(dot(b, view(C, Y, Y), b), cyx, cyx, dot(b, view(C, X, X), b))
 end
 
 """
-    map_error(m::AstrometricMap, ny, nx; n = 17) -> (x, y)
+    map_error(m::AstrometricMap, ny, nx; n = 17) -> (y, x)
 
 The map's error over the `ny x nx` image: the rms over an `n x n` grid spanning it of the offsets' standard
-deviations, in x and in y (px).
+deviations, in y and in x (px).
 """
 function map_error(m::AstrometricMap, ny::Integer, nx::Integer; n::Integer = 17)
     o = m.pixel_origin
-    v = [offset_covariance(m, x, y) for y in range(o, o + ny - 1; length = n) for x in range(o, o + nx - 1; length = n)]
-    return (x = sqrt(sum(c -> c[1, 1], v) / length(v)), y = sqrt(sum(c -> c[2, 2], v) / length(v)))
+    v = [offset_covariance(m, y, x) for y in range(o, o + ny - 1; length = n) for x in range(o, o + nx - 1; length = n)]
+    return (y = sqrt(sum(c -> c[1, 1], v) / length(v)), x = sqrt(sum(c -> c[2, 2], v) / length(v)))
 end
 
 """
@@ -106,7 +106,7 @@ they take by differences, includes the correction's.  Whether `m` was fitted to 
 function corrected_to_sky(m::AstrometricMap, to_sky)
     s = m.pixel_origin - 1
     return function (y, x)
-        dx, dy = m(x + s, y + s)
+        dy, dx = m(y + s, x + s)
         return to_sky(y + dy, x + dx)
     end
 end
@@ -123,10 +123,10 @@ map's covariance.
 function write_astrometry(path::AbstractString, m::AstrometricMap; image::AbstractString, image_hash::Union{Nothing, AbstractString} = nothing)
     m.covariance === nothing && throw(ArgumentError("astrometry.toml holds the map's covariance, and this map has none"))
     d = Dict{String, Any}("format_version" => ASTROMETRY_FORMAT_VERSION, "image" => String(image), "pixel_origin" => m.pixel_origin,
-                          "order" => m.order, "x0" => m.x0, "y0" => m.y0, "h" => m.h, "terms" => [collect(t) for t in poly_terms(m.order)],
-                          "cx" => m.cx, "cy" => m.cy, "covariance" => [m.covariance[i, :] for i in axes(m.covariance, 1)])
+                          "order" => m.order, "y0" => m.y0, "x0" => m.x0, "h" => m.h, "terms" => [collect(t) for t in poly_terms(m.order)],
+                          "cy" => m.cy, "cx" => m.cx, "covariance" => [m.covariance[i, :] for i in axes(m.covariance, 1)])
     image_hash === nothing || (d["image_hash"] = String(image_hash))
-    key_order = ["format_version", "image", "pixel_origin", "image_hash", "order", "x0", "y0", "h", "terms", "cx", "cy", "covariance"]
+    key_order = ["format_version", "image", "pixel_origin", "image_hash", "order", "y0", "x0", "h", "terms", "cy", "cx", "covariance"]
     open(path, "w") do io
         TOML.print(io, d; sorted = true, by = k -> something(findfirst(==(k), key_order), length(key_order) + 1))
     end
@@ -150,7 +150,7 @@ function read_astrometry(path::AbstractString)
         k = need("order"); terms = [(Int(t[1]), Int(t[2])) for t in need("terms")]
         terms == poly_terms(k) || throw(ArgumentError("the terms of an order-$k map are $(poly_terms(k)), not $terms"))
         cov = need("covariance")
-        m = AstrometricMap(need("pixel_origin"), k, need("x0"), need("y0"), need("h"), Float64.(need("cx")), Float64.(need("cy")),
+        m = AstrometricMap(need("pixel_origin"), k, need("y0"), need("x0"), need("h"), Float64.(need("cy")), Float64.(need("cx")),
                              isempty(cov) ? zeros(0, 0) : Float64.(permutedims(reduce(hcat, cov))))
         return (; map = m, image = String(need("image")), image_hash = get(d, "image_hash", nothing))
     catch err
