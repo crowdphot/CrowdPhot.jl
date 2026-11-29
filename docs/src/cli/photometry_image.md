@@ -459,7 +459,7 @@ are a rotation and scale about it.
 |:--|:--|
 | `format_version` | the format's version |
 | `image`, `pixel_origin` | the image's name, and the origin of every pixel quantity in the file |
-| `wcs_hash` | the content hash of the file WCS the correction applies to. Applying the map to an image whose WCS has a different hash (a file reprocessed since) is an error naming the image |
+| `image_hash` | the content hash (SHA-256, in hex) of the image file the map was fitted to ([images as inputs](@ref cli_image_inputs)). Applying the map to an image whose file has a different hash (a file reprocessed since) is an error naming the image |
 | `order` | ``k`` |
 | `x0`, `y0`, `h` | the center and scale |
 | `terms` | the terms ``[i, j]``, in order, with ``i`` the power of ``(y - y_0)/h`` and ``j`` that of ``(x - x_0)/h`` |
@@ -470,7 +470,7 @@ are a rotation and scale about it.
 format_version = 1
 image = "image_a"
 pixel_origin = 0
-wcs_hash = "sha256:..."
+image_hash = "8a99c8b9..."
 order = 1
 x0 = 2043.5
 y0 = 2043.5

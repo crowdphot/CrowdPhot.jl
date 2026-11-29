@@ -99,9 +99,9 @@ end
 @testset "The correction's sign, on a rotated non-square WCS" begin
     for pixel_origin in (1, 0)
         s = synthetic(; pixel_origin)
-        R = fit_image_astrometry(s.stars, s.gaia, s.image; pixel_origin, wcs_hash = "sha256:abc")
+        R = fit_image_astrometry(s.stars, s.gaia, s.image; pixel_origin)
         m = R.map
-        @test m.pixel_origin == pixel_origin && m.wcs_hash == "sha256:abc"
+        @test m.pixel_origin == pixel_origin
         @test (m.x0, m.y0, m.h) == (pixel_origin + 249.5, pixel_origin + 149.5, 250.0)
         @test R.report.order_choice === :auto && m.order >= 2
         # the fitted offsets are the true correction, added to the pixel coordinates
@@ -192,21 +192,33 @@ end
 
 @testset "astrometry.toml" begin
     s = synthetic()
-    m = fit_image_astrometry(s.stars, s.gaia, s.image; pixel_origin = 0, wcs_hash = "sha256:0123").map
+    m = fit_image_astrometry(s.stars, s.gaia, s.image; pixel_origin = 0).map
     mktempdir() do dir
-        path = write_astrometry(joinpath(dir, "astrometry.toml"), m)
+        path = write_astrometry(joinpath(dir, "astrometry.toml"), m; image = "synthetic", image_hash = "8a99c8b9")
         text = read(path, String)
-        @test startswith(text, "format_version = 1\nimage = \"synthetic\"\npixel_origin = 0\nwcs_hash = \"sha256:0123\"\norder = ")
-        m2 = read_astrometry(path)
-        @test all(getfield(m2, f) == getfield(m, f) for f in fieldnames(AstrometricMap))
-        @test write_astrometry(joinpath(dir, "b.toml"), m2) |> p -> read(p, String) == text
-        @test_throws "is for the WCS sha256:0123, not this image's sha256:9999" corrected_to_sky(m2, s.to_sky; wcs_hash = "sha256:9999")
+        @test startswith(text, "format_version = 1\nimage = \"synthetic\"\npixel_origin = 0\nimage_hash = \"8a99c8b9\"\norder = ")
+        f = read_astrometry(path)
+        @test f.image == "synthetic" && f.image_hash == "8a99c8b9"
+        @test all(getfield(f.map, k) == getfield(m, k) for k in fieldnames(AstrometricMap))
+        @test read(write_astrometry(joinpath(dir, "b.toml"), f.map; f.image, f.image_hash), String) == text
+        @test read_astrometry(write_astrometry(joinpath(dir, "c.toml"), m; image = "synthetic")).image_hash === nothing
         write(path, replace(text, "format_version = 1" => "format_version = 2"))
         @test_throws "format_version 2, not 1" read_astrometry(path)
         k = m.order == 1 ? 2 : 1
         write(path, replace(text, r"order = \d+" => "order = $k"))
         @test_throws "the terms of an order-$k map" read_astrometry(path)
+        # the file holds the covariance, so a map without one isn't written
+        @test_throws "this map has none" write_astrometry(joinpath(dir, "d.toml"), AstrometricMap(; cx = m.cx, cy = m.cy, m.x0, m.y0, m.h); image = "x")
     end
+    # a map made by hand: the order from the coefficients' number, and no covariance unless given
+    h = AstrometricMap(; cx = [0.1, 0.0, 0.01], cy = [-0.2, 0.02, 0.0], x0 = 10.0, y0 = 20.0, h = 15.0)
+    @test h.order == 1 && h.pixel_origin == 1 && h.covariance === nothing
+    @test all(h(25.0, 20.0) .≈ (0.11, -0.2))
+    @test_throws "the map has no covariance" offset_covariance(h, 1.0, 1.0)
+    @test_throws "4 coefficients are no polynomial's" AstrometricMap(; cx = zeros(4), cy = zeros(4), x0 = 0, y0 = 0, h = 1)
+    @test_throws "the scale h must be positive" AstrometricMap(; cx = [0.0], cy = [0.0], x0 = 0, y0 = 0, h = 0)
+    @test_throws "the coefficients must be finite" AstrometricMap(; cx = [NaN], cy = [0.0], x0 = 0, y0 = 0, h = 1)
+    @test_throws "the covariance of an order-0 map is 2 x 2" AstrometricMap(; cx = [0.0], cy = [0.0], x0 = 0, y0 = 0, h = 1, covariance = zeros(3, 3))
     @test poly_terms(2) == [(0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2)]
 end
 

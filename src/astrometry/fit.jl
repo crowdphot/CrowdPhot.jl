@@ -359,7 +359,7 @@ end
 
 """
     fit_image_astrometry(stars, gaia, image; options = AstrometryOptions(), reference = GaiaDR3Reference(),
-                         pixel_origin = 1, wcs_hash = nothing, observer = image.observer, observer_fallback = :earth)
+                         pixel_origin = 1, observer = image.observer, observer_fallback = :earth)
         -> (; map, report)
 
 An image's astrometric correction from its catalog `stars` and the Gaia DR3 catalog `gaia` (docs/src/cli/astrometry.md
@@ -380,7 +380,7 @@ and photometry_image.md, step 4).  `image` is a loader's image (or its metadata)
    `detection_floor`), is fitted once on all matches by REML; with it held, the order is chosen by held-out stars;
    then the chosen order is fitted with its own error model, with clipping at `clip`.
 
-Returns the [`AstrometricMap`](@ref), with `wcs_hash` and in `pixel_origin`, or `nothing` with no matches, and
+Returns the [`AstrometricMap`](@ref), in `pixel_origin`, or `nothing` with no matches, and
 `report`, the statistics `record.toml` holds: the matches, stars used, the coarse offset (px, as a correction), the
 order and how it was chosen (`:auto`, `:fixed`, or `:fallback` when no order could be solved with every fold left
 out), the held-out table (`cv`: each order's mean loss, its standard error, and held-out rms per axis), the scale and
@@ -390,7 +390,7 @@ next round would have left fewer stars than coefficients, with a warning), the m
 ([`map_error`](@ref)), the per-match table (`matches`), and the warnings given.
 """
 function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = AstrometryOptions(), reference::GaiaDR3Reference = GaiaDR3Reference(),
-                              pixel_origin::Integer = 1, wcs_hash::Union{Nothing, AbstractString} = nothing, observer = image.observer,
+                              pixel_origin::Integer = 1, observer = image.observer,
                               observer_fallback::Symbol = :earth)
     o = options; Joint.check_options(o)
     name = String(image.name); ny, nx = Int(image.ny), Int(image.nx); band = String(image.band); to_sky = image.to_sky
@@ -489,7 +489,7 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
     status in (:dof, :not_converged) && warn!("the error model's terms are held (scale 1, floor 0): $(status === :dof ? "too few degrees of freedom" : "REML did not converge")")
 
     p = nterms(k); Xk = view(X, 1:p, :)
-    m = AstrometricMap(name, pixel_origin, wcs_hash === nothing ? nothing : String(wcs_hash), k, mf.x0, mf.y0, mf.h, poly_terms(k), w.β[1:p], w.β[(p + 1):(2p)], inv(w.F))
+    m = AstrometricMap(pixel_origin, k, mf.x0, mf.y0, mf.h, w.β[1:p], w.β[(p + 1):(2p)], inv(w.F))
     res = [d[j] - predict(Xk, w.β, j) for j in 1:n]
     kept = falses(n); kept[w.keep] .= true
     rms = [sqrt(mean(res[j][c]^2 for j in w.keep)) for c in 1:2]

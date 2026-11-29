@@ -115,7 +115,8 @@ The plan's image table carries what the earlier stages decided for each image, s
 - **The flux scale**: 1, or with `apply_flux_scales = true`, ``10^{-0.4\,\mathrm{dmag}}`` from `register`'s
   `images.parquet` (1, with a warning, where `dmag` is `NaN`). `apply_flux_scales` without a `register` output is an
   error.
-- **The file WCS's hash**, so that a file reprocessed under the same name is noticed.
+- **The image file's content hash** ([images as inputs](@ref cli_image_inputs)), so that a file reprocessed under the
+  same name changes the tiles it reaches.
 
 These enter each tile's identity hash, so a re-registered or re-refined image changes exactly the tiles it reaches,
 and only those are fitted again.

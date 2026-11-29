@@ -19,7 +19,7 @@ gaia = CrowdPhot.Sky.query_gaia_dr3(CrowdPhot.Sky.SkyArea([CrowdPhot.Sky.footpri
 R = fit_image_astrometry(stars, gaia, image; observer_fallback = :l2)
 R.map(2044.5, 2044.5)                       # (dx, dy) at the detector's center, px
 to_sky = corrected_to_sky(R.map, image.to_sky)
-write_astrometry("astrometry.toml", R.map)
+write_astrometry("astrometry.toml", R.map; image = image.name)
 ```
 
 ## How the fit works

@@ -232,6 +232,7 @@ without being told. An explicit path in the configuration overrides it.
   plan/                         the plan folder
   photometry/joint/tiles/<hash>/   one folder per tile, named by its identity hash
   merge/cells/<cell>/           one folder per cell
+  images/<image>.toml           each image file's content hash, size and modification time ([below](@ref cli_image_inputs))
   .cache/pocl/                  the CPU backend's compiled kernels (above), unless POCL_CACHE_DIR is set
 ```
 
@@ -248,6 +249,29 @@ A cell's folder is named by its skycell for Roman targets (`merge/cells/270m27x5
 
 The run's images, how they are named, and the loaders that read them for every stage are on their own page:
 [Images and loaders](@ref cli_images).
+
+### [Images as inputs](@id cli_image_inputs)
+
+Every stage that reads an image file (`query` for the images' footprints, `photometry image`, `register`, `plan`, and
+`photometry joint`) counts it as an input: the record of each unit that read it holds the file's content hash
+(SHA-256). A file reprocessed under the same name, with new pixels or a new WCS, therefore makes every unit that read
+it stale ([below](@ref cli_stale)), and through their outputs everything made from them.
+
+Hashing a file means reading all of it: about half a second for a 200 MB Roman file on a local disk, and longer on a
+slow network filesystem. So the run keeps each image's hash in `images/<image>.toml`, with the file's path, size and
+modification time when it was hashed. A stage that reads an image takes the hash from there when the file's size and
+modification time are unchanged, and otherwise hashes the file again. If the content is the same (a file copied without
+its times, say), only the size and time are updated. If it is new, the new hash replaces the old one, and the units
+that read the old content become stale. The first stage to read an image makes its file. Each image has its own file,
+so units running at once never write the same one, and no stage has to run first.
+
+The one change this misses is a file whose content changed while its size and its modification time stayed the same,
+which takes restoring old timestamps onto different content. Deleting `images/`, or one image's file in it, makes the
+next stage hash every file it reads again.
+
+An image is identified by its content, and its path is only where to find it, so an image given by a symbolic link is
+hashed through the link. Two images of the run with the same content are an error naming both, in the stages that
+read every image (`query`, `plan`): one exposure listed twice would count its measurements twice.
 
 ## Rules every output follows
 
@@ -324,9 +348,9 @@ skipping a finished unit, a command compares its record with the present:
   it does not. The one exception is `backend`, which says where a unit runs: the record states the backend that ran,
   but a different one now does not make the unit stale, so that one run can mix machines with GPUs and without. In
   `plan` it is an ordinary option, since there the backends listed set the memory estimates, and so the tiling.
-- **Inputs.** The content hashes recorded for its inputs against those of the inputs now. A unit made from an
-  upstream output that has since been redone is stale, so redoing an image in `photometry image` makes the
-  `register` output that read it stale in turn.
+- **Inputs.** The content hashes recorded for its inputs against those of the inputs now, the image files among
+  them ([images as inputs](@ref cli_image_inputs)). A unit made from an upstream output that has since been redone is
+  stale, so redoing an image in `photometry image` makes the `register` output that read it stale in turn.
 
 What happens to stale units:
 
