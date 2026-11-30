@@ -199,7 +199,7 @@ profile's keys, and the third the type's parameters they become and how.
 | `AiryPSF` | `fwhm` | `radius` ``\approx \mathrm{fwhm} / 0.8437`` (the first dark ring) |
 
 The conversions from a FWHM belong to the types themselves: their keyword constructors will accept `fwhm` (or
-`y_fwhm`, `x_fwhm`) in place of their width parameter (planned), and the configuration's keys are passed to them.
+`y_fwhm`, `x_fwhm`) in place of their width parameter, and the configuration's keys are passed to them.
 The profile is not fitted: it is tabulated once as an ePSF, integrated over the detector's pixels, and from then on
 is an ePSF like one read from a file. Its only purpose is to be close enough to the real PSF for the first detection
 pass to find good stars; PSF refinement then makes the PSF.
@@ -224,7 +224,7 @@ pass to find good stars; PSF refinement then makes the PSF.
   most of a PSF's spatial variation lies (on Roman's CRDS grids about four fifths of it, in all but the reddest band),
   while the wings stay common to the nodes.
 
-The analytic profiles are also available in Julia, tabulated with `CrowdPhot.PSF.tabulate_epsf` (planned).
+The analytic profiles are also available in Julia, tabulated with [`CrowdPhot.PSF.tabulate_epsf`](@ref).
 
 **Broadening the start** (`broaden`). The starting PSF, whichever it is (the CRDS ePSF, a file's, or a tabulated
 `model`), convolved with a normalized Gaussian, for a start known to be narrower than the stars.

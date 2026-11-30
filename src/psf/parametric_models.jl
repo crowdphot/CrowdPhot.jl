@@ -688,7 +688,7 @@ julia> CircularMoffatPSF(2.0, 1.0, 3.0, 2.5, 4.0, 5.0) isa CircularMoffatPSF{Flo
 true
 ```
 """
-Base.@kwdef struct CircularMoffatPSF{T} <: AbstractPSFModel{T}
+struct CircularMoffatPSF{T} <: AbstractPSFModel{T}
     y::T
     x::T
     α::T
@@ -701,6 +701,26 @@ Base.@kwdef struct CircularMoffatPSF{T} <: AbstractPSFModel{T}
         T = T <: Integer ? Float64 : T
         return new{T}(T(y), T(x), T(α), T(β), T(flux), T(bkg))
     end
+end
+# Exactly one of two ways to give a parameter, as keyword arguments: `name` names it in errors.
+function _one_of(a, b, name)
+    (a === nothing) == (b === nothing) && throw(ArgumentError("give exactly one of $name"))
+    return something(a, b)
+end
+# α from the FWHM, in the arguments' floating-point type (an integer β or the constants mustn't widen a Float32 width)
+_moffat_α(fwhm, β) = (T = float(promote_type(typeof(fwhm), typeof(β))); T(fwhm) / (2 * sqrt(exp2(1 / T(β)) - 1)))
+
+"""
+    CircularMoffatPSF(; y, x, α | fwhm, β | beta, flux, bkg)
+
+The keyword form, with the width given as `α` or as the FWHM, `fwhm = 2α√(2^{1/β} - 1)` (native px), and the wing
+parameter as `β` or `beta`.
+"""
+function CircularMoffatPSF(; y, x, α = nothing, fwhm = nothing, β = nothing, beta = nothing, flux, bkg)
+    b = _one_of(β, beta, "β and beta") # same quantity, just different keyword names
+    w = _one_of(α, fwhm, "α and fwhm") # different quantities, need conversion
+    a = α === nothing ? _moffat_α(w, b) : w
+    return CircularMoffatPSF(y, x, a, b, flux, bkg)
 end
 amplitude(model::CircularMoffatPSF{T}) where {T} = model.flux * (model.β - 1) / (π * model.α^2)
 peak(model::CircularMoffatPSF) = amplitude(model) + model.bkg
@@ -780,7 +800,7 @@ julia> MoffatPSF(2.0, 1.0, 3.0, 4.0, 35.0, 2.5, 4.0, 5.0) isa MoffatPSF{Float64}
 true
 ```
 """
-Base.@kwdef struct MoffatPSF{T} <: AbstractPSFModel{T}
+struct MoffatPSF{T} <: AbstractPSFModel{T}
     y::T
     x::T
     y_α::T
@@ -797,6 +817,20 @@ Base.@kwdef struct MoffatPSF{T} <: AbstractPSFModel{T}
     end
 end
 amplitude(model::MoffatPSF) = model.flux * (model.β - 1) / (π * model.x_α * model.y_α)
+"""
+    MoffatPSF(; y, x, y_α | y_fwhm, x_α | x_fwhm, theta, β | beta, flux, bkg)
+
+The keyword form, with each axis's width given as its `α` or its FWHM (`y_fwhm`, `x_fwhm`, each `2α√(2^{1/β} - 1)`,
+native px), and the wing parameter as `β` or `beta`.
+"""
+function MoffatPSF(; y, x, y_α = nothing, y_fwhm = nothing, x_α = nothing, x_fwhm = nothing, theta, β = nothing, beta = nothing, flux, bkg)
+    b = _one_of(β, beta, "β and beta") # same quantity, just different keyword names
+    wy = _one_of(y_α, y_fwhm, "y_α and y_fwhm") # different quantities, need conversion
+    wx = _one_of(x_α, x_fwhm, "x_α and x_fwhm")
+    ya = y_α === nothing ? _moffat_α(wy, b) : wy
+    xa = x_α === nothing ? _moffat_α(wx, b) : wx
+    return MoffatPSF(y, x, ya, xa, theta, b, flux, bkg)
+end
 peak(model::MoffatPSF) = amplitude(model) + model.bkg
 effective_area(model::MoffatPSF) = π * model.x_α * model.y_α * (2 * model.β - 1) / (model.β - 1)^2
 function fwhm(model::MoffatPSF)
@@ -903,7 +937,7 @@ julia> AiryPSF(2.0, 1.0, 3.0, 4.0, 5.0) isa AiryPSF{Float64}
 true
 ```
 """
-Base.@kwdef struct AiryPSF{T} <: AbstractPSFModel{T}
+struct AiryPSF{T} <: AbstractPSFModel{T}
     y::T
     x::T
     radius::T
@@ -916,12 +950,25 @@ Base.@kwdef struct AiryPSF{T} <: AbstractPSFModel{T}
         return new{T}(T(y), T(x), T(radius), T(flux), T(bkg))
     end
 end
+const AIRY_FWHM_PER_RADIUS = 0.8436659602162364      # the FWHM over the first dark ring's radius
+
+"""
+    AiryPSF(; y, x, radius | fwhm, flux, bkg)
+
+The keyword form, with the size given as the first dark ring's `radius` or as the FWHM, `fwhm ≈ 0.8437 radius`
+(native px).
+"""
+function AiryPSF(; y, x, radius = nothing, fwhm = nothing, flux, bkg)
+    w = _one_of(radius, fwhm, "radius and fwhm") # different quantities, need conversion
+    r = radius === nothing ? w / float(typeof(w))(AIRY_FWHM_PER_RADIUS) : w
+    return AiryPSF(y, x, r, flux, bkg)
+end
 amplitude(model::AiryPSF{T}) where {T} = model.flux / (model.radius / T(AIRY_RZ))^2 * T(π) / 4
 peak(model::AiryPSF) = amplitude(model) + model.bkg
 # 0.919... is 16 ∫ besselj1(u)^4 / u^3 du from 0 to ∞, numerically integrated
 effective_area(model::AiryPSF{T}) where {T} = 8 * (model.radius / T(AIRY_RZ))^2 / π / T(0.9192407077670396)
 function fwhm(model::AiryPSF{T}) where {T}
-    _f = T(0.8436659602162364) * model.radius
+    _f = T(AIRY_FWHM_PER_RADIUS) * model.radius
     return (_f, _f)
 end
 
