@@ -3,6 +3,7 @@ module PSF
 import ..CrowdPhot: AbstractLMDamping, AbstractScaleEstimator, AbstractCovarianceEstimator, LMResult, MarquardtDamping, MADScale, FixedScale, MScale, estimate_scale, TukeyLoss, weight, KnownWeightsCovarianceEstimator, ReweightedCovarianceEstimator, LMProblem, lm_irls
 using ..CrowdPhot: sigma_clip, sigma_clip!, besselj0, besselj1, _clamp_inds, CircularAperture, ExactOverlap, aperture_weight, clipped_axes
 import ConstructionBase
+import FITSIO
 import LossFunctions
 import LoopVectorization as LV
 using SpecialFunctions: erf, sinint
@@ -11,6 +12,7 @@ using Statistics: median, mean, quantile, std
 
 export AbstractPSFModel, AiryPSF, CircularGaussianPSF, GaussianPSF, CircularGaussianPRF, GaussianPRF, CircularMoffatPSF, MoffatPSF, ImagePSF, GriddedPSFModel
 export evaluate, evaluate_fg, centroid, integral, render, peak, amplitude, effective_area, effective_fwhm, core_fwhm, fit_star, fit_psf, broaden
+export read_stpsf, write_stpsf, is_stpsf
 export LMResult, MADScale, FixedScale, MScale, estimate_scale, TukeyLoss, weight, KnownWeightsCovarianceEstimator, ReweightedCovarianceEstimator
 
 """AbstractPSFModel{T}: Abstract type for PSF models with element type `T`. All PSF models should be subtypes of this abstract type, and implement the following methods:"""
@@ -676,6 +678,7 @@ include("parametric_models.jl")
 include("empirical_models.jl")
 include("empirical_builder.jl")
 include("gridded_psf.jl")
+include("stpsf.jl")
 include("autocorrelation.jl")
 include("psf_fitting.jl")
 include("pick.jl")
