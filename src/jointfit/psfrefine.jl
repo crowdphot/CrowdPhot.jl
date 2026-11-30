@@ -66,7 +66,8 @@ refined PSFs (`psfs`).  Not supported by `fit_joint_tiled`.
   a pass whose refinement met `step_tol` also ends the run. Each step's record is in the refinement statistics (`steps`):
   `dx_max`, `dx_ring` and `dx_rms` (the PSF change written within `window` px, relative to the reference's peak, to each
   1 px ring's light (the largest), and to the reference's rms), `objective` (the MAP
-  objective's data, node-prior and band-prior terms), `cg_converged`, `n_short` (the fraction of the stars' entries
+  objective's data, node-prior and band-prior terms), `cg_converged`, `cg_iters` (per IRLS round), `cg_resid` (the
+  final residual over the step's initial one), `n_short` (the fraction of the stars' entries
   whose render box stops short of the window, so their wing pixels are not fitted) and `support` (per 1 px ring of the
   window, the median data, band-prior and node-prior information per sample: where the data's falls below the
   priors', the wings are the priors')
@@ -693,6 +694,40 @@ end
     out[t] += μ * (mx[s] * dv[1, n] + my[s] * dv[2, n])
 end
 
+# The moment penalty's low-rank correction to the preconditioner, out -= ZK Zᵀ x (Z and ZK = Z K⁻¹: np x nm), in three
+# launches: u = Zᵀ x as G strided partial sums per column (adjacent items read adjacent samples) and their sum per
+# column (one item per column of nm = 2N only did the whole sum on a GPU: copilot measured ~20x a GEMV), then
+# out -= ZK u, one item per sample
+const RF_LR_G = 256
+@kernel function rf_lowrank_part_kernel!(part, @Const(Z), @Const(x), np)
+    t = @index(Global)
+    T = eltype(part)
+    c = (t - 1) ÷ RF_LR_G + 1; k = (t - 1) % RF_LR_G + 1
+    acc = zero(T); i = k
+    while i <= np
+        acc += Z[i, c] * x[i]; i += RF_LR_G
+    end
+    part[k, c] = acc
+end
+@kernel function rf_lowrank_u_kernel!(u, @Const(part))
+    c = @index(Global)
+    T = eltype(u)
+    acc = zero(T)
+    for k in 1:RF_LR_G
+        acc += part[k, c]
+    end
+    u[c] = acc
+end
+@kernel function rf_lowrank_sub_kernel!(out, @Const(ZK), @Const(u), nm)
+    i = @index(Global)
+    T = eltype(out)
+    acc = zero(T)
+    for c in 1:nm
+        acc += ZK[i, c] * u[c]
+    end
+    out[i] -= acc
+end
+
 # Huber weight of each row's whitened residual, zero beyond `kz`.
 @kernel function rf_robust_kernel!(ρ, @Const(e), @Const(W), @Const(m), c, μ, kz)
     q = @index(Global)
@@ -1292,12 +1327,45 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
         lc!(view(out, (np + 1):nz), view(out, (np + 1):nz), view(v, (np + 1):nz), 1, 1e-9)
         return out
     end
-    # the trailing projection only removes rounding from the gauge-metric step
+    # Q, the PSF part of the preconditioner: the sample blocks in the gauge's metric (the trailing projection only
+    # removes rounding from the gauge-metric step)
+    projx!(x) = launch!(rf_proj_kernel!, be, N * g.sy * g.sx, x, g.gq, g.ra, g.ca, g.nw, g.sy, g.sx)
+    function Q!(out, r)
+        launch!(rf_block_kernel!, be, nws, out, r, Bi, N, nws, false)
+        gauge!(out); projx!(out)
+        return out
+    end
+    # With :phase_sums, the moment penalty μ U Uᵀ (U: each node's x and y offsets over its samples) in the
+    # preconditioner, exactly (copilot): Qμ = Q - Z K⁻¹ Zᵀ with V = √μ U, Z = Q V, K = I + Vᵀ Z, which keeps Q's symmetry
+    # and gauge. Without it, CG on gridded builder grids ran to 1000 iterations without converging (the constant
+    # build, ~250)
+    nm = gm === nothing ? 0 : 2N
+    Uh = zeros(np, nm)
+    if gm !== nothing
+        mxh, myh = Float64.(Array(gm.x)), Float64.(Array(gm.y))
+        for n in 1:N, s in 1:nws
+            Uh[(n - 1) * nws + s, 2n - 1] = mxh[s]; Uh[(n - 1) * nws + s, 2n] = myh[s]
+        end
+    end
+    Zm = KA.zeros(be, T, np, nm); ZKm = KA.zeros(be, T, np, nm); um = KA.zeros(be, T, nm); Vc = KA.zeros(be, T, np); Zc = KA.zeros(be, T, np)
+    upart = KA.zeros(be, T, RF_LR_G, nm)
+    function lowrank!()
+        Vh = sqrt(Float64(μm[])) .* Uh; Zh = zeros(np, nm)
+        for c in 1:nm
+            copyto!(Vc, T.(view(Vh, :, c))); Q!(Zc, Vc); Zh[:, c] .= Float64.(Array(Zc))
+        end
+        Kμ = Symmetric(I + Vh' * Zh)        # (not `K`: the gauge blocks' size, which this closure would rebind)
+        copyto!(Zm, T.(Zh)); copyto!(ZKm, T.(Zh / Kμ))
+    end
     function Mi!(out, r)
-        launch!(rf_block_kernel!, be, nws, vx(out), vx(r), Bi, N, nws, false)
-        gauge!(vx(out))
+        Q!(vx(out), vx(r))
+        if nm > 0
+            launch!(rf_lowrank_part_kernel!, be, RF_LR_G * nm, upart, Zm, vx(r), np)
+            launch!(rf_lowrank_u_kernel!, be, nm, um, upart)
+            launch!(rf_lowrank_sub_kernel!, be, np, vx(out), ZKm, um, nm)
+        end
         launch!(rf_star_prec_kernel!, be, ns, vy(out), vy(r), Hi)
-        return proj!(out)
+        return out
     end
     r = similar(z); q = similar(z); zz = similar(z); pk = similar(z); b = similar(z)
     nbin = g.window + 1
@@ -1326,6 +1394,7 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
             copyto!(Bi, T.(Bh))
         end
         _rf_gauge_G!(Gi, Bi, g, be)
+        nm > 0 && lowrank!()
         mul!_(tmp, Wρ, t)
         _rf_Jt!(vx(b), vy(b), tmp, p, g, buf, be)
         wp === nothing || lc!(vx(b), vx(b), wp.sref, 1, -1)
@@ -1383,7 +1452,7 @@ function _refine_solve(p, g, o::PSFRefineOptions, be, ::Type{T}) where {T}
     zh = Array(z); iters = Int.(Array(cnts))
     out = (; x = Float64.(zh[1:np]), d = Float64.(reshape(zh[(np + 1):nz], 3, ns)), H = Float64.(Array(H)), iters, wfrac,
              chi2 = Float64.(Array(chi)), npix = Int.(Array(cnt)), rejected, prof = Float64.(Array(prof)), pcnt = Int.(Array(pcnt)),
-             cg_converged, objective = (; data = obj_data, pk = obj_pk, prior = obj_prior), dJ = Float64.(Array(dJb)))
+             cg_converged, cg_resid = rfin / r00, objective = (; data = obj_data, pk = obj_pk, prior = obj_prior), dJ = Float64.(Array(dJb)))
     foreach(KA.unsafe_free!, (buf..., Pk, tmp, Wρ, ρ, e, H, Hi, Bi, Gi, cv, yv, r, q, zz, pk, b, z, t, part, sv, cnts, dJb, chi, cnt, prof, pcnt))
     bbuf === nothing || foreach(KA.unsafe_free!, bbuf)
     dJp === nothing || KA.unsafe_free!(dJp)
@@ -1580,7 +1649,7 @@ function _refine_record(g, sol, p, x0)
     key = (repeat(1:g.N; inner = nws) .- 1) .* nring .+ repeat(ring, g.N); key = key[disc]
     dx_ring = maximum(k -> (m = key .== k; any(m) ? abs(sum(dx[m])) / max(sum(abs, refd[m]), eps()) : 0.0), unique(key))
     return (; dx_max = maximum(abs, dx) / maximum(g.ref), dx_ring, dx_rms = sqrt(sum(abs2, dx) / sum(abs2, refd)), sol.objective,
-              sol.cg_converged, n_short = p.n_short / p.n, support)
+              sol.cg_converged, cg_iters = sol.iters, sol.cg_resid, n_short = p.n_short / p.n, support)
 end
 
 # The (star, group) rows of a refinement after a catalog keep mask: rows of dropped stars removed,

@@ -141,8 +141,8 @@ The direct held-out score of `psf` on the cutouts `entries`: each star fitted al
 free, `fit_star`) on its image less the background, over the valid pixels within `r` of it; the median of χ²/dof
 (dof = valid pixels - 4) over the cutouts with more than 4 valid pixels whose fit converged.
 """
-function _heldout_score(psf::ImagePSF, images, sub, entries; r::Integer)
-    p0 = ImagePSF(Float64.(psf.data); origin = (y = Float64(psf.origin.y), x = Float64(psf.origin.x)), oversampling = psf.oversampling)
+function _heldout_score(psf::Union{ImagePSF, GriddedPSFModel}, images, sub, entries; r::Integer)
+    p0 = _float64_psf(psf)
     chi = fill(NaN, length(entries))
     Threads.@threads for k in eachindex(entries)
         e, y, x = entries[k]
@@ -154,7 +154,7 @@ function _heldout_score(psf::ImagePSF, images, sub, entries; r::Integer)
         nv = count(okm); nv > 4 || continue
         S = [okm[a, b] ? Float64(s[i, j]) : 0.0 for (a, i) in enumerate(rows), (b, j) in enumerate(cols)]
         Wt = [okm[a, b] ? Float64(im.weight[i, j]) : 0.0 for (a, i) in enumerate(rows), (b, j) in enumerate(cols)]
-        m0 = ConstructionBase.setproperties(p0, (y = y - first(rows) + 1, x = x - first(cols) + 1, flux = max(sum(S), 1.0), bkg = 0.0))
+        m0 = _stamp_model(p0, im, first(rows), first(cols), y, x, max(sum(S), 1.0))
         best, res = PSF.fit_star(m0, S; inv_var = Wt)
         res.converged || continue
         c2 = sum(Wt[a, b] * (S[a, b] - PSF.evaluate(best, a, b))^2 for a in axes(S, 1), b in axes(S, 2) if okm[a, b])
@@ -162,6 +162,29 @@ function _heldout_score(psf::ImagePSF, images, sub, entries; r::Integer)
     end
     ok = filter(isfinite, chi)         # (a new name: rebinding `chi` would make the threaded loop's capture shared)
     return isempty(ok) ? NaN : median(ok)
+end
+
+_float64_psf(p::ImagePSF) = ImagePSF(Float64.(p.data); origin = (y = Float64(p.origin.y), x = Float64(p.origin.x)), oversampling = p.oversampling)
+_float64_psf(g::GriddedPSFModel) = GriddedPSFModel(_float64_psf.(g.psfs), Float64.(g.grid_y), Float64.(g.grid_x))
+
+# The model of a star at array pixel (y, x) of `im`, in the coordinates of a cutout whose first pixel is (r1, c1): a
+# gridded model's grid moves with it (its nodes sit in the parent's pixels), so the fit evaluates the GriddedPSFModel
+# itself, its node weights following the star as it moves
+_stamp_model(p::ImagePSF, im, r1, c1, y, x, f) = ConstructionBase.setproperties(p, (y = y - r1 + 1, x = x - c1 + 1, flux = f, bkg = 0.0))
+function _stamp_model(g::GriddedPSFModel, im, r1, c1, y, x, f)
+    dy, dx = im.origin[1] + r1 - 1, im.origin[2] + c1 - 1
+    return GriddedPSFModel(g.psfs, g.grid_y .- dy, g.grid_x .- dx; y = y - r1 + 1, x = x - c1 + 1, flux = f, bkg = 0.0)
+end
+
+# A `(ny, nx)` grid of node positions in the parent's pixels, placed as STPSF places a grid's: evenly from the images'
+# first pixel to their last in each direction (the union of their windows), one node at the center along an axis of 1
+function _node_grid(images, (ny, nx))
+    (ny == nx == 1 || (ny >= 2 && nx >= 2)) ||
+        throw(ArgumentError("nodes must be (1, 1) or at least 2 in each direction (a GriddedPSFModel's grid), got ($ny, $nx)"))
+    lo(k) = minimum(im.origin[k] + 1 for im in images); hi(k) = maximum(im.origin[k] + size(im.data, k) for im in images)
+    at(k, n) = n == 1 ? [(lo(k) + hi(k)) / 2] : collect(range(lo(k), hi(k); length = n))
+    ys, xs = at(1, ny), at(2, nx)
+    return [y for y in ys for x in xs], [x for y in ys for x in xs]
 end
 
 # Per phase sub-lattice of an ePSF's samples (offsets from its origin mod the oversampling), the sums
@@ -183,12 +206,12 @@ _start_fwhm(p) = throw(ArgumentError("bootstrap_psf cannot measure the FWHM of a
 """
     bootstrap_psf(images, frame; size_fwhm, oversampling, options = JointLoopOptions(), start_fwhm = nothing,
                   band_limit = nothing, band_prior_width = 1e-4, steps = 15, step_tol = 1e-3, smooth = :auto, reserve_frac = 0.0, seed = 1,
-                  snr_min = 100, iso_ratio = 30, iso_pad = 1.5, k_mad = 3, locus_window = 25, cg_iterations = 300, cg_tol = 1e-4,
-                  redetect = true, refine_kw = (;), backend, T) -> (; psf, report)
+                  snr_min = 100, iso_ratio = 30, iso_pad = 1.5, k_mad = 3, locus_window = 25, cg_iterations = 1000, cg_tol = 1e-4,
+                  redetect = true, nodes = nothing, check_constant = false, refine_kw = (;), backend, T) -> (; psf, report)
 
 Build an ePSF from the stars of `images` (`JointImage`s of one band and one detector, whose PSF in their own pixels
 is the same; one image is a one-element vector), starting from their PSF, which only needs to find the stars.  The
-result `psf` is an `ImagePSF` of half-width `R = ceil(size_fwhm · FWHM)` native px at `oversampling`, the FWHM the
+result `psf` is an `ImagePSF` (a `GriddedPSFModel` of them with `nodes`) of half-width `R = ceil(size_fwhm · FWHM)` native px at `oversampling`, the FWHM the
 start's (`start_fwhm`, or measured: [`core_fwhm`](@ref CrowdPhot.PSF.core_fwhm) of a tabulated start, the `fwhm` of a
 `CircularGaussianPRF`).  `size_fwhm` and `oversampling` have no defaults: the ePSF's extent and sampling depend on the
 data (about 9 FWHM and 4 for an undersampled space PSF with diffraction wings, about 4 and 2 for a well-sampled
@@ -232,14 +255,28 @@ products large enough for BLAS to run them on its own threads, which then conten
 several-fold. Calling `LinearAlgebra.BLAS.set_num_threads(1)` beforehand avoids it.
 
 `reserve_frac` holds that fraction of the PSF stars (seeded by `seed`) out of both builds, for an out-of-sample check
-of the result; by default every star builds it.  A start with several nodes (a `GriddedPSFModel`) is built into one
-constant ePSF, with a warning.
+of the result; by default every star builds it.
 
-For a PSF that varies across the detector, start the fit from a `GriddedPSFModel` whose nodes are all the result, for
-example `GriddedPSFModel(fill(psf, 9), ys, xs)` for a 3 x 3 grid at the positions `ys`, `xs`, and refine it there
-([`PSFRefineOptions`](@ref)). The refinement corrects each node within its window (`fit_rad` by default), where most of
-a PSF's spatial variation lies (on Roman's CRDS grids, about four fifths of it in all but the reddest band), while the
-wings stay common to the nodes.
+For a PSF that varies across the detector, `nodes = (ny, nx)` builds a `GriddedPSFModel` of `ny` by `nx` nodes instead
+(`(1, 1)`, or at least 2 in each direction), placed evenly from the images' first pixel to their last in the parent's
+pixels. Every node starts as the median ePSF, and the refinement fits them jointly, each star's model the bilinear
+blend of its corner nodes, as the `GriddedPSFModel` evaluates it. Each node needs its own share of the PSF stars: a
+star's cutout in each image counts toward the nodes of its grid cell by its bilinear weights
+(`report.nodes.weighted_count`), so a star in six dithered images counts six times. On simulated Roman F146 images, a
+2 x 2 grid improved on a constant ePSF from about 12 cutouts per node on average, and a 3 x 3 grid improved on the
+2 x 2 from about 50. Where the PSF does not vary, a 2 x 2 grid cost about 10% in held-out χ² at 12 cutouts per node,
+a few percent at 30, and under 1% from about 100, with one image or six. With more than one node, the builder's node prior is wider than the refinement's
+default (`node_prior_width = 0.05`), since every node starts as the median, and its floor lower (`prior_floor =
+3e-4`), which keeps the wings of sparsely covered nodes close to the median; `refine_kw` overrides both. A lower
+floor holds the wings closer still, at some cost where they vary. `check_constant = true` (which needs
+`reserve_frac > 0`) also builds a constant ePSF from the same median and catalog, scores it on the reserved stars
+(`report.heldout.constant`), and warns if the gridded result scores worse; the result is the gridded one either way.
+Without `nodes`, a start with several nodes is built into one constant ePSF, with a warning.
+
+Positions measured with a built PSF follow its centroid convention: each node's center of light stays the median's.
+A reference PSF whose center of light moves across the detector relative to its origin, as Roman's CRDS ePSFs' does
+by a few hundredths of a pixel (a few mas), gives positions offset from the built PSF's by that field. An astrometric
+calibration made with the reference PSF (such as a Roman image's GWCS) then needs to be redone with the built one.
 
 `report` holds the sizes (`R`, the padded reference's `Rp`, the FWHM used, the result's `core_fwhm`), the star counts
 after each cut (`stars`), the smoothing choice and its scores, the refinement's statistics and step records
@@ -249,16 +286,23 @@ ePSF and the result on the reserved stars, the result's per-phase flux spread (`
 catalog (`catalog`, the second detection pass's with `redetect`), whose rows `psf_stars.row` gives. With `redetect`,
 `stars` counts the second pass's star choice and `first_stars` the first's. `times` holds the wall time (s) of each
 detection pass, each star choice with its median builds, and the builder's run (`build`; of it, the refinement's own
-setup and solves, `build_refine`, over `build_passes` passes).
+setup and solves, `build_refine`, over `build_passes` passes) and, with `check_constant`, the constant build's
+(`build_constant`, zero otherwise). With `nodes`, `core_fwhm` and `phase_spread` are per
+node, and `nodes` holds the grid, the PSF stars' weighted count per node and their coverage Σ (S/N)² w wᵀ over their
+cutouts (`w` the bilinear weights; a measure of how well the data separate the nodes, not their information); without,
+`nodes` is `nothing`.
 """
 function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; size_fwhm::Real, oversampling::Integer,
         options::JointLoopOptions = JointLoopOptions(), start_fwhm::Union{Nothing, Real} = nothing,
         band_limit::Union{Nothing, Real} = nothing, band_prior_width::Real = 1e-4,
         steps::Integer = 15, step_tol::Union{Nothing, Real} = 1e-3, smooth::Union{Symbol, Bool} = :auto, reserve_frac::Real = 0.0,
         seed::Integer = 1, snr_min::Real = 100, iso_ratio::Real = 30, iso_pad::Real = 1.5, k_mad::Real = 3, locus_window::Integer = 25,
-        cg_iterations::Integer = 300, cg_tol::Real = 1e-4, redetect::Bool = true,
-        refine_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
+        cg_iterations::Integer = 1000, cg_tol::Real = 1e-4, redetect::Bool = true, nodes::Union{Nothing, NTuple{2, Integer}} = nothing,
+        check_constant::Bool = false, refine_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
     isempty(images) && throw(ArgumentError("bootstrap_psf needs at least one image"))
+    grid = nodes === nothing ? nothing : _node_grid(images, nodes)
+    check = check_constant && grid !== nothing && length(grid[1]) > 1
+    check && reserve_frac == 0 && throw(ArgumentError("check_constant compares the builds on the reserved stars: it needs reserve_frac > 0"))
     band = images[1].band
     all(im -> im.band === band, images) || throw(ArgumentError("bootstrap_psf builds one ePSF from images of one band, got $(unique(im.band for im in images))"))
     isfinite(size_fwhm) && size_fwhm > 0 || throw(ArgumentError("size_fwhm must be finite and > 0, got $size_fwhm"))
@@ -266,7 +310,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     0 <= reserve_frac < 1 || throw(ArgumentError("reserve_frac must be in [0, 1), got $reserve_frac"))
     smooth isa Bool || smooth === :auto || throw(ArgumentError("smooth must be :auto, true or false, got $(repr(smooth))"))
     start = images[1].psf
-    start isa GriddedPSFModel && length(start.psfs) > 1 &&
+    nodes === nothing && start isa GriddedPSFModel && length(start.psfs) > 1 &&
         @warn "bootstrap_psf builds one constant ePSF: the start's $(length(start.psfs)) nodes (its spatial variation) are not kept"
     fw = start_fwhm === nothing ? _start_fwhm(start) : Float64(start_fwhm)
     isfinite(fw) && fw > 0 || throw(ArgumentError("the start's FWHM must be finite and > 0, got $fw"))
@@ -348,15 +392,24 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     flag = falses(N); flag[build] .= true; flag[reserve] .= true; rflag = falses(N); rflag[reserve] .= true
     ini = merge((; u = c1.u, v = c1.v), NamedTuple{Tuple(Symbol(:flux_, b) for b in R1.bands)}(Tuple(getproperty(c1, Symbol(:flux_, b)) for b in R1.bands)),
                 (; psf_star = collect(flag), psf_reserve = collect(rflag)))
-    # CG to 300 iterations and a relative tolerance of 1e-4: the window to the stamp has (2·os·R + 5)² samples per node,
+    # CG to 1000 iterations and a relative tolerance of 1e-4: the window to the stamp has (2·os·R + 5)² samples per node,
     # which the refinement's defaults (10 and 1e-6, sized for one step in a fit_rad window) leave unconverged, and
     # step_tol counts only converged steps. Later steps start near the solution, where 1e-6 of their small initial
     # residual is out of reach although the PSF no longer moves (a single image's 147 stars at R = 8, os = 4: 1e-4 gave
-    # the same PSF in fewer steps)
-    ro = PSFRefineOptions(; window = R, star_selection = :flagged, gauge = :phase_sums, band_limit = band_limit === nothing ? nothing : Float64(band_limit),
-                          band_prior_width = Float64(band_prior_width), steps = 1,
-                          step_tol = step_tol === nothing ? nothing : Float64(step_tol), passes = 1:steps, snr_min = 0.0, snr_max = Inf,
-                          max_stars = typemax(Int), cg_iterations, cg_tol = Float64(cg_tol), refine_kw...)
+    # the same PSF in fewer steps). Spatial nodes need more: on a 4088² image a 2 x 2 grid took 500-850 iterations per
+    # round, a 3 x 3 up to 1000.
+    # With `nodes`, every node starts as the median, so the node prior must allow the whole spatial variation, not only a
+    # reference's error: node_prior_width 0.05 recovered more of the core than the refinement's 0.02 below ~250 PSF stars
+    # (CRDS-truth simulations), and prior_floor 3e-4 kept the sparse nodes' wings from following the noise (1e-3
+    # invented 2-4 times the truth's wing variation below ~300 stars; 1e-4 held them closer still but scored worse on
+    # held-out stars where the wings vary most)
+    # (one node keeps the constant build's priors, so that (1, 1) is that build)
+    node_kw = grid === nothing || length(grid[1]) == 1 ? (;) : (; node_prior_width = 0.05, prior_floor = 3e-4)
+    refopts(nkw) = PSFRefineOptions(; window = R, star_selection = :flagged, gauge = :phase_sums, band_limit = band_limit === nothing ? nothing : Float64(band_limit),
+                                    band_prior_width = Float64(band_prior_width), steps = 1,
+                                    step_tol = step_tol === nothing ? nothing : Float64(step_tol), passes = 1:steps, snr_min = 0.0, snr_max = Inf,
+                                    max_stars = typemax(Int), cg_iterations, cg_tol = Float64(cg_tol), nkw..., refine_kw...)
+    ro = refopts(node_kw)
     # Each step is one pass (the background of data - model, the fit, one refinement step), so that the background is
     # re-estimated with the last step's PSF and fluxes: the wings and a background mesh near the stamp's size are
     # degenerate, and with the background held, light the start's wings lack stays in it and the refinement confirms the
@@ -364,12 +417,15 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     # correction stay anchored to the median reference; without detection, the run ends at the pass within step_tol
     o2 = _with(options; detect = false, max_iter = steps, initial_fixed_positions = false, initial_prune = false, psf_refine = ro,
                fit = _with(f; model_rad = Float64(R), model_rad_max = R))
-    imgs2 = [JointImage(im.data, im.weight, ref, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
+    # with `nodes`, every node starts as the median reference; the refinement fits the nodes jointly, each star's model
+    # the bilinear blend of its corner nodes (the GriddedPSFModel's own evaluation)
+    ref2 = grid === nothing ? ref : GriddedPSFModel(fill(ref, length(grid[1])), grid[1], grid[2])
+    imgs2 = [JointImage(im.data, im.weight, ref2, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
     t_build = @elapsed (R2 = fit_joint_multipass(imgs2, frame; options = o2, initial_catalog = ini, backend, T))
     hs = filter(h -> h.refine !== nothing, R2.history)
     (!isempty(hs) && R2.psf_stars !== nothing && any(R2.psf_stars.fit) && (nres == 0 || any(R2.psf_stars.reserve))) ||
         throw(ArgumentError("bootstrap_psf: the builder's refinement did not run on the PSF stars"))
-    built = only(R2.psfs[1].psfs)
+    built = grid === nothing ? only(R2.psfs[1].psfs) : R2.psfs[1]
     records = reduce(vcat, (h.refine[1].steps for h in hs)); met = last(hs).refine[1].steps_converged   # refine_kw may set steps > 1
     refine = [merge(last(hs).refine[1], (; steps = records, steps_converged = met))]
     # the PSF stars' rows in the warm start's catalog (the report's `catalog`), not the builder's
@@ -379,16 +435,41 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     rows = Dict(r => k for (k, r) in enumerate(c2.initial_row))
     # the catalog's chisq is already per degree of freedom
     rchi(ss) = (v = [Float64(c2[rows[s]][Symbol(:chisq_, band)]) for s in ss if haskey(rows, s)]; v = filter(isfinite, v); isempty(v) ? NaN : median(v))
+    # with check_constant, the constant build from the same median and catalog, for its held-out score only
+    t_constant = 0.0; sc_constant = nothing
+    if check && nres == 0
+        @warn "bootstrap_psf: no star was reserved (too few PSF stars), so check_constant was skipped"
+    elseif check
+        imgs0 = [JointImage(im.data, im.weight, ref, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
+        # the constant path's priors, not the multi-node defaults (copilot's review)
+        t_constant = @elapsed (R0 = fit_joint_multipass(imgs0, frame; options = _with(o2; psf_refine = refopts((;))), initial_catalog = ini, backend, T))
+        sc_constant = _heldout_score(only(R0.psfs[1].psfs), images, sub, held_ents; r = f.fit_rad)
+    end
     held_scores = nres == 0 ? nothing : (; reference = _heldout_score(ref, images, sub, held_ents; r = f.fit_rad),
-                                          built = _heldout_score(built, images, sub, held_ents; r = f.fit_rad))
-    report = (; R, Rp, oversampling = os, fwhm = fw, core_fwhm = PSF.core_fwhm(built), size_fwhm = Float64(size_fwhm),
+                                          built = _heldout_score(built, images, sub, held_ents; r = f.fit_rad), constant = sc_constant)
+    sc_constant !== nothing && held_scores.built > sc_constant &&
+        @warn "bootstrap_psf: the $(nodes[1]) x $(nodes[2]) build's held-out χ²/dof ($(round(held_scores.built; sigdigits = 4))) is worse than a constant build's ($(round(sc_constant; sigdigits = 4))): too few PSF stars per node, or a PSF that varies too little to fit"
+    # with `nodes`, per node: its position, core FWHM, phase spread, and the fitting stars' coverage, Σ (S/N)² w wᵀ over
+    # their (star, image) entries with w their bilinear corner weights (a coverage proxy, not the marginal information)
+    node_info = grid === nothing ? nothing : let n = length(built.psfs), F = zeros(n, n), cnt = zeros(n)
+        snr2 = Float64.(getproperty(c1, Symbol(:flux_, band)) ./ getproperty(c1, Symbol(:flux_err_, band))) .^ 2
+        for s in build, (e, y, x) in sel.entries[s]
+            im = images[e]; ws = filter(c -> c[1] > 0, PSF._grid_corners(built, y + im.origin[1], x + im.origin[2]))  # a 1-node grid's unused corners are index 0
+            for (i, wi) in ws, (j, wj) in ws; F[i, j] += snr2[s] * wi * wj; end
+            for (i, wi) in ws; cnt[i] += wi; end
+        end
+        (; grid_y = built.grid_y, grid_x = built.grid_x, core_fwhm = PSF.core_fwhm.(built.psfs), phase_spread = _phase_spread.(built.psfs),
+         coverage = F, coverage_eigenvalues = eigvals(Symmetric(F)), weighted_count = cnt)
+    end
+    report = (; R, Rp, oversampling = os, fwhm = fw, core_fwhm = grid === nothing ? PSF.core_fwhm(built) : node_info.core_fwhm, size_fwhm = Float64(size_fwhm),
               stars = merge(sel.counts, (; build = length(build), reserve = nres, cutouts = n_cut, cutouts_used = n_used,
                                        refined = count(ps.fit), per_phase)),
               smooth = (; used = sm_used, chosen = scores !== nothing, scores), refine,
               chi2_fit = rchi(build), chi2_reserve = nres == 0 ? NaN : rchi(reserve), heldout = held_scores,
-              phase_spread = (; reference = _phase_spread(ref), built = _phase_spread(built)),
-              reference = ref, psf_stars = ps, catalog = c1, first_stars = redetect ? ch1.sel.counts : nothing,
+              phase_spread = (; reference = _phase_spread(ref), built = grid === nothing ? _phase_spread(built) : node_info.phase_spread),
+              nodes = node_info, reference = ref, psf_stars = ps, catalog = c1, first_stars = redetect ? ch1.sel.counts : nothing,
               times = (; detect1 = t_detect1, choose1 = t_choose1, detect2 = t_detect2, choose2 = t_choose2, build = t_build,
-                       build_refine = sum(r -> r.t_build + r.t_solve, (h.refine[1] for h in hs)), build_passes = length(R2.history)))
+                       build_refine = sum(r -> r.t_build + r.t_solve, (h.refine[1] for h in hs)), build_passes = length(R2.history),
+                       build_constant = t_constant))
     return (; psf = built, report)
 end

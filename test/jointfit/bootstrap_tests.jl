@@ -208,6 +208,46 @@ end
     @test_throws "found 1 PSF star(s), and needs 2; the snr cut removed the most" bootstrap_psf(F.imgs, F.frame; kw..., snr_min = (snr[1] + snr[2]) / 2)
 end
 
+@testset "bootstrap_psf with spatial nodes" begin
+    # the grid spans the images' parent pixels; (1, n) is not a GriddedPSFModel grid
+    ims = [JointImage(zeros(50, 60), ones(50, 60), winged_psf(), (y, x) -> (y, x); band = :A, origin = (10, 20)),
+           JointImage(zeros(50, 60), ones(50, 60), winged_psf(), (y, x) -> (y, x); band = :A, origin = (30, 0))]
+    @test J._node_grid(ims, (2, 2)) == ([11.0, 11.0, 80.0, 80.0], [1.0, 80.0, 1.0, 80.0])
+    @test J._node_grid(ims, (1, 1)) == ([45.5], [40.5])
+    @test_throws "nodes must be (1, 1) or at least 2 in each direction" J._node_grid(ims, (1, 3))
+    # the held-out scorer's cutout model is the gridded model at the star's parent position, its node weights included
+    g = GriddedPSFModel([winged_psf(; fwhm = f) for f in (1.9, 2.0, 2.1, 2.2)], [0.0, 0.0, 100.0, 100.0], [0.0, 100.0, 0.0, 100.0])
+    m = J._stamp_model(g, ims[1], 21, 31, 25.3, 36.8, 50.0)
+    full = CrowdPhot.ConstructionBase.setproperties(g, (y = 25.3 + 10, x = 36.8 + 20, flux = 50.0, bkg = 0.0))
+    @test all(evaluate(m, a, b) ≈ evaluate(full, a + 20 + 10, b + 30 + 20) for a in 1:9, b in 1:9)
+    # a truth whose FWHM varies across the field by 10%
+    truth = GriddedPSFModel([winged_psf(; fwhm = f) for f in (1.95, 2.0, 2.1, 2.15)], [1.0, 1.0, 260.0, 260.0], [1.0, 260.0, 1.0, 260.0])
+    F = boot_field(; npix = 260, truth)
+    kw = (; size_fwhm = 4.0, oversampling = 4, start_fwhm = 2.0, step_tol = 1e-3, reserve_frac = 0.2)
+    r0 = bootstrap_psf(F.imgs, F.frame; kw...)
+    r1 = bootstrap_psf(F.imgs, F.frame; kw..., nodes = (1, 1))
+    r2 = bootstrap_psf(F.imgs, F.frame; kw..., nodes = (2, 2), check_constant = true)
+    @test r0.psf isa ImagePSF && r0.report.nodes === nothing
+    # one node is the constant build
+    @test r1.psf isa GriddedPSFModel && length(r1.psf.psfs) == 1 && r1.psf.psfs[1].data ≈ r0.psf.data
+    # the 2 x 2 build follows the truth: its held-out χ² well below the constant build's, and its node widths rising
+    # with the truth's
+    @test r2.psf isa GriddedPSFModel && length(r2.psf.psfs) == 4
+    @test r2.report.heldout.built < 0.5 * r0.report.heldout.built
+    w = r2.report.core_fwhm
+    @test w[4] > w[1] + 0.1 && w[3] > w[2]
+    # each cutout's bilinear weights sum to one
+    @test sum(r2.report.nodes.weighted_count) ≈ r2.report.stars.cutouts
+    # check_constant scores a constant build on the same reserved stars (worse here: the truth varies); it is off for
+    # a constant result and needs reserved stars
+    h = r2.report.heldout
+    @test isfinite(h.constant) && h.built < h.constant && r2.report.times.build_constant > 0
+    # with the constant path's priors: the same score as the constant build's own (same median, catalog and reserve)
+    @test h.constant ≈ r0.report.heldout.built
+    @test r0.report.heldout.constant === nothing && r0.report.times.build_constant == 0
+    @test_throws "check_constant compares the builds on the reserved stars" bootstrap_psf(F.imgs, F.frame; kw..., reserve_frac = 0.0, nodes = (2, 2), check_constant = true)
+end
+
 @testset "bootstrap_psf: validation" begin
     # S6
     F = boot_field()

@@ -19,7 +19,7 @@ using SHA: sha256
 import TOML
 import FITSIO
 import ConstructionBase
-using LinearAlgebra: opnorm, dot, svd, Diagonal, cross, eigen, Symmetric, eigvals, det, tr, pinv, mul!
+using LinearAlgebra: opnorm, dot, svd, Diagonal, cross, eigen, Symmetric, eigvals, det, tr, pinv, mul!, I
 import Random
 using Statistics: median, median!
 

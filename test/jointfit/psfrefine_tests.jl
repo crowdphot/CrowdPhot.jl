@@ -11,21 +11,23 @@ affine_sky(frame, ang, t) = (A = [cosd(ang) -sind(ang); sind(ang) cosd(ang)]; (y
 gauss_node(fwhm; os = 4, n = 61) = (c = (n + 1) / 2;
     ImagePSF([evaluate(CircularGaussianPRF(y = c, x = c, fwhm = fwhm * os, flux = os^2, bkg = 0), i, j) for i in 1:n, j in 1:n]; oversampling = os))
 gridded(f; os = 4) = GriddedPSFModel([gauss_node(x; os) for x in (f, f + 0.2, f + 0.1, f + 0.3)], [0.0, 0.0, 90.0, 90.0], [0.0, 90.0, 0.0, 90.0])
+# 3 x 3 nodes (the bootstrap's spatial builds) over parent pixels 0-100, the FWHM varying with both coordinates
+gridded9(f; os = 4) = GriddedPSFModel([gauss_node(f + 0.1i + 0.05j; os) for i in 0:2 for j in 0:2], [50.0i for i in 0:2 for j in 0:2], [50.0j for i in 0:2 for j in 0:2])
 
 "Two dithers of one band (one PSF group) and `N` stars, noiseless data rendered with `truth` PSFs (default the reference); `extra` sources are in the data only."
-function refine_field(; ref = gridded(2.2), truth = ref, N = 40, seed = 3, T = Float64, sky = 0.0, noise = 0.0, extra = zeros(3, 0))
+function refine_field(; ref = gridded(2.2), truth = ref, N = 40, seed = 3, T = Float64, sky = 0.0, noise = 0.0, extra = zeros(3, 0), origin = (0, 0))
     frame = TanGrid(80.0, -69.0, 0.11, 110, 110)
     rng = StableRNG(seed)
     θ = vcat(rand(rng, 2, N) .* 70 .+ 20, exp.(randn(rng, 1, N) .* 0.5 .+ 9))
     specs = ((0.0, [18.0, 20.0]), (23.0, [24.0, 14.0]))
-    mk(psf) = [JointImage(zeros(90, 90), ones(90, 90), psf, affine_sky(frame, a, t); band = :A) for (a, t) in specs]
+    mk(psf) = [JointImage(zeros(90, 90), ones(90, 90), psf, affine_sky(frame, a, t); band = :A, origin) for (a, t) in specs]
     sct = JointScene(mk(truth), frame)
     rt = J.RadiusTable(sct, [truth, truth], [ones(90, 90), ones(90, 90)]; model_rad = 3, fit_rad = 3, model_rad_max = 30)
     θt = hcat(θ, extra)
     model = zeros(length(sct.data)); J.render!(model, sct, θt, J.footprint(sct, θt, rt))
     imgs = map(enumerate(mk(ref))) do (e, im)
         d = J.image_view(sct, model, e) .+ sky .+ noise .* randn(rng, 90, 90)
-        JointImage(d, fill(noise > 0 ? 1 / noise^2 : 1.0, 90, 90), ref, im.to_sky; band = :A)
+        JointImage(d, fill(noise > 0 ? 1 / noise^2 : 1.0, 90, 90), ref, im.to_sky; band = :A, origin)
     end
     return (; frame, imgs, θ)
 end
@@ -52,9 +54,10 @@ end
     end
 end
 
-@testset "PSF refinement operator, oversampling $os" for os in (2, 3, 4, 5)
-    f = refine_field(; ref = gridded(2.2; os))
-    s = refine_state(f)
+@testset "PSF refinement operator, oversampling $os, $(length(ref.psfs)) nodes, gauge $gauge" for (os, ref, gauge, origin) in
+        [[(os, gridded(2.2; os), :moment, (0, 0)) for os in (2, 3, 4, 5)]; [(4, gridded9(2.2), :phase_sums, (7, 4))]]
+    f = refine_field(; ref, origin)
+    s = refine_state(f; o = PSFRefineOptions(; window = 3, gauge))
     g, p, buf, sc = s.g, s.p, s.buf, s.sc
     np = g.N * g.nw^2; be = sc.backend
     rng = StableRNG(7)
@@ -65,7 +68,7 @@ end
     for (n, nd) in enumerate(pert.psfs), c in 1:g.nw, r in 1:g.nw
         nd.data[g.r0 + r - 1, g.c0 + c - 1] += x[(n - 1) * g.nw^2 + (c - 1) * g.nw + r]
     end
-    sc2 = JointScene([JointImage(im.data, im.weight, pert, im.to_sky; band = im.band) for im in f.imgs], f.frame)
+    sc2 = JointScene([JointImage(im.data, im.weight, pert, im.to_sky; band = im.band, im.origin) for im in f.imgs], f.frame)
     m2 = zeros(length(sc.data)); J.render!(m2, sc2, f.θ, J.footprint(sc2, f.θ, s.st.rt))
     rows = Array(p.d.rowpix)
     @test Jx ≈ m2[rows] .- s.st.work.model[rows] rtol = 1e-9
@@ -81,14 +84,14 @@ end
     mp = zeros(length(sc.data)); mm = zeros(length(sc.data))
     J.render!(mp, sc, f.θ .+ h .* δ, fp); J.render!(mm, sc, f.θ .- h .* δ, fp)
     @test J._rf_J!(zeros(p.nr), nothing, y, p, g, buf, be) ≈ (mp[rows] .- mm[rows]) ./ 2h rtol = 1e-7
-    # the gauge projection leaves no sum or first moment on any phase sub-lattice
+    # the gauge projection leaves no sum (and with :moment, no first moment) on any phase sub-lattice
     o0 = round(Int, (size(g.hpsf.psfs[1].data, 1) + 1) / 2)
     function gauge_ok(v; tol = 1e-9)
         all(Iterators.product(1:g.N, 0:(os - 1), 0:(os - 1))) do (n, a, b)
             idx = [(r, c) for r in 1:g.nw, c in 1:g.nw if mod(g.r0 + r - 1 - o0, os) == a && mod(g.c0 + c - 1 - o0, os) == b]
             vals = [v[(n - 1) * g.nw^2 + (c - 1) * g.nw + r] for (r, c) in idx]
-            abs(sum(vals)) < tol && abs(sum(vals .* [g.c0 + c - 1 - o0 for (r, c) in idx])) < tol &&
-                abs(sum(vals .* [g.r0 + r - 1 - o0 for (r, c) in idx])) < tol
+            abs(sum(vals)) < tol && (gauge === :phase_sums || abs(sum(vals .* [g.c0 + c - 1 - o0 for (r, c) in idx])) < tol &&
+                abs(sum(vals .* [g.r0 + r - 1 - o0 for (r, c) in idx])) < tol)
         end
     end
     v = randn(rng, np)
@@ -176,6 +179,21 @@ end
     sl = J._refine_solve(s3.p, s3.g, ol, s3.sc.backend, Float64); sl30 = J._refine_solve(s3.p, s3.g, ol30, s3.sc.backend, Float64)
     @test all(in(1:9), sl.iters) && sl30.iters == sl.iters
     @test sl30.x == sl.x && sl30.d == sl.d
+    # :phase_sums on 9 nodes (the moment penalty in the solve and its low-rank term in the preconditioner): CG
+    # converges, the correction moves each node toward a broader truth, and every node's phase sums are kept
+    op = PSFRefineOptions(window = 3, gauge = :phase_sums, cg_iterations = 300, cg_tol = 1e-8)
+    ref9 = gridded9(2.2); truth9 = gridded9(2.3)
+    s9 = refine_state(refine_field(; ref = ref9, truth = truth9, origin = (7, 4)); o = op)
+    sol9 = J._refine_solve(s9.p, s9.g, op, s9.sc.backend, Float64); g9 = s9.g
+    @test sol9.cg_converged && all(<(300), sol9.iters)
+    o0 = round(Int, (size(g9.hpsf.psfs[1].data, 1) + 1) / 2)
+    D9(gp, n) = [Float64(gp.psfs[n].data[g9.r0 + r - 1, g9.c0 + c - 1]) for r in 1:g9.nw, c in 1:g9.nw]
+    for n in 1:g9.N
+        x = reshape(sol9.x[(n - 1) * g9.nw^2 + 1:n * g9.nw^2], g9.nw, g9.nw)
+        @test sum(abs2, D9(ref9, n) .+ x .- D9(truth9, n)) < 0.5 * sum(abs2, D9(ref9, n) .- D9(truth9, n))
+        @test all(abs(sum(x[r, c] for r in 1:g9.nw, c in 1:g9.nw if mod(g9.r0 + r - 1 - o0, 4) == a && mod(g9.c0 + c - 1 - o0, 4) == b)) < 1e-10
+                  for a in 0:3, b in 0:3)
+    end
 end
 
 @testset "star blocks in Float32" begin
