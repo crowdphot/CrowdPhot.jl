@@ -838,7 +838,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
                   ra_err = getindex.(sky, 1), dec_err = getindex.(sky, 2), radec_cov = getindex.(sky, 3)),
                  perband(:flux, permutedims(θh[3:end, :])), perband(:flux_err, permutedims(σ[3:end, :])), (; significance = joint),
                  perband(:significance, sb), (; nimg, pass_number = born), irow === nothing ? (;) : (; initial_row = irow))
-    :flux_forced in request && forced === nothing && (forced = _empty_forced())
+    :flux_forced in request && forced === nothing && (forced = _empty_forced(:position_steps in request))
     return (_build_catalog(sc.bands, request, core, stats), _products(st, θh, products, coadd_options, product_eltype; rendered), ok, why, bkgcov,
             forced, t_statistics)
 end

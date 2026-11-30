@@ -536,7 +536,7 @@ function _merge_cell(plan, c, rs)
         parts = map(zip(rs, ks)) do (r, k)
             F = hasproperty(r, :forced) ? r.forced : nothing
             F === nothing && throw(ArgumentError("tile $k's result has no forced photometry, which the plan's columns request"))
-            isempty(F) && return _empty_forced()
+            isempty(F) && return _empty_forced(:position_steps in plan.columns)
             # a result reused through its hash numbers images as the plan it was fitted with: map them by name
             if hasproperty(r, :image_names)
                 byname = Dict(im.name => Int32(i) for (i, im) in pairs(plan.images))
@@ -547,7 +547,7 @@ function _merge_cell(plan, c, rs)
             for (j, (tk, sid)) in enumerate(origin); (tk == k && sid <= length(newid)) && (newid[sid] = j); end
             _remap_forced(F, newid)
         end
-        forced = isempty(parts) ? _empty_forced() : _remap_forced(reduce(vcat, parts), Int32.(1:length(catalog)))
+        forced = isempty(parts) ? _empty_forced(:position_steps in plan.columns) : _remap_forced(reduce(vcat, parts), Int32.(1:length(catalog)))
     end
     return (; catalog, n_dedup, cell = c, tiles, absent = setdiff(tiles, ks), resolved = ks, forced)
 end

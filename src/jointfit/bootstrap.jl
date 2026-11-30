@@ -164,7 +164,38 @@ function _heldout_score(psf::Union{ImagePSF, GriddedPSFModel}, images, sub, entr
     return isempty(ok) ? NaN : median(ok)
 end
 
-_float64_psf(p::ImagePSF) = ImagePSF(Float64.(p.data); origin = (y = Float64(p.origin.y), x = Float64(p.origin.x)), oversampling = p.oversampling)
+"""
+Per image, how far the PSF stars (`stars`, catalog `source_id`s) sit from their shared positions in that image's own
+fit: an offset and a gradient across the image fitted to the forced table's per-image steps `F` (weighted by their
+errors; the offset alone when the stars are too few or too nearly collinear to determine a gradient), per axis its
+value at the image's center (`center`), its rms over the image (`rms`), and that rms's noise (`noise`), in px. The
+maps of the images disagree where `rms` is well above `noise`.
+"""
+function _image_offsets(F, stars, images)
+    sel = [i for i in eachindex(F.source_id) if F.source_id[i] in stars]
+    good(v) = isfinite(v) && v > 0
+    return map(eachindex(images)) do e
+        rows = [i for i in sel if F.image[i] == e && isfinite(F.dy[i]) && isfinite(F.dx[i]) && good(F.dy_err[i]) && good(F.dx_err[i])]
+        im = images[e]; c = im.origin .+ (size(im.data) .+ 1) ./ 2; h = size(im.data) ./ 2
+        fit(z, σ) = begin
+            length(rows) >= 3 || return (; center = NaN, rms = NaN, noise = NaN)
+            w = [1 / Float64(σ[i])^2 for i in rows]; zz = Float64.(z[rows])
+            X = hcat(ones(length(rows)), [(F.y[i] - c[1]) / h[1] for i in rows], [(F.x[i] - c[2]) / h[2] for i in rows])
+            A = X' * (w .* X); ev = eigvals(Symmetric(A))
+            if length(rows) < 6 || first(ev) <= 1e-8 * last(ev)
+                # stars too few or too nearly collinear to determine a gradient: the offset alone (copilot)
+                m = sum(w .* zz) / sum(w); s = 1 / sqrt(sum(w))
+                return (; center = m, rms = abs(m), noise = s)
+            end
+            β = A \ (X' * (w .* zz)); C = inv(A)
+            # the mean square over the image of β₁ + β₂ y' + β₃ x', y' and x' uniform in [-1, 1]
+            (; center = β[1], rms = sqrt(β[1]^2 + (β[2]^2 + β[3]^2) / 3), noise = sqrt(C[1, 1] + (C[2, 2] + C[3, 3]) / 3))
+        end
+        (; image = e, n = length(rows), dy = fit(F.dy, F.dy_err), dx = fit(F.dx, F.dx_err))
+    end
+end
+
+_float64_psf(p::ImagePSF) =ImagePSF(Float64.(p.data); origin = (y = Float64(p.origin.y), x = Float64(p.origin.x)), oversampling = p.oversampling)
 _float64_psf(g::GriddedPSFModel) = GriddedPSFModel(_float64_psf.(g.psfs), Float64.(g.grid_y), Float64.(g.grid_x))
 
 # The model of a star at array pixel (y, x) of `im`, in the coordinates of a cutout whose first pixel is (r1, c1): a
@@ -291,6 +322,13 @@ setup and solves, `build_refine`, over `build_passes` passes) and, with `check_c
 node, and `nodes` holds the grid, the PSF stars' weighted count per node and their coverage Σ (S/N)² w wᵀ over their
 cutouts (`w` the bilinear weights; a measure of how well the data separate the nodes, not their information); without,
 `nodes` is `nothing`.
+
+With several images, `image_offsets` holds, per image, how far its own view of the PSF stars sits from their shared
+positions: an offset and a gradient fitted across the image to each star's position step in that image alone (the
+forced table's `dy` and `dx`, from `:position_steps`), with its value at the center, its rms over the image, and that rms's noise, per axis
+in px. Images whose maps to the sky disagree bias the ePSF, so the builder warns when an image's rms exceeds 10 mpx
+and three times its noise; register the images to each other first, or build from each image alone. The ePSF absorbs
+part of a disagreement (about a third, in a test), so these offsets understate it. With one image it is `nothing`.
 """
 function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; size_fwhm::Real, oversampling::Integer,
         options::JointLoopOptions = JointLoopOptions(), start_fwhm::Union{Nothing, Real} = nothing,
@@ -421,7 +459,9 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     # the bilinear blend of its corner nodes (the GriddedPSFModel's own evaluation)
     ref2 = grid === nothing ? ref : GriddedPSFModel(fill(ref, length(grid[1])), grid[1], grid[2])
     imgs2 = [JointImage(im.data, im.weight, ref2, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
-    t_build = @elapsed (R2 = fit_joint_multipass(imgs2, frame; options = o2, initial_catalog = ini, backend, T))
+    # with several images, the per-image position steps (:position_steps, in the forced table), for the maps' agreement
+    multi = length(images) > 1
+    t_build = @elapsed (R2 = fit_joint_multipass(imgs2, frame; options = o2, initial_catalog = ini, columns = multi ? (:position_steps,) : (), backend, T))
     hs = filter(h -> h.refine !== nothing, R2.history)
     (!isempty(hs) && R2.psf_stars !== nothing && any(R2.psf_stars.fit) && (nres == 0 || any(R2.psf_stars.reserve))) ||
         throw(ArgumentError("bootstrap_psf: the builder's refinement did not run on the PSF stars"))
@@ -430,6 +470,13 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     refine = [merge(last(hs).refine[1], (; steps = records, steps_converged = met))]
     # the PSF stars' rows in the warm start's catalog (the report's `catalog`), not the builder's
     c2 = R2.catalog
+    image_offsets = multi ? _image_offsets(R2.forced, Set(c2.source_id[R2.psf_stars.row]), images) : nothing
+    if multi
+        bad = [o for o in image_offsets if (r = hypot(o.dy.rms, o.dx.rms); r > 0.01 && r > 3hypot(o.dy.noise, o.dx.noise))]
+        isempty(bad) || @warn "bootstrap_psf: the images' maps disagree: the PSF stars' own positions in image(s) $(join([o.image for o in bad], ", ")) " *
+                              "sit $(join([string(round(Int, 1e3 * hypot(o.dy.rms, o.dx.rms))) for o in bad], ", ")) mpx (rms over the image) from their " *
+                              "shared positions, which biases the ePSF; register the images to each other first, or build from each image alone"
+    end
     ps = StructArray(merge(StructArrays.components(R2.psf_stars), (; row = c2.initial_row[R2.psf_stars.row])))
     # the report
     rows = Dict(r => k for (k, r) in enumerate(c2.initial_row))
@@ -467,7 +514,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
               smooth = (; used = sm_used, chosen = scores !== nothing, scores), refine,
               chi2_fit = rchi(build), chi2_reserve = nres == 0 ? NaN : rchi(reserve), heldout = held_scores,
               phase_spread = (; reference = _phase_spread(ref), built = grid === nothing ? _phase_spread(built) : node_info.phase_spread),
-              nodes = node_info, reference = ref, psf_stars = ps, catalog = c1, first_stars = redetect ? ch1.sel.counts : nothing,
+              nodes = node_info, image_offsets, reference = ref, psf_stars = ps, catalog = c1, first_stars = redetect ? ch1.sel.counts : nothing,
               times = (; detect1 = t_detect1, choose1 = t_choose1, detect2 = t_detect2, choose2 = t_choose2, build = t_build,
                        build_refine = sum(r -> r.t_build + r.t_solve, (h.refine[1] for h in hs)), build_passes = length(R2.history),
                        build_constant = t_constant))

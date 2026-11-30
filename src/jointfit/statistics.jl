@@ -244,7 +244,7 @@ function _joint_statistics(h, sc, θ, request, o, origins; epochs = nothing)
     Rus = [max(fr + (:spread in want ? fr : 0), :sharp in want ? ks[e].shw + 1 : 0, :core in want ? 2 : 0,
                :aperture in want ? ks[e].hw : 0) for e in 1:E]
     nmax = 2maximum(Rus) + 1
-    forced_on = :flux_forced in reqs
+    forced_on = :flux_forced in reqs; steps_on = :position_steps in reqs
     epoch_on = :epoch in reqs
     epoch_on && (epochs === nothing || any(isnan, epochs)) && throw(ArgumentError("the :epoch statistic needs every image's epoch"))
     out = Dict{Symbol, Any}()
@@ -263,7 +263,7 @@ function _joint_statistics(h, sc, θ, request, o, origins; epochs = nothing)
         cc2 = zeros(B); nimgb = zeros(Int, B)
         eH = zeros(3, B); eF = zeros(2, B)     # per band, Σ_e t_e Huv_e (packed) and Σ_e t_e HuF_e: the epoch's sums
         fr_rows = (; source_id = Int32[], image = Int32[], flux = Float32[], flux_err = Float32[], npix = Int16[], chisq = Float32[],
-                   x = Float32[], y = Float32[])
+                   x = Float32[], y = Float32[], dy = Float32[], dx = Float32[], dy_err = Float32[], dx_err = Float32[])
         stamp_n = Int[]; stamp_chi = Float64[]; stamp_e = Int[]
         for s in chunks[ci]
             fill!(acc, 0.0); fill!(cc2, 0.0); fill!(nimgb, 0); empty!(stamp_n); empty!(stamp_chi); empty!(stamp_e)
@@ -280,10 +280,14 @@ function _joint_statistics(h, sc, θ, request, o, origins; epochs = nothing)
                 if st[_qi(:cpp)] > 0
                     cc2[b] += st[_qi(:cc)]^2 / st[_qi(:cpp)]; nimgb[b] += 1
                     if forced_on
-                        ok, yT, xT = source_pixel(d, e, eltype(sc)(θ[1, s]), eltype(sc)(θ[2, s]))
+                        ok, yT, xT, yaT, ybT, xaT, xbT = source_pixel(d, e, eltype(sc)(θ[1, s]), eltype(sc)(θ[2, s]))
                         push!(fr_rows.source_id, s); push!(fr_rows.image, e); push!(fr_rows.flux, st[_qi(:cc)] / st[_qi(:cpp)])
                         push!(fr_rows.flux_err, 1 / sqrt(st[_qi(:cpp)])); push!(fr_rows.npix, round(Int16, st[_qi(:n)]))
                         push!(fr_rows.x, Float64(xT) + origins[e][2]); push!(fr_rows.y, Float64(yT) + origins[e][1])
+                        if steps_on
+                            δ, σ = _image_step(st, SMatrix{2, 2}(Float64(yaT), Float64(xaT), Float64(ybT), Float64(xbT)))
+                            push!(fr_rows.dy, δ[1]); push!(fr_rows.dx, δ[2]); push!(fr_rows.dy_err, σ[1]); push!(fr_rows.dx_err, σ[2])
+                        end
                         push!(stamp_n, round(Int, st[_qi(:n)])); push!(stamp_chi, st[_qi(:chi)]); push!(stamp_e, e)
                     end
                 end
@@ -366,7 +370,7 @@ function _joint_statistics(h, sc, θ, request, o, origins; epochs = nothing)
     end
     forced = nothing
     if forced_on
-        types = (; source_id = Int32, image = Int32, flux = Float32, flux_err = Float32, npix = Int16, chisq = Float32, x = Float32, y = Float32)
+        types = _forced_types(steps_on)
         cat_(f) = isempty(rows) ? getfield(types, f)[] : reduce(vcat, [getfield(rr, f) for rr in rows])
         forced = StructArray(NamedTuple{keys(types)}(Tuple(cat_(f) for f in keys(types))))
     end
@@ -383,9 +387,33 @@ function _statistics_host(st, fp, request)
             ay = _host(fp.ay), ax = _host(fp.ax), mR = _host(fp.mR))
 end
 
-"An empty forced-photometry table, with its columns' types."
-_empty_forced() = StructArray((; source_id = Int32[], image = Int32[], flux = Float32[], flux_err = Float32[], npix = Int16[], chisq = Float32[],
-                                x = Float32[], y = Float32[]))
+"The forced-photometry table's columns and their types, with `steps` the position steps' (`:position_steps`)."
+_forced_types(steps::Bool) = merge((; source_id = Int32, image = Int32, flux = Float32, flux_err = Float32, npix = Int16, chisq = Float32, x = Float32, y = Float32),
+                                   steps ? (; dy = Float32, dx = Float32, dy_err = Float32, dx_err = Float32) : (;))
+
+"An empty forced-photometry table, with its columns' types (`steps`: with the position steps)."
+_empty_forced(steps::Bool) = (t = _forced_types(steps); StructArray(NamedTuple{keys(t)}(Tuple(T[] for T in values(t)))))
+
+"""
+One stamp's own position step, from its sums `st` (the shift group's normal equations in the band flux and the
+frame's u and v against the residual): the step that image alone would take from the shared position, its flux free
+(the flux eliminated, as `shift_chi2` does per band), and its standard errors, in the image's pixels through
+`J = d(y, x)/d(u, v)`. NaN where the stamp has no position information: fewer than 4 good pixels, or a position block
+that the flux's elimination leaves near singular (with one pixel, rounding can leave it tiny and indefinite, copilot).
+"""
+function _image_step(st, J)
+    Hv = view(st, _QS[:H]); gv = view(st, _QS[:g]); HFF = Hv[_tri(1, 1, 3)]
+    nan = (SVector(NaN, NaN), SVector(NaN, NaN))
+    (st[_qi(:n)] >= 4 && HFF > 0) || return nan
+    HuF = SVector(Hv[_tri(1, 2, 3)], Hv[_tri(1, 3, 3)])
+    H2 = SMatrix{2, 2}(Hv[_tri(2, 2, 3)], Hv[_tri(2, 3, 3)], Hv[_tri(2, 3, 3)], Hv[_tri(3, 3, 3)])
+    S = H2 - HuF * HuF' / HFF
+    # positive definite, and not mostly cancelled by the elimination
+    (S[1, 1] > 1e-8 * H2[1, 1] && S[2, 2] > 1e-8 * H2[2, 2] && det(S) > 1e-8 * S[1, 1] * S[2, 2]) || return nan
+    C = inv(S); δ = J * (C * (SVector(gv[2], gv[3]) - HuF * gv[1] / HFF)); Ci = J * C * J'
+    (Ci[1, 1] > 0 && Ci[2, 2] > 0 && all(isfinite, δ)) || return nan
+    return δ, SVector(sqrt(Ci[1, 1]), sqrt(Ci[2, 2]))
+end
 
 """
 The forced-photometry rows of the sources kept: `newid[source_id]` renumbers them (0 drops a row), `images` (when

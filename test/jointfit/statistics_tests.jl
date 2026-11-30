@@ -65,12 +65,32 @@ host(S, r) = (; d = S.sc.dev, w = S.sc.weight, r, model = S.model, rms = ones(le
     radec(i) = S.imgs0[F.image[i]].to_sky(F.y[i], F.x[i])
     sky = [grid_to_world(S.frame, S.θ[1, F.source_id[i]], S.θ[2, F.source_id[i]]) for i in eachindex(F.flux)]
     @test maximum(i -> maximum(abs.(radec(i) .- sky[i])) * 3600, eachindex(F.flux)) < 1e-4       # arcsec
+    # each image's own position step: none where the model is exact
+    @test count(isfinite, F.dy) >= 0.9 * length(F.dy) && all(x -> abs(x) < 1e-8, filter(isfinite, vcat(F.dy, F.dx)))
+    # a stamp without position information gives NaN steps, not an error: one pixel (its 3x3 normal equations of rank
+    # one, which rounding can leave slightly indefinite after the flux's elimination), or a rank-one block on several
+    function stamp(cols, t; n = size(cols, 2))
+        st = zeros(J._NQS); st[J._qi(:n)] = n
+        for p in axes(cols, 2), a in 1:3
+            st[J._QS[:g][a]] += cols[a, p] * t[p]
+            for b in a:3; st[J._QS[:H][J._tri(a, b, 3)]] += cols[a, p] * cols[b, p]; end
+        end
+        return st
+    end
+    I2 = J.SMatrix{2, 2}(1.0, 0.0, 0.0, 1.0)
+    @test all(isnan, first(J._image_step(stamp([1.0 0.3 0.7]', [0.2]), I2)))
+    @test all(isnan, first(J._image_step(stamp(repeat([1.0, 0.3, 0.7], 1, 6), fill(0.2, 6)), I2)))
+    # a well-determined stamp: the step is the position part of the normal equations' solution
+    cols = [1.0 1.0 1.0 1.0 1.0; 0.5 -0.4 0.1 0.9 -0.7; -0.2 0.6 0.8 -0.5 0.3]; t = [0.1, -0.2, 0.05, 0.3, -0.1]
+    full = (cols * cols') \ (cols * t)
+    δ, σ = J._image_step(stamp(cols, t), I2)
+    @test δ ≈ full[2:3] && all(>(0), σ)
 end
 
 @testset "joint statistics: noise reads as noise (calibrated errors and χ²)" begin
     S = stat_scene(; N = 100)
     rng = StableRNG(11); B = 2
-    acc = Dict(k => Float64[] for k in (:chisq, :flux_chi2, :shift_chi2, :sharp, :spread, :forced))
+    acc = Dict(k => Float64[] for k in (:chisq, :flux_chi2, :shift_chi2, :sharp, :spread, :forced, :dy, :dx))
     for _ in 1:12
         r = randn(rng, length(S.model))
         q = J._joint_statistics(host(S, r), S.sc, S.θ, ALL, JointLoopOptions(), [Float64.(im.origin) for im in S.imgs0]; epochs = [0.0, 1, 2, 3])
@@ -81,10 +101,12 @@ end
         append!(acc[:spread], filter(isfinite, st[:spread_model] ./ st[:spread_model_err]))
         F = q.forced; band = [1, 1, 2, 2]
         append!(acc[:forced], [(F.flux[i] - S.θ[2 + band[F.image[i]], F.source_id[i]]) / F.flux_err[i] for i in eachindex(F.flux)])
+        append!(acc[:dy], filter(isfinite, F.dy ./ F.dy_err)); append!(acc[:dx], filter(isfinite, F.dx ./ F.dx_err))
     end
     # reduced χ²: means near 1 (chisq charges the fit's parameters, which these truths were not fitted for: slightly above)
     @test 0.95 < mean(acc[:chisq]) < 1.15 && 0.85 < mean(acc[:flux_chi2]) < 1.15 && 0.8 < mean(acc[:shift_chi2]) < 1.2
-    for k in (:sharp, :spread, :forced)
+    # the per-image position steps and the forced fluxes over their errors: standard normal
+    for k in (:sharp, :spread, :forced, :dy, :dx)
         @test abs(mean(acc[k])) < 0.1 && 0.9 < std(acc[k]) < 1.1
     end
 end
@@ -120,6 +142,13 @@ end
     end
     # without the request, no table
     @test fit_joint_multipass(imgs, S.frame).forced === nothing
+    # the position steps only on request, which brings the forced table with it; the same through tiles
+    @test !hasproperty(R.forced, :dy)
+    Rs = fit_joint_multipass(imgs, S.frame; columns = (:position_steps,))
+    @test hasproperty(Rs.forced, :dy) && hasproperty(Rs.forced, :dx_err) && Rs.forced.flux ≈ fit_joint_multipass(imgs, S.frame; columns = (:flux_forced,)).forced.flux
+    @test count(isfinite, Rs.forced.dy) >= 0.9 * length(Rs.forced.dy)
+    Ts = fit_joint_tiled(imgs, S.frame; tile_size = 100, overlap = 25, columns = (:position_steps,))
+    @test hasproperty(Ts.forced, :dy) && length(Ts.forced.dy) == length(Ts.forced.flux)
     # tiles: the merged table follows the merged catalog
     T = fit_joint_tiled(imgs, S.frame; tile_size = 100, overlap = 25, columns = (:flux_forced,))
     @test length(T.plan.tiles) > 1
@@ -129,7 +158,7 @@ end
     rs = [fit_tile(plan, k, imgs) for k in eachindex(plan.tiles)]
     m0 = merge_tiles(plan, 1, rs)
     shifted = [merge(r, (; images = r.images .+ 10, forced = J.StructArray(merge(J.StructArrays.components(r.forced), (; image = r.forced.image .+ Int32(10)))))) for r in rs]
-    @test merge_tiles(plan, 1, shifted).forced == m0.forced
+    @test isequal(merge_tiles(plan, 1, shifted).forced, m0.forced)     # (isequal: a stamp without position information has NaN steps)
     @test_throws "has no forced photometry, which the plan's columns request" merge_tiles(plan, 1, [merge(rs[1], (; forced = nothing))])
     # a region: the sources in it, the caller's image numbers
     G = fit_joint_region(imgs, (; rows = 40:110, cols = 40:110); frame = S.frame, columns = (:flux_forced,))

@@ -294,7 +294,7 @@ image, so each group's cost is what it adds to that render.
 | Group | Statistics |
 |:--|:--|
 | fit | `chisq`, `npix`, `crowding`, `flux_chi2`, `qfit`, `qfit_expected`, `qfit_z`, and the forced fluxes of `:flux_forced` |
-| shift | `shift_chi2` |
+| shift | `shift_chi2`, and the position steps of `:position_steps` |
 | epoch | `epoch` (shares the shift group's position sums) |
 | spread | `spread_model`, `:spread_model_b` |
 | sharp | `sharpness`, `:sharpness_b` |
@@ -357,7 +357,8 @@ structure in the residual, they read high for every source alike, so set thresho
 `columns = (:flux_forced,)` returns a separate table, `forced`, of each source's flux measured in every image on its
 own, at the catalog's position, with its neighbors subtracted at their catalog fluxes. It is the light version of
 per-image photometry: it adds no fit, since these are the fluxes ``F_e`` the flux-consistency statistic already
-computes, and it serves time-series work that needs a flux per exposure.
+computes, and it serves time-series work that needs a flux per exposure. `columns = (:position_steps,)` returns the
+same table with four more columns, each image's own position step (it implies `:flux_forced`).
 
 | Column | Type | Meaning |
 |:--|:--|:--|
@@ -367,12 +368,17 @@ computes, and it serves time-series work that needs a flux per exposure.
 | `npix` | Int16 | the good pixels of the source's fit box in the image |
 | `chisq` | Float32 | the fit box's χ² in the image, divided by its degrees of freedom: its ``n_e`` pixels less their share of the fitted parameters (``n_e/N_b + 2n_e/N``) |
 | `x`, `y` | Float32 | the source's position in the image's parent pixels, 1-based (as the image's `to_sky` takes them) |
+| `dy`, `dx`, `dy_err`, `dx_err` | Float32 | with `:position_steps` only: the step this image alone would move the source from its shared position, its flux free, and the step's standard errors, in the image's pixels |
 
 There is one row per source and image where the source's fit box has a good pixel, sorted by source and then image.
 
 - **The flux** is a linear quantity: it can be negative for a faint source in a noisy exposure, and averages directly.
   The inverse-variance weighted mean of a source's fluxes over a band's images is close to the catalog's flux, which also uses
   the band's images together.
+- **The position steps** (`:position_steps`) show how each image's own view of a source differs from the shared position. Averaged over
+  many sources, an image whose steps share an offset or a gradient across it has a map to the sky that disagrees with
+  the other images' ([`bootstrap_psf`](@ref) reports this for its PSF stars). They are linearized at the shared
+  position, so they are accurate only for steps small next to the PSF.
 - **The error** is the pixel noise's only. It does not include the uncertainty of the neighbors' fluxes or of the
   background covariance, so it is underestimated.
 - **A variable neighbor** is subtracted at its catalog flux, so its variability leaks into the source's fluxes, as in

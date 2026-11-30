@@ -3,6 +3,7 @@ using CrowdPhot.Joint
 using CrowdPhot.PSF: CircularGaussianPRF, ImagePSF, GriddedPSFModel, evaluate, core_fwhm
 using StableRNGs: StableRNG
 using StructArrays: StructArray
+using LinearAlgebra: dot
 using Test
 
 include("bootstrap_fixtures.jl")
@@ -246,6 +247,41 @@ end
     @test h.constant ≈ r0.report.heldout.built
     @test r0.report.heldout.constant === nothing && r0.report.times.build_constant == 0
     @test_throws "check_constant compares the builds on the reserved stars" bootstrap_psf(F.imgs, F.frame; kw..., reserve_frac = 0.0, nodes = (2, 2), check_constant = true)
+end
+
+@testset "bootstrap_psf: the images' maps" begin
+    F = boot_field(; nimg = 3)
+    kw = (; size_fwhm = 4.0, oversampling = 4, start_fwhm = 2.0, step_tol = 1e-3)
+    o = bootstrap_psf(F.imgs, F.frame; kw...).report.image_offsets
+    @test length(o) == 3 && all(x -> x.n >= 6, o) && all(x -> hypot(x.dy.rms, x.dx.rms) < 0.005, o)
+    # image 2's map moved by (0.05, -0.04) of its px while its data keep the true positions. The steps are in each
+    # image's own px, and the fixture's images are rotated (boot_field's angles), so they are compared in the frame:
+    # image 2's view minus image 1's is the whole error, whatever share of it the shared position takes
+    moved = [e == 2 ? JointImage(im.data, im.weight, im.psf, (y, x) -> im.to_sky(y + 0.05, x - 0.04); band = im.band) : im for (e, im) in enumerate(F.imgs)]
+    rm = @test_logs (:warn, r"the images' maps disagree") match_mode = :any bootstrap_psf(moved, F.frame; kw...)
+    rot(a) = [cosd(a) -sind(a); sind(a) cosd(a)]; ang = (0.0, 31.0)
+    diff(os) = rot(ang[2]) * [os[2].dy.center, os[2].dx.center] - rot(ang[1]) * [os[1].dy.center, os[1].dx.center]
+    injected = rot(ang[2]) * [0.05, -0.04]
+    # with the true PSF frozen the steps measure the error (within the linearization); the build absorbs about a third
+    # of it into the ePSF, so its report understates it, in the right direction
+    c = rm.report.catalog; rows = unique(rm.report.psf_stars.row)
+    imgs_t = [JointImage(im.data, im.weight, F.truth, im.to_sky; band = im.band) for im in moved]
+    o1 = JointLoopOptions(detect = false, max_iter = 1, initial_prune = false, fit = JointFitOptions(fit_rad = 3, model_rad = 8.0, model_rad_max = 8))
+    Rt = fit_joint_multipass(imgs_t, F.frame; options = o1, initial_catalog = (; c.u, c.v, c.flux_A), columns = (:position_steps,))
+    k = Dict(r => i for (i, r) in enumerate(Rt.catalog.initial_row))
+    ot = J._image_offsets(Rt.forced, Set(Rt.catalog.source_id[k[r]] for r in rows if haskey(k, r)), imgs_t)
+    @test isapprox(diff(ot), injected; atol = 0.008)
+    db = diff(rm.report.image_offsets)
+    @test 0.5 < hypot(db...) / hypot(injected...) < 1.05 && dot(db, injected) / (hypot(db...) * hypot(injected...)) > 0.95
+    # one image has no shared positions to disagree with
+    @test bootstrap_psf(F.imgs[1:1], F.frame; kw...).report.image_offsets === nothing
+    # stars on one line cannot determine a gradient across it: the offset alone, not an error; an infinite error is
+    # left out
+    n = 8; line = StructArray((; source_id = Int32.(1:n), image = fill(Int32(1), n), y = fill(50.0f0, n), x = Float32.(10:10:80),
+                              dy = fill(0.02f0, n), dx = fill(-0.01f0, n), dy_err = [fill(0.005f0, n - 1); Inf32], dx_err = fill(0.005f0, n)))
+    ol = only(J._image_offsets(line, Set(Int32.(1:n)), [(; origin = (0, 0), data = zeros(100, 100))]))
+    close(a, b) = isapprox(a, b; rtol = 1e-6)          # (the table's Float32 values)
+    @test ol.n == n - 1 && close(ol.dy.center, 0.02) && close(ol.dx.center, -0.01) && close(ol.dy.rms, 0.02) && close(ol.dy.noise, 0.005 / sqrt(n - 1))
 end
 
 @testset "bootstrap_psf: validation" begin
