@@ -10,7 +10,7 @@ The fit is least squares on an `n x n` lattice spanning the image plus `margin` 
 model wings of sources just off the image), in monomials of the normalized `((u - u0) / s,
 (v - v0) / s)`, ordered `(i, j)` for `i in 0:degree`, `j in 0:degree-i`.  It is validated on
 the staggered lattice.  If the maximum error exceeds `tol` pixels the degree is raised by 2
-(with a warning) up to `max_degree`; construction throws if that is not enough either.
+(logged at debug level) up to `max_degree`; construction throws if that is not enough either.
 """
 struct PolyMap
     degree::Int
@@ -73,7 +73,7 @@ function PolyMap(to_sky, dims::NTuple{2, Integer}, frame::TanGrid; degree::Integ
         Aq = _poly_design(d, u0, v0, s, first.(uq), last.(uq))
         err = max(maximum(abs, Aq * cy .- first.(Q)), maximum(abs, Aq * cx .- last.(Q)))
         err <= tol && return PolyMap(d, u0, v0, s, cy, cx, (minimum(us), maximum(us), minimum(vs), maximum(vs)), err)
-        d + 2 <= max_degree && @warn "PolyMap: validation error $(round(err; sigdigits = 3)) px exceeds tol = $tol px at degree $d; retrying at degree $(d + 2)"
+        d + 2 <= max_degree && @debug "PolyMap: validation error $(round(err; sigdigits = 3)) px exceeds tol = $tol px at degree $d; retrying at degree $(d + 2)"
     end
     throw(ArgumentError("PolyMap: validation error $err px exceeds tol = $tol px up to max_degree = $max_degree; check `to_sky`, " *
                         "or split the image into smaller cutouts"))

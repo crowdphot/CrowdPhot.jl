@@ -4,6 +4,7 @@ using CrowdPhot.PSF: CircularGaussianPRF, ImagePSF, GriddedPSFModel, evaluate, e
 using StableRNGs: StableRNG
 using LinearAlgebra: norm, diag
 using Test
+import Logging
 
 const J = CrowdPhot.Joint
 
@@ -77,15 +78,15 @@ end
     y, x, Jm = pm(77.0, 91.0)
     @test [y, x] ≈ A \ ([77.0, 91.0] .- [40.0, 60.0]) atol = 1e-6
     @test Jm ≈ inv(A) atol = 1e-6
-    # A degree-7 distortion: degree 5 is not enough, so the fit escalates once (with a warning).
+    # A degree-7 distortion: degree 5 is not enough, so the fit escalates once (logged at debug level).
     seventh = (y, x) -> sky(y + 2 * ((x - 45) / 60)^7, x)
-    pm7 = @test_logs (:warn, r"retrying at degree 7") PolyMap(seventh, (100, 90), frame)
+    pm7 = @test_logs (:debug, r"retrying at degree 7") min_level = Logging.Debug PolyMap(seventh, (100, 90), frame)
     @test pm7.degree == 7
     @test pm7.maxerr < 1e-4
     # A scene mixing the two degrees evaluates every image's own map on the device.
     psf = CircularGaussianPRF(y = 0, x = 0, fwhm = 2.0, flux = 1, bkg = 0)
     imgs = [JointImage(zeros(100, 90), ones(100, 90), psf, s; band = :A) for s in (sky, seventh)]
-    sc = @test_logs (:warn, r"retrying at degree 7") match_mode = :any JointScene(imgs, frame)
+    sc = JointScene(imgs, frame)
     @test sc.dev.degree == 7
     for e in 1:2, (u, v) in ((77.0, 91.0), (60.0, 130.0))
         _, y, x = J.source_pixel(sc.dev, e, u, v)
