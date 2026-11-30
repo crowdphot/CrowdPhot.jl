@@ -1,0 +1,56 @@
+# The example's run (README.md). Every relative path here is relative to this file's folder.
+#   crowdphot check config.toml               # read the whole configuration, report every problem
+#   crowdphot query config.toml               # query Gaia DR3 over the images' footprints
+#   crowdphot photometry image config.toml    # run each image individually
+
+run_dir = "run"                 # every output goes under run/
+backend = ["gpu", "cpu"]        # run on a GPU when the machine has one, else the CPU
+precision = "float32"           # run in Float32 or Float64
+
+[images]
+list = "images.txt"             # the 18 images, by name, or a file listing them
+data_dir = "data"               # path prefix on the image locations; where download.py puts them
+loader = "roman"
+
+[images.roman]
+# Use the CRDS context current on this date for ePSFs, pixel area maps
+crds_context = "2026-11-30"
+
+[astrometry]
+# The brightest magnitude used in the astrometric fits, by band. Brighter stars are partly saturated in these exposures
+mag_min = { F087 = 16.7, F146 = 15.7, F158 = 16.4, F213 = 15.6 }
+
+[astrometry.reference.gaia_dr3]  # Gaia DR3 is the astrometric reference (no options in section = all defaults). `crowdphot query` fetches catalog
+
+# The fitting options every fitting stage starts from. The values below are CrowdPhot's defaults, written out for the
+# ones most worth tuning; a stage overrides any of them in its own tables ([photometry.image.loop], ...).
+
+[loop]                          # options for the detect, fit, and subtract passes
+detect_sigma = 5.0              # detection threshold: a peak's significance, in σ
+min_separation = 1.0            # a new peak within this of a catalog source is dropped (px)
+blend_threshold = 0.2           # a peak is kept only if its light exceeds this fraction of the model's in its pixel (0.2 = 20%)
+# prune_snr_min                 # sources below this significance are pruned after each pass (default: 3/5 of detect_sigma)
+max_iter = 10                   # maximum number of detect, fit, subtract passes
+min_growth = 0.01               # after pass 3, stop once a pass adds at most this fraction to the catalog (0.01 = 1%)
+
+[loop.background]               # how to measure the background under the stars, re-estimated on each pass's residual
+bkg_box_size = 20               # the mesh's box side (native px, full width): smaller follows structure but absorbs more starlight
+bkg_estimator = "SExtractorBackground"   # estimator for each box's level
+bkg_rms_estimator = "MADStdRMS"          # estimator for each box's noise
+
+[loop.background.bkg_kws]       # keywords passed to the background routine
+filter_size = 3                 # the median filter over the mesh (boxes)
+sigma = 3.0                     # the clipping of each box's pixels (σ)
+
+[fit]
+fit_rad = 3                     # each source's fit stamp half-width (native px): a (2 fit_rad + 1)² stamp
+
+[detector]
+method = "dolphot"              # "dolphot": a PSF fit at each pixel; "matched_filter": a box filter, faster, less sensitive
+aperture_rad_fwhm = 1.4         # the detection fit's aperture radius, in FWHM
+model_error = 0.055             # the PSF model's error, as a fraction of the signal, used in the detection χ²
+
+[photometry.image.psf_refine]   # refine each image's ePSF during its fit
+reserve_frac = 0.15             # hold out 15% of the PSF stars to check the refined ePSF on
+snr_min = 20.0                  # the PSF stars: S/N at least this...
+snr_max = inf                   # ...and at most this (a finite value leaves out the brightest, if they fit worse)

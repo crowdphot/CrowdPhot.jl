@@ -871,6 +871,14 @@ end
     CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 
+# The examples' configurations are what users copy: they must stay valid as the stages are built (no data needed).
+@testset "examples' configurations" begin
+    for cfg in (joinpath(@__DIR__, "..", "..", "examples", "roman", "cli", "com1", "config.toml"),)
+        code, text = capture(() -> check(cfg))
+        @test code == 0 || (println(text); false)
+    end
+end
+
 @testset "row groups" begin
     ids = sort([Int64(p) << 43 + k for p in (5, 6) for k in 1:7])       # level-8 pixels 5 and 6, 7 sources each
     g = CrowdPhotCLI.gaia_row_groups(ids)
