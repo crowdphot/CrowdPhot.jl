@@ -16,6 +16,7 @@ sky. The entry points are
   sources are fitted with their neighbors.
 - [`bootstrap_psf`](@ref): an ePSF built from the images' own stars: runs a detection pass, selects the
   bright, isolated stars on the stellar locus, builds the median ePSF, and runs the PSF refinement in builder mode.
+  [PSF Bootstrap](@ref joint_bootstrap) describes its spatially varying builds and their accuracy.
 
 All of them return the same catalog. Its columns, the statistics that describe each source's fit and shape, and the
 forced-photometry table are described in [Joint Output](@ref joint_output).

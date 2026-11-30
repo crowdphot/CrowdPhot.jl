@@ -48,6 +48,7 @@ makedocs(;
         ],
         "Joint Photometry" => [
             "Overview" => "joint/index.md",
+            "PSF Bootstrap" => "joint/bootstrap.md",
             "Joint Output" => "joint/output.md",
         ],
         "Background Estimation" => "background.md",
