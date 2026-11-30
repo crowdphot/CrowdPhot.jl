@@ -82,9 +82,12 @@ end
 
 Run the command line `crowdphot args...` and return its exit code: 0 on success, 1 if something failed, 2 for a
 mistake in the command line itself.  A problem with what the user gave is one line, `crowdphot: error: ...`; an error
-of CrowdPhot's own is shown with its stack trace (always, with `CROWDPHOT_DEBUG=1`).
+of CrowdPhot's own is shown with its stack trace (always, with `CROWDPHOT_DEBUG=1`).  BLAS runs on one thread, for the
+whole process: the stages parallelize over their own units with Julia's threads, and BLAS's threads would contend with
+them (docs/src/cli/index.md, "Threads").
 """
 function main(args::Vector{String})
+    BLAS.set_num_threads(1)
     with_logger(console_logger()) do
         try
             return dispatch(args)

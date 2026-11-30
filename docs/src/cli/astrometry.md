@@ -118,6 +118,9 @@ Both fits choose each image's polynomial order the same way, from stars held out
 - Each candidate order is fitted with each fold left out in turn, and scored on that fold's stars: each star's χ²,
   capped at `clip`². An order that can't be solved with some fold left out is not a candidate.
 - The image takes the lowest candidate whose mean held-out loss is within one standard error of the best one's.
+- When no order can be solved with every fold left out in turn (very few stars, or all of them in one area), the
+  image takes order 0 on all its matches, with a warning that held-out stars did not choose it; its record says so.
+  A fixed `order` has no such fallback ([few stars](@ref cli_astrometry_few)).
 
 Holding out blocks rather than single stars makes the fit predict whole areas from the rest, which is where too high an
 order fails. With few stars the losses are noisy and the standard error is large, so the choice stays low unless a

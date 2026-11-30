@@ -57,6 +57,7 @@ include("observatories/common.jl")
 include("observatories/roman/Roman.jl")
 include("observatories/generic_fits/GenericFITS.jl")
 include("observatories/loaders.jl")
+include("astrometry/Astrometry.jl")   # after the loaders: it converts their UTC epochs with their time code
 include("precompile.jl")
 
 end # module CrowdPhot

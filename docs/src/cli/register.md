@@ -46,11 +46,11 @@ file's WCS.
 
 Each image's correction, in the additive form of [`astrometry.toml`](@ref cli_photometry_image), becomes
 ```math
-\delta_e(x, y) = P_e(x, y) + \Delta_e(x, y),
+\delta_e(y, x) = P_e(y, x) + \Delta_e(y, x),
 ```
 with ``P_e`` the image's polynomial from `photometry image`, held fixed (zero for an image without one), and ``\Delta_e`` the increment fitted here,
-a polynomial in the same basis. The sky position at the image's pixel ``(x, y)`` is the file's WCS evaluated at
-``(x + \delta x, y + \delta y)``.
+a polynomial in the same basis. The sky position at the image's pixel ``(y, x)`` is the file's WCS evaluated at
+``(y + \delta y, x + \delta x)``.
 
 **The solve.** One weighted least-squares fit over all the increments, with each detection weighted by its position
 covariance from the catalog (`x_err`, `y_err`, `xy_cov`) and each reference star by its covariance:

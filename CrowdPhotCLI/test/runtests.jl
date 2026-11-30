@@ -141,7 +141,7 @@ end
                         ("[loop.background]\nbkg_box_size = \"x\"\n", "option [loop].background.bkg_box_size"),
                         ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"),
                         ("[loop]\naccept = \"typo\"\n", "the fitting options of [photometry.image]: accept must be :nu or :snm"),
-                        ("[photometry.image.psf_refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment or :derivative"))
+                        ("[photometry.image.psf_refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment, :derivative or :phase_sums"))
         _, f = scratch_run(BASE * toml)
         @test_throws msg fitting_options(load_config(f), "photometry.image"; psf_refine = true)
     end
@@ -297,6 +297,47 @@ end
     # ... also when a partial copy of the replacement is there
     mv(out, old); mkpath(out); write(joinpath(out, "half"), "x")
     @test (@test_logs (:warn, r"put back") recover_swap!(out)) && finished_record(out)["stage"] == "test5" && !ispath(old) && !isfile(joinpath(out, "half"))
+end
+
+@testset "image index" begin
+    using CrowdPhotCLI: image_hash, image_hashes, image_inputs, image_index_file
+    dir = mktempdir(); run_dir = joinpath(dir, "run")
+    a = joinpath(dir, "a.fits"); write(a, "pixels of a")
+    im = ImageEntry("a", a)
+    h = image_hash(run_dir, im)
+    @test h == file_hash(a)
+    rec = TOML.parsefile(image_index_file(run_dir, "a"))
+    @test rec["path"] == realpath(a) && rec["size"] == filesize(a) && rec["mtime"] == mtime(a) && rec["sha256"] == h
+    # an unchanged file is not read again: the index's hash is believed (here, a planted one)
+    planted = merge(rec, Dict("sha256" => "planted"))
+    open(io -> TOML.print(io, planted), image_index_file(run_dir, "a"), "w")
+    @test image_hash(run_dir, im) == "planted"
+    # a modification time other than the index's (a file copied without its times): hashed again, and the same
+    # content keeps its hash, with the index's time brought up to date
+    open(io -> TOML.print(io, merge(rec, Dict("mtime" => rec["mtime"] - 10))), image_index_file(run_dir, "a"), "w")
+    @test image_hash(run_dir, im) == h && TOML.parsefile(image_index_file(run_dir, "a"))["mtime"] == mtime(a)
+    # new content: a new hash
+    write(a, "reprocessed pixels of a")
+    h2 = image_hash(run_dir, im)
+    @test h2 != h && h2 == file_hash(a)
+    # a symbolic link is hashed through to its target, which the index records
+    link = joinpath(dir, "link.fits"); symlink(a, link)
+    @test image_hash(run_dir, ImageEntry("l", link)) == h2 && TOML.parsefile(image_index_file(run_dir, "l"))["path"] == realpath(a)
+    # the same file under two names, and a missing file, are errors naming them
+    @test_throws "images with the same content (one file listed twice?): a and l" image_hashes(run_dir, [im, ImageEntry("l", link)])
+    @test_throws "image b: the file" image_hash(run_dir, ImageEntry("b", joinpath(dir, "b.fits")))
+    @test image_inputs(Dict("a" => "x")) == Dict{String, Any}("image a" => "x")
+    # a file that changes while it is hashed: an error, and no index entry for the half-read content
+    c = joinpath(dir, "c.fits"); write(c, "pixels of c")
+    hasher = CrowdPhotCLI.file_hash
+    @eval CrowdPhotCLI file_hash(p::AbstractString) = (r = open(io -> bytes2hex(sha256(io)), p); write(p, "pixels of c, rewritten"); r)
+    try
+        @test_throws "image c: the file" image_hash(run_dir, ImageEntry("c", c))
+        @test !isfile(image_index_file(run_dir, "c"))
+    finally
+        @eval CrowdPhotCLI file_hash(path::AbstractString) = open(io -> bytes2hex(sha256(io)), path)
+    end
+    @test !any(f -> occursin(".tmp-", f), readdir(joinpath(run_dir, "images")))
 end
 
 @testset "stale" begin
@@ -664,12 +705,14 @@ end
         ngroups = count("\"level\"", meta["row_groups"])
         @test Parquet2.nrowgroups(Parquet2.Dataset(joinpath(out, "catalog.parquet"))) == ngroups
         rec = finished_record(out; hashes = true)
-        @test rec["unit"] == "gaia_dr3" && rec["options"]["query"] == Dict("level" => 10, "margin" => 0.5) && haskey(rec["inputs"], "images")
+        @test rec["unit"] == "gaia_dr3" && rec["options"]["query"] == Dict("level" => 10, "margin" => 0.5) && haskey(rec["inputs"], "image a") && haskey(rec["inputs"], "loader")
         q = rec["query"]
         @test q["rows"] == length(expected) && q["row_groups"] == ngroups && q["service"] == CrowdPhot.Sky.GAIA_DR3_MAST.url && q["area"]["margin"] == 0.5
         @test [f["image"] for f in q["area"]["footprints"]] == ["a", "b"] && length(q["area"]["footprints"][1]["ra"]) == 32
         @test all(r -> length(r) == 3 && r[1] < r[2], q["ranges"]) && occursin("{first}", q["adql"]["fetch"])
         @test !haskey(rec, "backend")
+        @test CrowdPhotCLI.BLAS.get_num_threads() == 1        # main sets it, for the whole process
+        @test sort!(readdir(joinpath(dir, "run", "images"))) == ["a.toml", "b.toml"]   # the image index, made by the first stage to read them
         # finished: skipped without a query; stale on a change of options or images
         n = length(queries)
         code, text = runq()
@@ -680,10 +723,10 @@ end
         write(file, QBASE * "[query]\nmargin = 0.5\n")
         write(joinpath(dir, "images.txt"), "a.fits\n")
         code, text = runq()
-        @test code == 1 && occursin("input images: changed", text)
+        @test code == 1 && occursin("input image b: no longer read", text)
         code, text = runq("--rerun-stale")
         @test code == 0 && occursin("query: 1 finished", text) && length(finished_record(out)["query"]["area"]["footprints"]) == 1
-        # an image is its name: the same names in another data_dir are the same images
+        # an image is its content: the same files copied to another data_dir are the same images
         cp(joinpath(dir, "data"), joinpath(dir, "data2"))
         write(file, replace(QBASE, "data_dir = \"data\"" => "data_dir = \"data2\"") * "[query]\nmargin = 0.5\n")
         n = length(queries)

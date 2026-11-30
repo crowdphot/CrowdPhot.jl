@@ -141,3 +141,24 @@ identically for `GriddedPSFModel` as for other model types:
 | `integral(model)` | Return `model.flux` |
 | `background(model)` | Return `model.bkg` |
 | `extent(model)` | Union of the active corners' own (recentered) `extent` |
+
+## STPSF grid files
+
+[STPSF](https://stpsf.readthedocs.io)'s `psf_grid` writes a grid of ePSF nodes as a FITS file, a cube of stamps with
+each node's position in a `DET_YX<i>` header key. CrowdPhot reads and writes that format, so a grid it writes reads in
+STPSF's and photutils' tools as one of STPSF's own. The file's positions are 0-based detector pixels, `(y, x)`; `border`
+converts between a detector that includes a reference-pixel border (Roman's STPSF detector, 4096 pixels across) and
+an image that lacks it (a Roman L2 image, 4088): `border = 4` for Roman.
+
+```julia
+using CrowdPhot.PSF
+grid = read_stpsf("psf_grid_wfi02_f158.fits"; border = 4)          # a GriddedPSFModel of ImagePSF nodes
+write_stpsf("psf.fits", grid; border = 4, instrument = "WFI", detector = "SCA02", filter = "F158")
+write_stpsf("psf_constant.fits", epsf; position = (2044.5, 2044.5))  # an ImagePSF, as a grid of one node
+```
+
+```@docs
+read_stpsf
+write_stpsf
+is_stpsf
+```

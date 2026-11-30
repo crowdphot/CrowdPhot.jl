@@ -78,6 +78,7 @@ makedocs(;
         "Levenberg-Marquardt Fitter" => "lm_fitter.md",
         "Simulation" => "simulation.md",
         "Sky Areas and Gaia" => "sky.md",
+        "Astrometric Correction" => "astrometry.md",
         "Utilities" => "utilities.md",
         "Index" => "doc_index.md",
         "References" => "refs.md",

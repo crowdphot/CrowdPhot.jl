@@ -264,14 +264,19 @@ puts the node at `psf_location` and writes a cube of one stamp. STPSF's single P
 read: they are optical PSFs, not yet integrated over the detector's pixels, while `psf_grid` makes a node ready to
 use.
 
-- **Positions.** `DET_YX` is `(y, x)` in 0-based detector pixels, converted when read.
+- **Positions.** `DET_YX<i>` is `(y, x)` in 0-based detector pixels, converted when read (for Roman, STPSF's detector
+  includes the 4-pixel reference border an L2 image lacks, so L2 pixel = value + 1 − 4). How the positions are matched
+  to the stamps is in [`read_stpsf`](@ref CrowdPhot.PSF.read_stpsf).
 - **Normalization.** CrowdPhot's ePSF stamps sum to the oversampling factor squared, as STPSF grids' do.
 - **An STPSF grid is used as it is.** STPSF builds each node from one of `calc_psf`'s images, chosen when the grid is
   made (with distortion or without; its header's `DISTORT` says which), convolves it with the detector's pixel
   response, adds interpixel capacitance where it adds distortion, and scales it to sum to the oversampling factor
   squared: each node is already an effective PSF.
-- **To check when implemented:** where each format puts a stamp's center (STPSF shifts the nodes of even-sized stamps
-  by half a pixel), tested by evaluating a file both here and in photutils.
+- **Centering.** A stamp's star is at its central sample, between two samples when the stamp has an even number of
+  them (as with Roman's oversampling of 4), which is where photutils and CrowdPhot's `ImagePSF` put it. For stamps an
+  even number of native pixels across, STPSF adds half a pixel to `DET_YX` (only the node's position, not where its
+  star is in its stamp). Checked on STPSF's own Roman grids: evaluated where every pixel center falls on a sample,
+  CrowdPhot and photutils agree to 1e-17.
 
 Chromatic PSFs (one per source spectrum, as Roman's CRDS ePSFs hold) are not supported: an image has one PSF.
 
