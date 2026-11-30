@@ -1,7 +1,10 @@
 # [`photometry image`](@id cli_photometry_image)
 
-!!! warning "Design, not yet implemented"
-    The contract of the first stage, being built to. Items marked **Open** are not decided.
+!!! warning "Partly implemented"
+    The contract of the first stage, being built to. So far every image starts from its Roman CRDS ePSF and writes
+    `catalog.parquet`, `psf.fits`, `history.parquet`, and its record; the other starts, the astrometric fit,
+    `products`, `columns`, `--task`, and the PSF refinement's files are not built yet. Items marked **Open** are not
+    decided.
 
 ```
 crowdphot photometry image <config.toml> [--image k]

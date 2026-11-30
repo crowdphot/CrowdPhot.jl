@@ -123,3 +123,24 @@ function (pm::PolyMap)(u, v)
     is = 1 / pm.s
     return y, x, SMatrix{2, 2, Float64, 4}(ya * is, xa * is, yb * is, xb * is)
 end
+
+"""
+    image_positions(catalog, map::PolyMap; origin = 1) -> (; x, y, x_err, y_err, xy_cov)
+
+The positions of `catalog`'s sources in the pixels of one image: its columns `u`, `v`, `u_err`, `v_err`, and `uv_cov`
+(frame px, read by name) through `map`, the image's map from the frame (`maps[e]` of a [`fit_joint_multipass`](@ref)
+result, in the parent image's pixels).  The errors and covariance are the frame's carried by the map's Jacobian `J`,
+`[y_err² xy_cov; xy_cov x_err²] = J [u_err² uv_cov; uv_cov v_err²] Jᵀ`.  `origin` is the result's pixel origin: 1,
+CrowdPhot's own, or 0, a GWCS's.  NaN in, NaN out.
+"""
+function image_positions(catalog, m::PolyMap; origin::Real = 1)
+    n = length(catalog.u)
+    x, y, x_err, y_err, xy_cov = (Vector{Float64}(undef, n) for _ in 1:5)
+    for k in 1:n
+        py, px, J = m(catalog.u[k], catalog.v[k])
+        C = J * SMatrix{2, 2}(catalog.u_err[k]^2, catalog.uv_cov[k], catalog.uv_cov[k], catalog.v_err[k]^2) * J'
+        y[k], x[k] = py - 1 + origin, px - 1 + origin
+        y_err[k], x_err[k], xy_cov[k] = sqrt(C[1, 1]), sqrt(C[2, 2]), C[1, 2]
+    end
+    return (; x, y, x_err, y_err, xy_cov)
+end

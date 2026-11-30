@@ -42,6 +42,8 @@ The metadata of a FITS image, without reading its pixels:
 - `name`: the image's name ([`CrowdPhot.image_name`](@ref));
 - `ny`, `nx`: the size of its science HDU, `science` (a 1-based number or an `EXTNAME`; by default the first HDU
   holding a 2-dimensional image);
+- `pixel_origin`: 1, the origin of a FITS WCS's pixels, in which positions are written out (docs/src/cli/index.md,
+  "Pixel coordinates in outputs");
 - `to_sky`: the map of that HDU's FITS WCS, `to_sky(y, x) -> (ra, dec)` (1-based pixels, degrees, ICRS), from any
   celestial system GWCS converts to ICRS ([`CrowdPhot.Sky.sky_map`](@ref)); `nothing` for a header without a WCS (no
   `CTYPE1` or `CTYPE2`).  A WCS without celestial axes, or in a system GWCS cannot convert, is an error;
@@ -168,7 +170,7 @@ function _metadata(hdu, path; band_key, time_key, start_time_key, exposure_time_
     to_sky = (haskey(hdr, "CTYPE1") || haskey(hdr, "CTYPE2")) ? sky_map(GWCS.parse_fits_wcs(hdu), path) : nothing
     band = band_key === nothing || !haskey(hdr, band_key) ? nothing : strip(String(string(hdr[band_key])))
     epoch = _epoch(hdr, path; time_key, start_time_key, exposure_time_key, strict)
-    return (; name = image_name(path), ny, nx, to_sky, band, epoch, observer = nothing, meta = hdr)
+    return (; name = image_name(path), ny, nx, pixel_origin = 1, to_sky, band, epoch, observer = nothing, meta = hdr)
 end
 
 # A tile-compressed HDU's structural cards, renamed to the image's, as astropy builds an image header from the table's.

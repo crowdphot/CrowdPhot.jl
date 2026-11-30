@@ -349,6 +349,7 @@ end
         md = load_metadata(path)                          # the same parser, without the pixels
         @test (md.ny, md.nx) == size(l2.data) && md.band == l2.band && md.detector == l2.detector && md.start_time == l2.start_time
         @test md.to_sky(2.0, 2.5) == l2.to_sky(2.0, 2.5) && l2.band == "F146"
+        @test md.pixel_origin == l2.pixel_origin == 0                # a GWCS's
         # a file without a band or a GWCS: load_metadata reads it, and load_image, which every fit needs them for, does not
         for (key, what) in (("instrument", "has no band (meta.instrument.optical_element)"), ("wcs", "has no GWCS (meta.wcs)"))
             q = joinpath(dir, "l2_no_$key.asdf")

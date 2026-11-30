@@ -78,6 +78,15 @@ end
     y, x, Jm = pm(77.0, 91.0)
     @test [y, x] ≈ A \ ([77.0, 91.0] .- [40.0, 60.0]) atol = 1e-6
     @test Jm ≈ inv(A) atol = 1e-6
+    # image_positions: the catalog's frame positions in the image's pixels, their covariance carried by the Jacobian
+    cat = (; u = [77.0, 90.0, NaN], v = [91.0, 80.0, 85.0], u_err = [0.02, 0.01, NaN], v_err = [0.01, 0.03, NaN], uv_cov = [5e-5, -1e-4, NaN])
+    p0, p1 = image_positions(cat, pm; origin = 0), image_positions(cat, pm)
+    @test p1.y[1:2] ≈ p0.y[1:2] .+ 1 && p1.x[1:2] ≈ p0.x[1:2] .+ 1 && (p1.y[1], p1.x[1]) == (y, x)
+    for k in 1:2
+        C = inv(A) * [cat.u_err[k]^2 cat.uv_cov[k]; cat.uv_cov[k] cat.v_err[k]^2] * inv(A)'
+        @test [p1.y_err[k]^2, p1.x_err[k]^2, p1.xy_cov[k]] ≈ [C[1, 1], C[2, 2], C[1, 2]] rtol = 1e-6
+    end
+    @test all(isnan, (p1.x[3], p1.y[3], p1.x_err[3], p1.xy_cov[3]))
     # A degree-7 distortion: degree 5 is not enough, so the fit escalates once (logged at debug level).
     seventh = (y, x) -> sky(y + 2 * ((x - 45) / 60)^7, x)
     pm7 = @test_logs (:debug, r"retrying at degree 7") min_level = Logging.Debug PolyMap(seventh, (100, 90), frame)

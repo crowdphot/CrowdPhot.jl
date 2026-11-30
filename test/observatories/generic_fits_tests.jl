@@ -35,6 +35,7 @@ meas(gain = "GAIN") = (; source = :measured, gain_key = gain)
         @test m.name == "img" && (m.ny, m.nx) == (ny, nx) && m.band == "F606W" && m.observer === nothing
         @test all(m.to_sky((ny + 1) / 2, (nx + 1) / 2) .≈ (268.5, -28.6))
         @test abs(m.epoch - CrowdPhot._utc_mjd(61000.5, "TT")) * 86400 < 1e-5          # MJD-AVG in TIMESYS's scale
+        @test m.pixel_origin == 1                                   # a FITS WCS's
         @test m.meta["FILTER"] == "F606W" && load_metadata(p; band_key = "BUNIT").band == "e-/s" && load_metadata(p; band_key = nothing).band === nothing
         # the epoch's keywords: DATE-AVG; DATE-OBS plus half of EXPTIME; the caller's
         q(h) = write_fits(joinpath(dir, "t.fits"), ("SCI", img, merge(tan(), Dict{String, Any}("FILTER" => "R", "GAIN" => 1.0), h)))

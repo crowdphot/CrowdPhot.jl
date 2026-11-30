@@ -81,3 +81,76 @@ function find_image(images::AbstractVector{ImageEntry}, s::AbstractString)
     k === nothing && cli_error("--image $(repr(s)): no image of that name in the run's list")
     return k
 end
+
+# ---- the loaders' options ----
+
+const ROMAN_LOADER_KEYS = ("dq_flags", "bad_pixels", "ramp_weights", "area", "scale_err", "crds_context")
+const GENERIC_LOADER_KEYS = ("science", "band_key", "time_key", "start_time_key", "exposure_time_key", "saturate_key", "zeropoint", "bad_pixels",
+                             "errors")
+
+# The loader's settings that decide an image's footprint: the loader, and the generic FITS loader's science HDU (read
+# whatever `loader` is, since with "auto" any file may be a FITS image).
+function _footprint_settings(cfg::Config)
+    s = images_settings(cfg)
+    t = subtable(cfg, "images.generic_fits")
+    check_keys(t, "images.generic_fits", GENERIC_LOADER_KEYS)
+    sci = t === nothing ? nothing : get(t, "science", nothing)
+    (sci === nothing || sci isa String || (sci isa Integer && !(sci isa Bool) && sci >= 1)) ||
+        cli_error("[images.generic_fits].science must be an HDU's name or its number (from 1), not $(repr(sci))")
+    return (; s.loader, science = sci)
+end
+
+"The function that finds and fetches CRDS reference files (`CRDSClient.get_references`); the tests put a fake one here."
+const CRDS_REFERENCES = Ref{Any}(get_references)
+
+# `[images.roman]`, as the Roman loader's keywords and as recorded.
+function roman_loader_settings(cfg::Config)
+    t = subtable(cfg, "images.roman")
+    check_keys(t, "images.roman", ROMAN_LOADER_KEYS)
+    tn = "images.roman"
+    dq = setting(t, tn, "dq_flags", Vector{String}; default = [String(f) for f in CrowdPhot.Roman.DEFAULT_DQ_FLAGS])
+    bad = setdiff(Symbol.(dq), keys(CrowdPhot.Roman.DQ_FLAGS))
+    isempty(bad) || cli_error("[images.roman].dq_flags: unknown flag$(length(bad) > 1 ? "s" : "") $(join(repr.(String.(bad)), ", ")); valid: $(join(sort!(String.(collect(keys(CrowdPhot.Roman.DQ_FLAGS)))), ", "))")
+    ramp = setting(t, tn, "ramp_weights", String; default = "optimal")
+    ramp in ("optimal", "uniform") || cli_error("[images.roman].ramp_weights must be \"optimal\" or \"uniform\", not $(repr(ramp))")
+    area = setting(t, tn, "area", String; default = "wcs")
+    area in ("wcs", "crds") || cli_error("[images.roman].area must be \"wcs\" or \"crds\", not $(repr(area))")
+    requested = setting(t, tn, "crds_context", String; default = "file")
+    context = requested == "file" || endswith(requested, ".pmap") ? requested : _resolve_context(requested)
+    s = (; dq_flags = dq, bad_pixels = setting(t, tn, "bad_pixels", Bool; default = false), ramp_weights = ramp, area,
+         scale_err = setting(t, tn, "scale_err", Bool; default = true), crds_context = context)
+    # recorded as the context resolved, so that a date and the context it names are the same options
+    return merge(s, (; crds_context_requested = requested)), Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
+end
+
+# `crds_context` as "latest" or a date (UTC): the context current then, from CRDS's context history.  Both are recorded
+# as the context they resolve to, so "latest", or a date to come, makes finished images stale when CRDS moves on.
+function _resolve_context(name::AbstractString)
+    when = tryparse(Dates.DateTime, replace(name, '/' => '-'))
+    (name == "latest" || when !== nothing) ||
+        cli_error("[images.roman].crds_context must be \"file\" (each file's own), a context's file name such as \"roman_0093.pmap\", a date such as \"2026-11-30\" (UTC), or \"latest\", not $(repr(name))")
+    try
+        return resolve_context(when === nothing ? name : string(when); observatory = "roman")
+    catch err
+        err isa Union{CRDSError, CRDSOfflineError} || rethrow()
+        cli_error("[images.roman].crds_context = $(repr(name)): $(sprint(showerror, err))")
+    end
+end
+
+"""
+    roman_references(r, meta, reftypes) -> (context, refs)
+
+The CRDS context of a Roman image's references (`r.crds_context`, the resolved `[images.roman].crds_context`, or the
+file's own, from its metadata `meta`), and the local paths of its references of `reftypes`, by type, with its area map
+when `r.area` is `"crds"`; files not yet in the CRDS cache are downloaded.
+"""
+function roman_references(r, meta, reftypes)
+    context = r.crds_context == "file" ? string(meta["ref_file"]["crds"]["context"]) : r.crds_context
+    types = r.area == "crds" ? union(reftypes, ["area"]) : collect(reftypes)
+    return context, CRDS_REFERENCES[](flatten_header(meta; prefix = "ROMAN.META"); context, reftypes = types)
+end
+
+"The Roman image at `path`, loaded with the options `r` (`roman_loader_settings`) and, with `r.area` `\"crds\"`, the area map of `refs`."
+load_roman_image(r, path, refs) =
+    CrowdPhot.load_image(path; loader = :roman, roman = (; dq_flags = Tuple(Symbol.(r.dq_flags)), r.bad_pixels, ramp_weights = Symbol(r.ramp_weights),
+                                                         area = r.area == "crds" ? refs["area"] : :wcs, r.scale_err))

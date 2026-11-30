@@ -71,6 +71,14 @@ as
 include: the pixel noise, and with `options.background_covariance` its corrections. They do not include the error of
 the images' maps to the sky (their registration).
 
+### Positions in one image's pixels
+
+A catalog's positions are on the frame. [`image_positions`](@ref CrowdPhot.Joint.image_positions)`(catalog,
+R.maps[e]; origin)` gives them in image `e`'s pixels, `x`, `y`, `x_err`, `y_err`, and `xy_cov`, the frame covariance
+carried by the map's Jacobian. For a fit of one image, this is its catalog in the image's pixels, which
+[`fit_image_astrometry`](@ref CrowdPhot.Astrometry.fit_image_astrometry) takes. A source seen in several images has a
+position in each, so a joint catalog has no pixel columns of its own.
+
 ## [Joint Statistics](@id joint_statistics)
 
 The joint statistics describe how well each source's model matches the data and how its light is distributed

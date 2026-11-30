@@ -50,7 +50,7 @@ same loader share its options.
 A stage that needs only where the images are on the sky (`query`, and `plan`) reads each image's *footprint*: its
 size and its WCS, without its pixels. Of the loaders' options, only the generic FITS loader's `science` decides it (the
 HDU whose header holds the WCS). The footprints are implemented, for both loaders
-([`query`'s footprints](@ref cli_query_footprints)); the rest of each loader is not yet.
+([`query`'s footprints](@ref cli_query_footprints)), and so is the Roman loader; the generic FITS loader's pixels are not yet.
 
 ## [Epochs](@id cli_images_epoch)
 
@@ -88,7 +88,7 @@ zero where the DQ flags a pixel, the file's GWCS, and the photometric calibratio
 | `ramp_weights` | `"optimal"` | `"optimal"`: the file's data; `"uniform"`: the uniformly weighted ramp fit |
 | `area` | `"wcs"` | the pixel area map: `"wcs"` computes it from the file's GWCS (each pixel's solid angle over the file's nominal pixel area); `"crds"` takes the CRDS area reference file, rescaled to the file's nominal pixel area |
 | `scale_err` | `true` | weights ``1/(\sigma \cdot \mathrm{PAM})^2``, as the data are multiplied by the pixel area map |
-| `crds_context` | `"file"` | the CRDS context of the ePSF and, with `area = "crds"`, the area map: each file's own, or a named one |
+| `crds_context` | `"file"` | the CRDS context of the ePSF and, with `area = "crds"`, the area map: `"file"`, each file's own context from its metadata; a context's file name (`"roman_0093.pmap"`); a date, `"2026-11-30"` (UTC, a time may follow: `"2026-11-30T12:00"`), for the context current then; or `"latest"` for the newest context. A date or `"latest"` is recorded as the context it resolves to when a command starts. *A past date or a file name is the recommended choice*: it keeps a long run's references if CRDS publishes a new context and prevents completed stages from being flagged as stale after a context update. With `"latest"`, or a date to come, every finished image becomes stale whenever CRDS publishes a new context, which it does often, even when that image's ePSF and area map (the only parts we use) are unchanged |
 
 The two `area` choices agree in shape to a few parts in a million, and in level to a few parts in ten thousand on
 real data. Each image's record names the choice, and with `"crds"` the map's file.
@@ -221,6 +221,7 @@ which loader read it:
 | `data` | the image, 0 where `weight` is 0 |
 | `weight` | each pixel's inverse variance, 0 where the pixel is unusable (masked, or its data or error not finite, or its error not positive): what the fitters take |
 | `to_sky` | the map `(y, x) -> (ra, dec)` (1-based pixels, degrees) |
+| `pixel_origin` | the origin of the WCS's pixels, in which outputs give positions: 0 for a GWCS (Roman), 1 for a FITS WCS ([Pixel coordinates in outputs](@ref cli)) |
 | `band` | the band, a string |
 | `epoch` | the middle of the exposure, MJD (UTC) ([Epochs](@ref cli_images_epoch)); `NaN` when the file does not give it |
 | `observer` | the observatory's barycentric position for parallax (AU, ICRS axes), or `nothing` when the file does not give it: the astrometric fit then takes Earth's center, or for Roman 1.01 times Earth's distance from the Sun, with a warning ([the reference](@ref cli_reference_gaia)) |

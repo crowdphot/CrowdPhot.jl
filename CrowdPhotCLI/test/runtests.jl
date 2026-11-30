@@ -9,7 +9,11 @@ import CrowdPhot
 using CrowdPhot: write_catalog, read_catalog
 using CrowdPhot.Joint: JointLoopOptions
 using CrowdPhot.Sky: SkyArea, SkyPolygon, SkyCone, footprint_polygon, healpix_pixel, sky_vector, TAPError, GAIA_DR3_COLUMNS
+import ASDF
 import FITSIO
+import GWCS
+using OrderedCollections: OrderedDict
+import Random
 import Parquet2
 using Logging
 using Test
@@ -780,6 +784,91 @@ end
     finally
         CrowdPhotCLI.TAP_REQUEST[] = CrowdPhot.Sky.tap_request
     end
+end
+
+# A synthetic Roman L2 file (64 x 64, a TAN GWCS, 9 Gaussian stars of σ = 1 px) and a CRDS-format ePSF of the same
+# Gaussian (2 x 2 nodes, oversampling 2), as the Roman loader and `crds_gridded_epsf` read them.
+function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0)
+    nd(a, T) = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), T, nothing)
+    stars = [(y, x) for y in (16.3, 32.6, 48.2) for x in (15.7, 31.4, 47.9)]
+    sub = ((1:10) .- 5.5) ./ 10       # each pixel integrated by 10 x 10 midpoints
+    g(y, x) = sum(exp(-((y + a)^2 + (x + b)^2) / (2σ^2)) for a in sub, b in sub) / (100 * 2π * σ^2)
+    model = [sum(flux * g(i - y, j - x) for (y, x) in stars) for i in 1:ny, j in 1:nx]
+    err = sqrt.(bkg .+ model)
+    data = Float32.(bkg .+ model .+ err .* randn(Random.Xoshiro(1), ny, nx))
+    h = Dict{String, Any}("NAXIS" => 2, "NAXIS1" => nx, "NAXIS2" => ny, "CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN", "CRPIX1" => 32.5,
+                          "CRPIX2" => 32.5, "CRVAL1" => 268.5, "CRVAL2" => -28.6, "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5)
+    GWCS.write_asdf(joinpath(dir, "wcs.asdf"), GWCS.parse_fits_wcs(h))
+    wcs = ASDF.load(joinpath(dir, "wcs.asdf"); extensions = true)["wcs"]
+    meta = OrderedDict("exposure" => OrderedDict("effective_exposure_time" => 100.0),
+                       "instrument" => OrderedDict("name" => "WFI", "detector" => "WFI02", "optical_element" => "F146"),
+                       "ref_file" => OrderedDict("crds" => OrderedDict("context" => "roman_0001.pmap")), "wcs" => wcs,
+                       # the GWCS's own pixel area (sr), so the area map is about 1
+                       "photometry" => OrderedDict("conversion_megajanskys" => 0.5, "pixel_area" => deg2rad(3e-5)^2))
+    xfast(a) = permutedims(a)          # ASDF holds arrays in Python's order
+    mkpath(joinpath(dir, "data"))
+    ASDF.save(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf"),
+              OrderedDict("roman" => OrderedDict("meta" => meta, "data" => nd(xfast(data), "float32"), "err" => nd(xfast(Float32.(err)), "float32"),
+                                                 "var_poisson" => nd(xfast(Float32.(model)), "float32"), "dq" => nd(zeros(UInt32, nx, ny), "uint32"))))
+    p = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 4)
+    cube = Float32.(repeat(reshape(p.data, size(p.data)..., 1, 1, 1), 1, 1, 4, 2, 1))     # (x, y, node, spectral type, defocus)
+    epsf = joinpath(dir, "roman_wfi_epsf_test.asdf")
+    # STPSF's detector pixels: the L2 file's plus 3 (0-based, with the 4-pixel reference border)
+    ASDF.save(epsf, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("pixel_x" => [4.0, nx + 3.0, 4.0, nx + 3.0], "pixel_y" => [4.0, 4.0, ny + 3.0, ny + 3.0],
+                                                                             "oversample" => 2, "spectral_type" => ["A0V", "G2V"], "defocus" => [0]),
+                                                       "psf" => nd(cube, "float32"))))
+    return stars, epsf
+end
+
+@testset "photometry image" begin
+    dir = mktempdir()
+    stars, epsf = synthetic_roman(dir)
+    write(joinpath(dir, "images.txt"), "r01_wfi02_f146_cal.asdf\n")
+    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf_refine]\nreserve_frac = 0.2\n")
+    asked = []
+    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, (; header, context, reftypes)); Dict("epsf" => epsf))
+    stage = CrowdPhotCLI.STAGES["photometry image"]
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 || (println(text); false)
+    out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
+    @test sort(readdir(out)) == ["catalog.parquet", "history.parquet", "psf.fits", "record.toml"]
+    # CRDS was asked with the file's metadata and its own context
+    a = only(asked)
+    @test a.context == "roman_0001.pmap" && a.reftypes == ["epsf"] && a.header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] == "F146"
+    cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+    @test meta["band"] == "F146" && meta["pixel_origin"] == "0" && meta["sky_map"] == "wcs" && meta["image"] == "r01_wfi02_f146_cal"
+    @test :x in keys(cat) && :u ∉ keys(cat) && :nimg ∉ keys(cat) && :shift_chi2 ∉ keys(cat) && :flux_chi2_F146 ∉ keys(cat) && :mag_F146 in keys(cat)
+    # every star found where it is, in 0-based pixels
+    @test length(cat.x) == length(stars)
+    @test all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
+    # the sky positions are the file's WCS at the 1-based pixels, and their errors its scale (3e-5 deg/px, no rotation) times the pixels'
+    to_sky = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf")).to_sky
+    @test all(isapprox(collect(to_sky(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
+    @test all(isapprox(cat.ra_err[k], 3e-5 * cat.x_err[k]; rtol = 1e-3) && isapprox(cat.dec_err[k], 3e-5 * cat.y_err[k]; rtol = 1e-3) for k in eachindex(cat.x))
+    # the refined ePSF, at the starting nodes (L2 pixels 1 and 64), its window fit_rad
+    psf = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"); border = 4)
+    @test sort(unique(psf.grid_y)) == [1.0, 64.0] && sort(unique(psf.grid_x)) == [1.0, 64.0]
+    @test FITSIO.FITS(f -> FITSIO.read_header(f[1])["WINDOW"], joinpath(out, "psf.fits")) == 3
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test rec["psf_start"]["file"] == basename(epsf) && rec["crds"]["context"] == "roman_0001.pmap" && rec["image"]["pixel_origin"] == 0
+    @test rec["options"]["images.roman"]["dq_flags"] == ["DO_NOT_USE", "NO_LIN_CORR", "HOT"] && haskey(rec["inputs"], "image r01_wfi02_f146_cal")
+    # finished, then stale when the starting PSF's choice changes
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 && occursin("1 already finished", text)
+    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf_refine]\nreserve_frac = 0.2\n[photometry.image.psf]\nspectral_type = \"A0V\"\n")
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
+    # the starts not built yet, and a misspelled DQ flag, are errors before any work
+    write(joinpath(dir, "later.toml"), BASE * "[photometry.image.psf]\nmodel = {profile = \"CircularGaussianPSF\", fwhm = 2.0}\n")
+    @test_throws "[photometry.image.psf].model: not supported yet" run_stage(stage, load_config(joinpath(dir, "later.toml")))
+    write(joinpath(dir, "dq.toml"), BASE * "[images.roman]\ndq_flags = [\"DO_NOT_USE\", \"SATURATD\"]\n")
+    @test_throws "unknown flag \"SATURATD\"" run_stage(stage, load_config(joinpath(dir, "dq.toml")))
+    # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
+    # is asked (resolving a date or "latest" is CRDSClient's)
+    ctx(c) = (write(joinpath(dir, "ctx.toml"), BASE * "[images.roman]\ncrds_context = \"$c\"\n"); CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "ctx.toml"))))
+    @test ctx("roman_0093.pmap")[2]["crds_context"] == "roman_0093.pmap"
+    @test_throws "a date such as \"2026-11-30\" (UTC), or \"latest\", not \"newest\"" ctx("newest")
+    @test_throws "or \"latest\", not \"2026-13-01\"" ctx("2026-13-01")
+    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 
 @testset "row groups" begin
