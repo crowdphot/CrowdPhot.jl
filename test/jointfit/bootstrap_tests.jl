@@ -247,6 +247,8 @@ end
     @test h.constant ≈ r0.report.heldout.built
     @test r0.report.heldout.constant === nothing && r0.report.times.build_constant == 0
     @test_throws "check_constant compares the builds on the reserved stars" bootstrap_psf(F.imgs, F.frame; kw..., reserve_frac = 0.0, nodes = (2, 2), check_constant = true)
+    # nodes at an odd oversampling cannot hold the nodes' cores (:equal_split needs an even one): a warning
+    @test_logs (:warn, r"nodes at an odd oversampling \(3\) uses the :phase_sums gauge") match_mode = :any bootstrap_psf(F.imgs, F.frame; kw..., oversampling = 3, nodes = (2, 2))
 end
 
 @testset "bootstrap_psf: the images' maps" begin

@@ -112,14 +112,14 @@ refined PSFs (`psfs`).  Not supported by `fit_joint_tiled`.
   (trial): every phase sub-lattice's sum, and the first moments of the whole window only (all phases together, held by
   a penalty scaled to the data's curvature), so the data set each phase's center (an undersampled PSF's centroid
   varies with phase) while each phase keeps its light (an ePSF's phase sums are equal, the pixel's transform vanishing
-  at every nonzero integer frequency). `:equal_split`: every phase sub-lattice's sum, and each node's equal-split
-  center, held exactly: the samples half a native pixel either side of the origin, on its row and on its column, keep
-  their differences (zero for a reference recentered that way, `fit_psf(...; recenter = :equal_split)`), so a star on
-  the edge between two neighboring pixels, halfway between their centers, puts equal flux in each of them. It depends
-  only on the core, so every node is centered
-  alike; the window's center of light is left to the data. It needs an even oversampling (the points half a pixel
-  away are then samples of one sub-lattice) and an integer origin. [`bootstrap_psf`](@ref) uses it at even
-  oversampling.
+  at every nonzero integer frequency). `:equal_split`: every phase sub-lattice's sum, and, exactly, the differences
+  between the samples half a native pixel either side of the origin, on its row and on its column, at the
+  reference's values. Where those differences are zero, a star on the edge between two neighboring pixels, halfway
+  between their centers, puts equal flux in each of them (the equal-split center). The held quantity depends only on
+  the core, so nodes that start from one reference keep one core-based center, while with `:phase_sums` their
+  centers drift apart with their wings; the window's center of light is left to the data. It needs an even
+  oversampling (the points half a pixel away are then samples of one sub-lattice) and an integer origin.
+  [`bootstrap_psf`](@ref) uses it for builds with nodes at even oversampling.
 - `max_masked = 0.25`: a star whose stamps' in-image pixels are more than this fraction masked
   (zero weight; e.g. on a saturated star's flagged core) does not constrain the PSF (as a rejected
   star): its band flux rests on the few pixels left and can be far off

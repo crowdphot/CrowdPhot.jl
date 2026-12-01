@@ -307,10 +307,11 @@ floor holds the wings closer still, at some cost where they vary. `check_constan
 (`report.heldout.constant`), and warns if the gridded result scores worse; the result is the gridded one either way.
 Without `nodes`, a start with several nodes is built into one constant ePSF, with a warning.
 
-Positions measured with a built PSF follow its centroid convention: each node's center of light stays the median's.
-A reference PSF whose center of light moves across the detector relative to its origin, as Roman's CRDS ePSFs' does
-by a few hundredths of a pixel (a few mas), gives positions offset from the built PSF's by that field. An astrometric
-calibration made with the reference PSF (such as a Roman image's GWCS) then needs to be redone with the built one.
+Positions measured with a built PSF follow the median's centering: a constant build keeps the median's center of
+light (by a penalty), and the nodes of a gridded build at even oversampling keep its core-based center (the gauge
+above). They are therefore offset from the positions a reference PSF gives, such as Roman's CRDS ePSFs, by an amount
+that can vary across the detector. An astrometric calibration made with the reference PSF (such as a Roman image's
+GWCS) then needs to be redone with the built one, at least its offset and linear terms.
 
 `report` holds the sizes (`R`, the padded reference's `Rp`, the FWHM used, the result's `core_fwhm`), the star counts
 after each cut (`stars`), the smoothing choice and its scores, the refinement's statistics and step records
@@ -339,7 +340,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
         steps::Integer = 15, step_tol::Union{Nothing, Real} = 1e-3, smooth::Union{Symbol, Bool} = :auto, reserve_frac::Real = 0.0,
         seed::Integer = 1, snr_min::Real = 100, iso_ratio::Real = 30, iso_pad::Real = 1.5, k_mad::Real = 3, locus_window::Integer = 25,
         cg_iterations::Integer = 1000, cg_tol::Real = 1e-4, redetect::Bool = true, nodes::Union{Nothing, NTuple{2, Integer}} = nothing,
-        check_constant::Bool = false, refine_kw::NamedTuple = (;), median_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
+        check_constant::Bool = false, refine_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
     isempty(images) && throw(ArgumentError("bootstrap_psf needs at least one image"))
     grid = nodes === nothing ? nothing : _node_grid(images, nodes)
     check = check_constant && grid !== nothing && length(grid[1]) > 1
@@ -390,9 +391,8 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
         # the median reference (held-out stars' cores masked from every build)
         function median_ref(ss, sm; masked = held)
             M, bad, ym, xm = _psf_mosaic(images, sub, ents(ss), Rp; masked, mask_rad = f.fit_rad)
-            # median_kw: experiment hook (temporary), overriding the median's builder settings
-            return PSF.fit_psf(ImagePSF, M, ym, xm; merge((; psf_rad = Rp, fit_rad = f.fit_rad, oversampling = os, smooth = sm, recenter = :centroid,
-                               fit_bkg = false, local_bkg = false, badmask = bad, maxiters = 8), median_kw)...)
+            return PSF.fit_psf(ImagePSF, M, ym, xm; psf_rad = Rp, fit_rad = f.fit_rad, oversampling = os, smooth = sm, recenter = true,
+                               fit_bkg = false, local_bkg = false, badmask = bad, maxiters = 8)
         end
         scores = nothing
         if smooth === :auto && length(build) >= 4

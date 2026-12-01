@@ -149,11 +149,7 @@ $|\text{sample}| >$ `sample_clip` are rejected as likely pixel defects.
 **2b. Robust combination:** [`robust_combine_grid_cells`](@ref) applies a
 sigma-clipped median — the median is computed, then samples beyond
 `sigma_clip` × 1.4826 × MAD are rejected and the surviving median is kept.
-Cells with no samples are left as `NaN`. With `stack = :local_linear`, each cell instead fits a value and a slope in
-each direction to its samples by their offsets from the cell's center, with the same clipping, and takes the value at
-the center. A sample is up to half a cell from the center it is assigned to, and on a steep core the median inherits
-the slope times the offsets' imbalance. The fit removes that to first order. On simulated Roman images it halved the
-median ePSF's error in the core and cut the scatter of the positions measured with it by about three.
+Cells with no samples are left as `NaN`.
 
 ```@docs
 stack_epsf_grid
@@ -179,17 +175,10 @@ one's ePSF, was fragile in our tests. With the quartic smoothing applied at ever
 response is negative at high diagonal frequencies, so repeating it amplifies those modes). With photon noise its updates
 accumulated noise, and with the stars refit at each iteration they drifted along the degeneracy between a sub-pixel
 phase's center and the stars' positions. It did better only with noiseless stars held at their true positions. The
-direct stack rebuilds from the data at each iteration and carries no such memory.
-
-**Polish:** `polish = n` corrects the final stack once by `n` passes of residuals measured at each pixel's exact offset
-with the stars held ([`polish_epsf_grid`](@ref)). It
-removes the nearest-cell error that the direct stack keeps, without the fragility of iterating a residual stack. Use
-`polish = 9` with `stack = :local_linear` when the median ePSF itself matters, such as a reference for a refinement:
-on simulated and real Roman images this gave the most accurate median ePSFs we tested.
-
-```@docs
-polish_epsf_grid
-```
+direct stack rebuilds from the data at each iteration and carries no such memory. In the PSF bootstrap
+([`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf)), the refinement that follows the median build evaluates the
+ePSF at each pixel's exact offset and so removes the nearest-cell error from the shape; the pixel-phase bias that comes
+with it needs the refinement's band prior as well (step 4). `fit_psf` used alone keeps both.
 
 **2c. Hole filling:** [`fill_grid_holes!`](@ref) repairs `NaN` cells in
 three stages: (i) interior holes with finite support on both sides along both
@@ -215,14 +204,10 @@ effectively a no-op.
 the fixed 5×5 quartic kernel of [Anderson2000](@citet) (their Eq. 8).
 This step is identical to the classical method when `smooth=true`.
 
-**2e. Recentering:** [`recenter_grid_to_origin!`](@ref) finds the grid's
-center and shifts the grid so that it sits at the nominal origin, by bicubic
-interpolation. By default (`recenter = :centroid`) the center is the grid's
-mass-weighted centroid, wings included; with `recenter = :equal_split` it is
-defined so that a star on the edge between two neighboring pixels, halfway
-between their centers, puts equal flux in each of them, along each axis, which
-depends only on the core.
-Shifts larger than 2 oversampling pixels are ignored as likely stack failures.
+**2e. Recentering:** [`recenter_grid_to_origin!`](@ref) estimates the
+grid's mass-weighted centroid and shifts the grid back to the nominal
+origin via bicubic interpolation. Shifts larger than 2 oversampling pixels
+are ignored as likely stack failures.
 
 ```@docs
 smooth_grid_quartic!
@@ -290,20 +275,22 @@ deviation from the classical method. [Anderson2000](@citet) Stage 3 uses
 multiple dithered exposures: the same star observed at different pixel phases
 provides an external constraint that pins down the absolute astrometric frame.
 Our median-drift removal is a single-image heuristic — it prevents the PSF
-from wandering but cannot correct pixel-phase error that is common to all
-stars. In dithered datasets, the classical multi-exposure averaging is
-unambiguously superior. In truly single-image contexts, median anchoring is
-the best one can do without an external reference. The method will be most
-reliable when the training stars uniformly sample pixel phase; systematic
-centroid biases can remain if stars cluster at particular phases.
-**We plan to add support for analyzing multipel dithered exposures
-together in the future**.
+from wandering but cannot correct pixel-phase error. With one image, moving every star by an amount that depends only
+on its pixel phase, and shifting the ePSF's samples at each sub-pixel phase to match, barely changes the pixels, so the
+data alone cannot determine that error; the median builder typically leaves 10–30 mpx of it. A constraint outside the
+pixels removes it, such as several dithered exposures or a smoothness prior on the ePSF:
+with `band_limit` set, [`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf) refines the median ePSF under a
+band-limit prior, which reduced it to about 0.1 mpx on simulated Roman images (without the prior, the refined builds
+kept 20–30 mpx). The method will be most reliable when the training stars uniformly
+sample pixel phase; systematic centroid biases can remain if stars cluster at particular phases.
 
 ### Convergence
 
 Convergence is achieved when the largest accepted
 centroid update across all stars falls below `centroid_tol` (default
-$10^{-3}$ pixels). A minimum of two surviving stars is required.
+$10^{-3}$ pixels). A minimum of two surviving stars is required. With recentering and anchoring both on (the
+defaults), each recentering shifts the stars' fitted centroids and the anchoring undoes the shift, so the updates
+rarely fall below `centroid_tol` and the builder usually runs all `maxiters` iterations.
 
 ### Return value
 
@@ -311,7 +298,8 @@ $10^{-3}$ pixels). A minimum of two surviving stars is required.
 returns a `(psf, result)` pair, where `result` is an
 [`ImagePSFBuildResult`](@ref) containing the final per-star parameters,
 usage and convergence flags, iteration count, and per-star costs — enabling
-downstream quality filtering.
+downstream quality filtering. The per-star parameters come from a last fit of every star against the returned ePSF, so
+they are the positions and fluxes that ePSF gives.
 
 ## References
 This page cites the following references:

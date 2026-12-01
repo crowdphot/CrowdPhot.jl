@@ -141,7 +141,7 @@ end
                         ("[loop.background]\nbkg_box_size = \"x\"\n", "option [loop].background.bkg_box_size"),
                         ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"),
                         ("[loop]\naccept = \"typo\"\n", "the fitting options of [photometry.image]: accept must be :nu or :snm"),
-                        ("[photometry.image.psf_refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment, :derivative or :phase_sums"))
+                        ("[photometry.image.psf_refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment, :derivative, :phase_sums or :equal_split"))
         _, f = scratch_run(BASE * toml)
         @test_throws msg fitting_options(load_config(f), "photometry.image"; psf_refine = true)
     end

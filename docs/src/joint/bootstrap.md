@@ -148,14 +148,17 @@ followed the injected errors otherwise; because the ePSF absorbs part of a disag
 ## Centering and astrometry
 
 A star's fitted position depends on where the ePSF's center is defined. The data cannot determine it: moving an ePSF
-by some offset and every star by the opposite offset leaves the model unchanged. [`bootstrap_psf`](@ref) defines
-each node's center as that of the median ePSF, through its first moment over the whole stamp. Positions measured with
-a built ePSF are therefore offset from those measured with a reference ePSF, such as the CRDS ePSF that a Roman
-image's astrometric calibration was made with. On the real images above, the offset was about 0.1 px overall, and it
-varied across the detector by a few hundredths of a pixel (a few mas). If you build an ePSF, redo the astrometric
-calibration with it.
+by some offset and every star by the opposite offset leaves the model unchanged. [`bootstrap_psf`](@ref) takes the
+center from the median ePSF, which is centered on its center of light. Positions measured with a built ePSF are
+therefore offset from those measured with another ePSF, such as the CRDS ePSF that a Roman image's astrometric
+calibration was made with; on the real images above, by about 0.1 px. If you need positions on an existing
+astrometric calibration, refit at least its offset and linear terms with positions measured with the built ePSF.
 
-For a gridded build, the first moment over the stamp is sensitive to asymmetric wings, so the nodes' cores can sit at
-slightly different places. On the real images above, the nodes' centers differed by up to 0.1 px in one axis, against
-0.015 px for the CRDS grid's nodes, measured with a core-based definition: the center is the point for which a star on
-the edge between two neighboring pixels, halfway between their centers, puts equal flux in each of them. Positions measured with such a build carry that spatial pattern.
+A gridded build has a center for each node, and they must agree for positions to be consistent across the detector.
+If each node kept its own center of light, the centers would drift apart with the nodes' wings. On simulated images
+whose true PSF was a CRDS 3 x 3 grid, that left a position error varying across the detector of about 20 mpx rms in
+one axis and 9 mpx in the other. With nodes at an even oversampling, the builder instead holds each node's core: every
+node keeps the median's differences between the samples half a pixel either side of its center
+(`gauge = :equal_split` in the refinement), so all nodes place stars alike, and the error fell to 1–2 mpx. The drift is almost
+all an affine field across the detector, so refitting the calibration's linear terms also removes most of it, to about
+2 mpx. At an odd oversampling the builder cannot hold the cores, warns, and that refit is the remedy.
