@@ -90,17 +90,22 @@ function image_stage_run(ctx, u, dir)
     loader = s.loader == "auto" ? string(CrowdPhot.image_loader(im.path)) : s.loader
     loader == "roman" || cli_error("image $(im.name): only Roman images can be fitted so far; this is a $loader image, which needs a starting PSF from [photometry.image.psf].file or model, not supported yet")
     r, p = s.roman, s.psf
-    context, refs = roman_references(r, CrowdPhot.load_metadata(im.path; loader = :roman).meta, ["epsf"])
-    psf = CrowdPhot.Roman.crds_gridded_epsf(refs["epsf"]; p.defocus, p.spectral_type, psf_subtype = p.ipc ? "psf" : "psf_noipc",
-                                            pixel_integration = Symbol(p.pixel_integration))
-    img = load_roman_image(r, im.path, refs)
+    @info "photometry image $(im.name) ($(u.index) of $(length(s.images)))"
+    t_load = @elapsed begin
+        context, refs = roman_references(r, CrowdPhot.load_metadata(im.path; loader = :roman).meta, ["epsf"])
+        psf = CrowdPhot.Roman.crds_gridded_epsf(refs["epsf"]; p.defocus, p.spectral_type, psf_subtype = p.ipc ? "psf" : "psf_noipc",
+                                                pixel_integration = Symbol(p.pixel_integration))
+        img = load_roman_image(r, im.path, refs)
+    end
     ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
     frame = CrowdPhot.Joint.TanGrid([ji])
     dev = device!(ctx)
     o = s.options
-    @info "photometry image $(im.name): $(img.band), $(size(img.data, 1)) x $(size(img.data, 2)) px, starting from $(basename(refs["epsf"]))"
-    R = CrowdPhot.Joint.fit_joint_multipass([ji], frame; backend = dev.backend, T = precision_type(ctx), options = o)
+    @info "  loaded in $(round(t_load; digits = 1)) s: $(img.band), $(size(img.data, 1)) x $(size(img.data, 2)) px; ePSF $(basename(refs["epsf"])) " *
+          "(CRDS context $context), $(length(psf.psfs)) nodes"
+    R = CrowdPhot.Joint.fit_joint_multipass([ji], frame; backend = dev.backend, T = precision_type(ctx), options = o, show_trace = true)
     origin = img.pixel_origin
+    t_write = time()
     write_catalog(joinpath(dir, "catalog.parquet"), image_catalog(R.catalog, only(R.maps), img.to_sky, img.band, origin, img.zeropoint);
                   units = Dict("x" => "pix", "y" => "pix", "x_err" => "pix", "y_err" => "pix", "xy_cov" => "pix2", "ra" => "deg", "dec" => "deg",
                                "ra_err" => "deg", "dec_err" => "deg", "radec_cov" => "deg2", "flux_$(img.band)" => img.flux_unit,
@@ -113,7 +118,7 @@ function image_stage_run(ctx, u, dir)
     write_stpsf(joinpath(dir, "psf.fits"), refined ? only(R.psfs) : psf; border = CrowdPhot.Roman.REFERENCE_BORDER,
                 window = refined ? something(o.psf_refine.window, o.fit.fit_rad) : 0, instrument = "WFI", detector = something(img.detector, ""),
                 filter = img.band)
-    @info "photometry image $(im.name): $(length(R.catalog)) sources in $(length(R.history)) passes$(R.converged ? "" : ", not converged")"
+    @info "  wrote $(length(R.catalog)) sources in $(round(time() - t_write; digits = 1)) s"
     crds = Dict{String, Any}("context" => context, "context_requested" => r.crds_context_requested, "epsf" => basename(refs["epsf"]))
     r.area == "crds" && (crds["area"] = basename(refs["area"]))
     return Dict{String, Any}(

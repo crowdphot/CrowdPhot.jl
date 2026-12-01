@@ -492,6 +492,12 @@ times `t_estimate`, `t_solve` and `t_steps`.
 An unknown name, or one whose option is off, throws.  `t_setup`, `t_final` and `t_statistics` (part of `t_final`) are
 the seconds spent.
 
+`show_trace = true` logs the run as it goes (Julia's logging, `@info`, so it goes where the active logger sends it,
+by default stderr): the setup's time, then a table with a row per pass as it ends (the peaks found, the new sources,
+those pruned, the catalog's size, its growth, which the `min_growth` rule stops on, and the pass's seconds),
+with PSF refinement a line per PSF group (its stars, reserved and rejected, and the χ²/dof of the fitted and of the
+reserved stars), and how the passes ended and the final fit's time.
+
 `initial_catalog` starts the run from given sources (a warm start) instead of an empty catalog. Its columns are read
 by name, so it may be a NamedTuple of vectors, a `StructArray` such as a run's `catalog`, or a DataFrame. `u` and `v`
 (frame px) are required; sky positions convert with `world_to_grid(frame, ra, dec)`. A band's `flux_<band>` is its
@@ -588,6 +594,8 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     warm_h() = warm ? (; n_initial = n_given, n_initial_surviving = count(>(0), irow)) : (;)
     no_det = (; u = Float64[], v = Float64[], flux = zeros(B, 0), n_peaks = 0, n_gated = 0, n_blend = 0, nd_cat = 0, nd_disc = 0)
     λ = f.damping_init; history = NamedTuple[]; converged = false; pass_run = 0; mem_warned = false
+    show_trace && (@info "  setup $(_seconds(t_setup)) s: $(length(images)) image$(length(images) == 1 ? "" : "s"), bands $(join(sc.bands, ", ")), frame $(frame.ny) x $(frame.nx) px";
+                   @info _TRACE_HEADER)
     for pass in 1:o.max_iter
         pass_run = pass
         t_bkg = @elapsed _backgrounds!(st, to_device(backend, T, θh), pass, o)
@@ -601,6 +609,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         # (an empty field or tile is a result, not an error)
         if isempty(born)
             push!(history, merge((; pass, dn.n_peaks, n_new = 0, n_catalog = 0), warm_h()))
+            show_trace && _trace_row(pass, dn.n_peaks, 0, 0, 0, "-", t_bkg + t_det)
             converged = true
             break
         end
@@ -645,14 +654,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
                t_refine, refine)
         h = merge(h, warm_h())
         push!(history, h)
-        if show_trace
-            println(Base.structdiff(h, (; refine = 0)))
-            refine === nothing || for r in refine
-                println("  refine $(r.band): $(r.nsel) stars ($(r.n_reserve) reserved, $(r.n_rejected) rejected), iterations $(r.iters), ",
-                        "chi2/dof fit $(round(r.chi2_fit, sigdigits = 3)) reserve $(round(r.chi2_reserve, sigdigits = 3)), ",
-                        "build $(round(r.t_build, digits = 3)) s, solve $(round(r.t_solve, digits = 3)) s")
-            end
-        end
+        show_trace && _trace_pass(h)
         # everything pruned: as an empty detection, the next pass would repeat this one
         if isempty(born)
             converged = true
@@ -673,6 +675,8 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         !o.detect && o.psf_refine !== nothing && o.psf_refine.step_tol !== nothing && pass == o.max_iter &&
             @warn "psf_refine's step_tol = $(o.psf_refine.step_tol) was not met in max_iter = $(o.max_iter) passes without detection"
     end
+    show_trace && @info "  " * (converged ? "converged after $pass_run pass$(pass_run == 1 ? "" : "es")" : "stopped at max_iter = $(o.max_iter) passes, not converged") *
+                        "; the final fit follows"
     t_final = @elapsed begin
         cat, prods, ok, why, bkgcov, forced, t_statistics = _terminal_and_finalize(st, θh, born, λ, pass_run + 1, o, products, coadd_options,
                                                                                    product_eltype, request; irow = warm ? irow : nothing,
@@ -687,9 +691,23 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     foreach(KA.unsafe_free!, (sc.data, sc.weight, st.bkg, st.rms, st.tmp, st.bmask, st.det_data, st.det_iv, st.work.model, st.work.resid,
                               st.work.mask, bk.P, bk.c, bk.cχ, bk.rng))
     psf_stars = psf_stars === nothing ? nothing : StructArray(merge((; row = psf_stars.col), Base.structdiff(psf_stars, (; col = 0))))
+    show_trace && @info "  final fit and statistics $(_seconds(t_final)) s: $(length(cat)) sources"
     maps = [_shift(m, im.origin) for (m, im) in zip(sc.maps, images)]      # in the parents' pixels
     return (; catalog = cat, bands = sc.bands, history, converged, products = prods, psfs = st.psfs, psf_stars, maps, background_covariance = bkgcov,
             forced, initial_dropped, t_setup, t_final, t_statistics)
+end
+
+# `show_trace`'s table: one row per pass, and with PSF refinement one line per PSF group, each a logged message.
+_seconds(t) = round(t; digits = 1)
+const _TRACE_HEADER = "  pass    peaks      new   pruned   catalog   growth  seconds"
+_trace_row(cols...) = @info "  " * join(lpad.((cols[1:6]..., _seconds(cols[7])), (4, 8, 8, 8, 9, 8, 8)), " ")
+function _trace_pass(h)
+    growth = h.n_catalog > 0 ? "$(round(100 * h.n_new_surviving / h.n_catalog; digits = 1))%" : "-"
+    _trace_row(h.pass, h.n_peaks, h.n_new, h.n_pruned_snr + h.n_pruned_close, h.n_catalog, growth, h.t_bkg + h.t_det + h.t_fit + h.t_refine)
+    h.refine === nothing && return
+    for r in h.refine
+        @info "        PSF $(r.band): $(r.nsel) stars ($(r.n_reserve) reserved, $(r.n_rejected) rejected), χ²/dof fit $(round(r.chi2_fit; sigdigits = 3)), reserved $(round(r.chi2_reserve; sigdigits = 3))"
+    end
 end
 
 # The `coadd_options` `fit_joint_multipass` passes to `coadd`, with the types a plan file reads them as.

@@ -86,6 +86,22 @@ record states the threads it ran with. BLAS (the linear algebra library) runs on
 over their own work with Julia's threads, and BLAS's own threads would compete with them for the cores (fitting
 images in parallel measured 31% faster with BLAS on one thread).
 
+### [Messages](@id cli_messages)
+
+A stage's results are its file outputs. The progress updates it prints while it runs go through Julia's logging to
+the terminal's diagnostic stream, *stderr*. `check` and `backends` print
+their reports to *stdout*, so `crowdphot check config.toml > report.txt` saves the report alone. Redirecting stdout
+therefore captures none of a stage's progress update messages; to keep them in a file, redirect stderr too:
+
+```bash
+crowdphot photometry image config.toml > run.log 2>&1    # both streams in run.log
+crowdphot photometry image config.toml 2> run.log        # the messages alone
+```
+
+`2>&1` sends stderr wherever stdout goes at that point, so it must come after `> run.log`. On a SLURM cluster, a
+job's log (`--output`) holds both streams by default; only `--error` gives stderr a log of its own. Either way, each
+unit's record keeps the warnings it gave.
+
 ## Configuration
 
 One configuration file holds every option of a run. Each command reads the tables it uses; no stage needs a runner

@@ -827,6 +827,8 @@ end
     o = JointLoopOptions(max_iter = 1, background = (; bkg_estimator = CrowdPhot.Background.BiweightLocationBackground()))
     @test_logs (:info, r"falls back to the host Background2D: bkg_estimator") fit_joint_multipass(imgs, s.frame; options = o)
     @test_logs fit_joint_multipass(imgs, s.frame; options = JointLoopOptions(max_iter = 1, device_background = false))
+    # show_trace logs the run (through the logger, not stdout): the setup, the table's header and a row per pass, how it ended
+    @test_logs (:info, r"^  setup .* s: \d+ images?, bands") (:info, r"^  pass +peaks +new") (:info, r"^ +1 +\d+") (:info, r"after 1 pass|max_iter = 1") (:info, r"final fit and statistics") match_mode = :any fit_joint_multipass(imgs, s.frame; options = JointLoopOptions(max_iter = 1, device_background = false), show_trace = true)
     # single-image keywords the joint loop does not support, and typos, throw when the options are made
     for kw in ((; bkg_coarse_passes = 1), (; bkg_rms_box_size = 40), (; bkg_box = 30))
         @test_throws "unsupported background keyword(s) $(only(keys(kw)))" JointLoopOptions(background = kw)
@@ -878,6 +880,8 @@ end
     R = fit_joint_multipass(blank, s.frame; options = JointLoopOptions(max_iter = 5), products = (:residual,))
     @test isempty(R.catalog) && R.converged && length(R.history) == 1 && R.history[1].n_new == 0
     @test all(r -> all(isfinite, r), R.products.residual)
+    # its trace has the one pass's row, with no sources
+    @test_logs (:info, r"^  pass +peaks") (:info, r"^ +1 +\d+ +0 +0 +0 +- +") (:info, r"converged after 1 pass;") match_mode = :any fit_joint_multipass(blank, s.frame; options = JointLoopOptions(max_iter = 5), show_trace = true)
 end
 
 @testset "fit_joint_multipass products" begin

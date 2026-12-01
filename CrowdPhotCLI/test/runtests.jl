@@ -830,6 +830,8 @@ end
     stage = CrowdPhotCLI.STAGES["photometry image"]
     code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
     @test code == 0 || (println(text); false)
+    # the fit's table of passes through the logger, between the stage's own lines
+    @test occursin("(1 of 1)", text) && occursin(r"pass +peaks +new", text) && occursin("PSF F146:", text) && occursin(r"wrote \d+ sources", text)
     out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
     @test sort(readdir(out)) == ["catalog.parquet", "history.parquet", "psf.fits", "record.toml"]
     # CRDS was asked with the file's metadata and its own context

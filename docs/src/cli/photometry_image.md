@@ -35,6 +35,47 @@ The fitted pixel positions do not depend on the astrometry: it changes only the 
 refit follows it. The file's WCS is never rewritten; the correction is written as data (`astrometry.toml`), and
 applied to the catalog's sky positions and their errors ([below](@ref cli_photometry_image_catalog)).
 
+## What it prints
+
+For each image, the stage reports its loading, then the fit's own table of passes as each pass ends (the same as
+`fit_joint_multipass`'s `show_trace` in Julia), then the writing of its outputs. These messages go to stderr
+([Messages](@ref cli_messages)).
+
+With PSF refinement, each pass's row is followed by a line per PSF group: its stars
+(at most `max_stars`, of which the reserved ones only check the PSF) and the χ²/dof of the fitted and of the reserved
+stars. Each is the median over the stars of their χ² per degree of freedom. The fitted stars' value usually falls as
+refinement proceeds, but it is not independent evidence: those stars constrain the PSF, and the value can stall or
+rise slightly between passes (pass 9 below), since each pass refines a regularized, robust objective on a catalog and a
+background that change. The reserved stars never constrain the PSF, so their χ²/dof measures its goodness-of-fit
+out of sample: if it falls over the passes, it says the refined PSF fits stars it was not fitted to better,
+and when it levels off, the refinement has converged. A value above 1 at
+convergence says the residuals exceed what the pixel errors allow: PSF model error, unmodeled neighbors (common in
+crowded fields), or pixel errors that are too small.
+
+```
+[ Info: photometry image image_b (2 of 18)
+[ Info:   loaded in 16.0 s: F213, 4088 x 4088 px; ePSF roman_wfi_epsf_0412.asdf (CRDS context roman_0093.pmap), 9 nodes
+[ Info:   setup 16.9 s: 1 image, bands F213, frame 4083 x 4250 px
+[ Info:   pass    peaks      new   pruned   catalog   growth  seconds
+[ Info:      1   155793   152893     1270    151623   100.0%     11.2
+[ Info:         PSF F213: 100000 stars (15065 reserved, 107 rejected), χ²/dof fit 3.42, reserved 4.56
+[ Info:      2   109340    56774      539    207858    27.1%      0.5
+[ Info:         PSF F213: 100000 stars (15049 reserved, 108 rejected), χ²/dof fit 2.48, reserved 2.51
+  ...
+[ Info:      8    25361     3644      589    320905     1.1%      0.6
+[ Info:         PSF F213: 100000 stars (14984 reserved, 96 rejected), χ²/dof fit 1.76, reserved 1.79
+[ Info:      9    24747     2918      542    323281     0.9%      0.5
+[ Info:         PSF F213: 100000 stars (14948 reserved, 107 rejected), χ²/dof fit 1.77, reserved 1.75
+[ Info:   converged after 9 passes; the final fit follows
+[ Info:   final fit and statistics 4.2 s: 323157 sources
+[ Info:   wrote 323157 sources in 5.2 s
+[ Info: photometry image: 1 finished
+```
+
+`growth` is the pass's new sources that survived pruning as a fraction of the catalog; from the third pass, the
+passes stop once it is at most `min_growth`. A first run on a machine also compiles CrowdPhot's code for the fit, which
+the loading and setup times include.
+
 ## [Running in parallel](@id cli_photometry_image_parallel)
 
 Each image is fitted alone, so the images can be fitted at the same time, in separate processes. A process pays a fixed
@@ -115,8 +156,9 @@ started by the script without it would not receive that signal. Each task then f
 or run out of time, submitting the same script again fits only the images left.
 
 SLURM writes each task's output to a log, by default `slurm-<array number>_<task number>.out` in the folder the job was
-submitted from, or where `--output` says (as in the script above, which also names the logs after the job). These
-logs are SLURM's: each submission writes new ones, and CrowdPhot never reads them, since each image's record keeps its
+submitted from, or where `--output` says (as in the script above, which also names the logs after the job). A log
+holds both what a task writes to stdout and its messages on stderr ([Messages](@ref cli_messages)), unless `--error`
+names a separate log for stderr. These logs are SLURM's: each submission writes new ones, and CrowdPhot never reads them, since each image's record keeps its
 warnings and a failed image's `<image>.failed` file its error, so they can be deleted at any time. SLURM does not create the
 folder `--output` names, so it must exist before the job is submitted. A cluster's own documentation gives
 its partitions, GPU types and limits, which set the values above; `--partition` chooses where the tasks run.
