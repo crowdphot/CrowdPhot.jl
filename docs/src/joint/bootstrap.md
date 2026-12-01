@@ -86,8 +86,15 @@ older STPSF is therefore a poor reference for spatial variation.
 A star's pixel phase φ is the offset of its position from the nearest pixel center, between −0.5 and 0.5 px.
 Because the stars that build an ePSF are measured with that same ePSF, the ePSF's sub-pixel structure and the stars'
 positions can trade off against each other. A build can then converge to an ePSF that places stars with an error
-b(φ) that depends on their phase, the pixel-phase bias of [Anderson2000](@citet). An independent reference frame, in
-which the stars' positions are known before the ePSF is built, removes the trade-off.
+b(φ) that depends on their phase, the pixel-phase bias of [Anderson2000](@citet).
+
+With one image the trade-off is nearly exact. Move every star by an amount b(φ) that depends only on its pixel phase,
+and shift the ePSF's samples at each sub-pixel phase by the same amount. In one image, each star is seen at only its own
+phase, so the predicted pixels barely change. In a simulated test, shifts of up to 30 mpx raised the χ² of the fit by
+about 54,000 with the true PSF, but only by about 3,900 with the shifted ePSF, and a fitted ePSF would close more of the
+gap. One image's pixels therefore cannot determine the bias. It has to come from a constraint outside them, such as a
+smoothness prior on the ePSF, positions known before the ePSF is built, or dithers that show each star at several
+phases.
 
 To measure b(φ), we fitted the stars of a simulated image with each ePSF held fixed and binned their position errors
 by true phase, after removing each image's mean offset and gradient. The first harmonic of the bias,
@@ -101,11 +108,14 @@ b(φ) ≈ A sin 2πφ + B cos 2πφ, summarizes it. With one image and about 480
 | the 2 x 2 build   | 0.7 mpx                           | 4.7 mpx          |
 
 The median ePSF is strongly biased: it is stacked from samples placed on the nearest cell of its grid, and each
-star's centroid is refit against it independently. The refinement removes that bias without any reference frame. It
-evaluates the ePSF at each pixel's exact phase, with an interpolant that spans neighboring phases, fits all stars
-together, and penalizes structure beyond the optics' cutoff (with `band_limit`), which is what an inconsistent set of
-phases looks like. These simulations favor the builder, though: the true PSF is a CRDS table close to what the ePSF
-can represent, and they include no intrapixel sensitivity variations.
+star's centroid is refit against it independently. The refinement removes that bias without any reference frame,
+through its band prior (`band_limit`). Shifting the sub-pixel phases against each other puts power at spatial
+frequencies beyond the optics' cutoff, which the true PSF does not have and the prior penalizes. These builds used
+the band prior. Without it, the same single-image builds had a bias of 20–30 mpx and four to seven times the position
+scatter. [`bootstrap_psf`](@ref) applies no band prior by default (`band_limit = nothing`), so pass `band_limit`
+whenever positions matter; for Roman, [`CrowdPhot.Roman.band_limit`](@ref) gives it, and the command-line pipeline
+sets it. These simulations favor the builder, though: the true PSF is a CRDS table close to what the ePSF can
+represent, and they include no intrapixel sensitivity variations.
 
 A histogram of the fitted phases, which should be flat for stars at random positions, is a weak test. The bias makes
 the density proportional to 1/(1 + b′(φ)), so a bias that varies with phase shows, but a constant offset and position
@@ -147,5 +157,5 @@ calibration with it.
 
 For a gridded build, the first moment over the stamp is sensitive to asymmetric wings, so the nodes' cores can sit at
 slightly different places. On the real images above, the nodes' centers differed by up to 0.1 px in one axis, against
-0.015 px for the CRDS grid's nodes, measured with a core-based definition: the point at which a star at pixel phase
-0.5 puts equal flux in its two nearest pixels. Positions measured with such a build carry that spatial pattern.
+0.015 px for the CRDS grid's nodes, measured with a core-based definition: the center is the point for which a star on
+the edge between two neighboring pixels, halfway between their centers, puts equal flux in each of them. Positions measured with such a build carry that spatial pattern.

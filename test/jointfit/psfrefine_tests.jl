@@ -55,7 +55,8 @@ end
 end
 
 @testset "PSF refinement operator, oversampling $os, $(length(ref.psfs)) nodes, gauge $gauge" for (os, ref, gauge, origin) in
-        [[(os, gridded(2.2; os), :moment, (0, 0)) for os in (2, 3, 4, 5)]; [(4, gridded9(2.2), :phase_sums, (7, 4))]]
+        [[(os, gridded(2.2; os), :moment, (0, 0)) for os in (2, 3, 4, 5)]; [(4, gridded9(2.2), :phase_sums, (7, 4))];
+         [(os, gridded9(2.2; os), :equal_split, (7, 4)) for os in (2, 4)]]
     f = refine_field(; ref, origin)
     s = refine_state(f; o = PSFRefineOptions(; window = 3, gauge))
     g, p, buf, sc = s.g, s.p, s.buf, s.sc
@@ -84,15 +85,19 @@ end
     mp = zeros(length(sc.data)); mm = zeros(length(sc.data))
     J.render!(mp, sc, f.θ .+ h .* δ, fp); J.render!(mm, sc, f.θ .- h .* δ, fp)
     @test J._rf_J!(zeros(p.nr), nothing, y, p, g, buf, be) ≈ (mp[rows] .- mm[rows]) ./ 2h rtol = 1e-7
-    # the gauge projection leaves no sum (and with :moment, no first moment) on any phase sub-lattice
+    # the gauge projection leaves no sum on any phase sub-lattice; with :moment, no first moment; with :equal_split, no
+    # difference between the samples half a native pixel either side of the origin, on its row and on its column
     o0 = round(Int, (size(g.hpsf.psfs[1].data, 1) + 1) / 2)
+    at(v, n, i, j) = v[(n - 1) * g.nw^2 + (j - g.c0) * g.nw + (i - g.r0) + 1]           # table position (i, j)
     function gauge_ok(v; tol = 1e-9)
+        h = os ÷ 2
         all(Iterators.product(1:g.N, 0:(os - 1), 0:(os - 1))) do (n, a, b)
             idx = [(r, c) for r in 1:g.nw, c in 1:g.nw if mod(g.r0 + r - 1 - o0, os) == a && mod(g.c0 + c - 1 - o0, os) == b]
             vals = [v[(n - 1) * g.nw^2 + (c - 1) * g.nw + r] for (r, c) in idx]
-            abs(sum(vals)) < tol && (gauge === :phase_sums || abs(sum(vals .* [g.c0 + c - 1 - o0 for (r, c) in idx])) < tol &&
+            abs(sum(vals)) < tol && (gauge in (:phase_sums, :equal_split) || abs(sum(vals .* [g.c0 + c - 1 - o0 for (r, c) in idx])) < tol &&
                 abs(sum(vals .* [g.r0 + r - 1 - o0 for (r, c) in idx])) < tol)
-        end
+        end && (gauge !== :equal_split || all(n -> abs(at(v, n, o0, o0 - h) - at(v, n, o0, o0 + h)) < tol &&
+                                                  abs(at(v, n, o0 - h, o0) - at(v, n, o0 + h, o0)) < tol, 1:g.N))
     end
     v = randn(rng, np)
     J.launch!(J.rf_proj_kernel!, be, g.N * g.sy * g.sx, v, g.gq, g.ra, g.ca, g.nw, g.sy, g.sx)
@@ -137,7 +142,7 @@ end
             abs(sum(val(r, c) * (at(r + 1, c) - at(r - 1, c)) for (r, c) in idx)) < 1e-9
     end
     @test !(Array(g.gq) ≈ Array(refine_state(f).g.gq))
-    @test_throws "gauge must be :moment, :derivative or :phase_sums" J._check_refine_options(PSFRefineOptions(gauge = :centroid))
+    @test_throws "gauge must be :moment, :derivative, :phase_sums or :equal_split" J._check_refine_options(PSFRefineOptions(gauge = :centroid))
 end
 
 @testset "PSF star selection" begin
@@ -194,6 +199,21 @@ end
         @test all(abs(sum(x[r, c] for r in 1:g9.nw, c in 1:g9.nw if mod(g9.r0 + r - 1 - o0, 4) == a && mod(g9.c0 + c - 1 - o0, 4) == b)) < 1e-10
                   for a in 0:3, b in 0:3)
     end
+    # :equal_split on the same nodes: CG converges, the correction still moves each node toward the truth, and every
+    # node keeps the reference's differences half a native pixel (2 samples) either side of the origin
+    # (at this tolerance it takes ~350 iterations to :phase_sums's ~290: the bootstrap's default of 1000 covers both)
+    oe = PSFRefineOptions(window = 3, gauge = :equal_split, cg_iterations = 1000, cg_tol = 1e-8)
+    se = refine_state(refine_field(; ref = ref9, truth = truth9, origin = (7, 4)); o = oe)
+    sole = J._refine_solve(se.p, se.g, oe, se.sc.backend, Float64)
+    @test sole.cg_converged && all(<(1000), sole.iters)
+    for n in 1:g9.N
+        x = reshape(sole.x[(n - 1) * g9.nw^2 + 1:n * g9.nw^2], g9.nw, g9.nw)
+        @test sum(abs2, D9(ref9, n) .+ x .- D9(truth9, n)) < 0.5 * sum(abs2, D9(ref9, n) .- D9(truth9, n))
+        r, c = o0 - g9.r0 + 1, o0 - g9.c0 + 1
+        @test abs(x[r, c - 2] - x[r, c + 2]) < 1e-10 && abs(x[r - 2, c] - x[r + 2, c]) < 1e-10
+    end
+    # it needs an even oversampling
+    @test_throws "gauge = :equal_split needs an even oversampling" refine_state(refine_field(; ref = gridded(2.2; os = 3)); o = PSFRefineOptions(window = 3, gauge = :equal_split))
 end
 
 @testset "star blocks in Float32" begin

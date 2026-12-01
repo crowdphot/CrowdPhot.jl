@@ -149,7 +149,11 @@ $|\text{sample}| >$ `sample_clip` are rejected as likely pixel defects.
 **2b. Robust combination:** [`robust_combine_grid_cells`](@ref) applies a
 sigma-clipped median — the median is computed, then samples beyond
 `sigma_clip` × 1.4826 × MAD are rejected and the surviving median is kept.
-Cells with no samples are left as `NaN`.
+Cells with no samples are left as `NaN`. With `stack = :local_linear`, each cell instead fits a value and a slope in
+each direction to its samples by their offsets from the cell's center, with the same clipping, and takes the value at
+the center. A sample is up to half a cell from the center it is assigned to, and on a steep core the median inherits
+the slope times the offsets' imbalance. The fit removes that to first order. On simulated Roman images it halved the
+median ePSF's error in the core and cut the scatter of the positions measured with it by about three.
 
 ```@docs
 stack_epsf_grid
@@ -175,9 +179,17 @@ one's ePSF, was fragile in our tests. With the quartic smoothing applied at ever
 response is negative at high diagonal frequencies, so repeating it amplifies those modes). With photon noise its updates
 accumulated noise, and with the stars refit at each iteration they drifted along the degeneracy between a sub-pixel
 phase's center and the stars' positions. It did better only with noiseless stars held at their true positions. The
-direct stack rebuilds from the data at each iteration and carries no such memory. In the PSF bootstrap
-([`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf)), the refinement that follows the median build evaluates the
-ePSF at each pixel's exact offset and so removes the nearest-cell shift; `fit_psf` used alone keeps it.
+direct stack rebuilds from the data at each iteration and carries no such memory.
+
+**Polish:** `polish = n` corrects the final stack once by `n` passes of residuals measured at each pixel's exact offset
+with the stars held ([`polish_epsf_grid`](@ref)). It
+removes the nearest-cell error that the direct stack keeps, without the fragility of iterating a residual stack. Use
+`polish = 9` with `stack = :local_linear` when the median ePSF itself matters, such as a reference for a refinement:
+on simulated and real Roman images this gave the most accurate median ePSFs we tested.
+
+```@docs
+polish_epsf_grid
+```
 
 **2c. Hole filling:** [`fill_grid_holes!`](@ref) repairs `NaN` cells in
 three stages: (i) interior holes with finite support on both sides along both
@@ -203,10 +215,14 @@ effectively a no-op.
 the fixed 5×5 quartic kernel of [Anderson2000](@citet) (their Eq. 8).
 This step is identical to the classical method when `smooth=true`.
 
-**2e. Recentering:** [`recenter_grid_to_origin!`](@ref) estimates the
-grid's mass-weighted centroid and shifts the grid back to the nominal
-origin via bicubic interpolation. Shifts larger than 2 oversampling pixels
-are ignored as likely stack failures.
+**2e. Recentering:** [`recenter_grid_to_origin!`](@ref) finds the grid's
+center and shifts the grid so that it sits at the nominal origin, by bicubic
+interpolation. By default (`recenter = :centroid`) the center is the grid's
+mass-weighted centroid, wings included; with `recenter = :equal_split` it is
+defined so that a star on the edge between two neighboring pixels, halfway
+between their centers, puts equal flux in each of them, along each axis, which
+depends only on the core.
+Shifts larger than 2 oversampling pixels are ignored as likely stack failures.
 
 ```@docs
 smooth_grid_quartic!
@@ -227,7 +243,9 @@ agree modulo the oversampling) to sum to one, so the grid sums to
 $\mathrm{os}_x \cdot \mathrm{os}_y$, the convention [`evaluate`](@ref) uses for [`ImagePSF`](@ref). A star at any
 sub-pixel position puts its whole flux on the detector's pixels, so every phase bank of an ePSF has the same sum (the
 pixel response's transform vanishes at every nonzero integer frequency); normalizing only the total would leave the
-banks' stacking noise as a flux that depends on a star's sub-pixel position.
+banks' stacking noise as a flux that depends on a star's sub-pixel position. This holds for the whole PSF. Within a
+stamp, the banks differ by the light each loses beyond the stamp's edge, by about 0.9% within 6 px and 0.4% within 12 px
+for a Roman F146 PSF, so the normalization makes an error of that size in exchange for removing the stacking noise.
 
 ```@docs
 normalize_grid_to_oversampling_area!

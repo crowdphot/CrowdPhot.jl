@@ -3,7 +3,7 @@ using CrowdPhot: simulate_image
 using CrowdPhot.PSF: _as_oversampling, background, bicubic_interpolate, centroid, CircularGaussianPRF, evaluate, evaluate_fg, extent, integral, fill_grid_holes!, TukeyLoss, ImagePSF, fit_star, fit_psf
 import ConstructionBase
 using StableRNGs: StableRNG
-using Statistics: mean, median
+using Statistics: mean, median, std
 using Test
 
 """
@@ -228,6 +228,40 @@ end
     )
     @test count(inds_result.used) == 70
     @test sum(psf_from_inds.data) ≈ 4.0
+end
+
+@testset "recentering: equal split and centroid" begin
+    # a core off the origin and a blob in the wing on one side: the equal-split center follows the core, the centroid
+    # the blob too. At oversampling 4, half a native pixel either side of the origin is 2 samples, so after an
+    # equal-split recentering the samples there are equal on the central row and column
+    n = 41; o = 21; os = (4, 4)
+    g(i, j, y0, x0, s, a) = a * exp(-((i - y0)^2 + (j - x0)^2) / (2s^2))
+    data = [g(i, j, o + 0.6, o - 0.4, 3.0, 1.0) + g(i, j, o + 9, o + 9, 2.0, 0.08) for i in 1:n, j in 1:n]
+    pk = maximum(data)
+    es = CrowdPhot.PSF.recenter_grid_to_origin!(copy(data), (y = o, x = o), os; method = :equal_split)
+    @test abs(es[o, o - 2] - es[o, o + 2]) < 1e-6 * pk && abs(es[o - 2, o] - es[o + 2, o]) < 1e-6 * pk
+    ce = CrowdPhot.PSF.recenter_grid_to_origin!(copy(data), (y = o, x = o), os; method = :centroid)
+    @test abs(ce[o, o - 2] - ce[o, o + 2]) > 1e-3 * pk
+    @test_throws "`recenter` must be :equal_split, :centroid" fit_psf(ImagePSF, zeros(32, 32), [16.0], [16.0]; psf_rad = 5.0, oversampling = 2, recenter = :peak)
+end
+
+@testset "ePSF builder: local-linear stack and polish" begin
+    # the recovery test's scene, with photon noise: the local-linear stack and the polish both reduce the median's
+    # error against the truth, in the grid and in the positions measured with it (by 1.5-4 times here). At oversampling
+    # 2, 90 stars give a cell about 22 samples; the local-linear fit needs 8 (at oversampling 4 these 90 would not)
+    rng = StableRNG(7)
+    truth_model = CircularGaussianPRF(y = 0, x = 0, fwhm = 1.8, flux = 1, bkg = 0)
+    image, sources = simulate_image((160, 160), truth_model, 90; background = 20.0, noise = :poisson_gaussian, flux = (2e4, 2e5), min_separation = 12, border = 8, model_radius = 6, rng)
+    y0 = sources.y .+ 0.3 .* randn(rng, length(sources.y)); x0 = sources.x .+ 0.3 .* randn(rng, length(sources.x))
+    build(; kw...) = fit_psf(ImagePSF, image .- 20, y0, x0; psf_rad = 5.0, oversampling = 2, local_bkg = false, recenter = :centroid, anchor_centroids = false, kw...)
+    function errs(psf, res)
+        u = res.used; dy = res.y[u] .- sources.y[u]; dx = res.x[u] .- sources.x[u]
+        return (; grid = mean(abs.(psf.data .- _truth_grid(truth_model, psf))), pos = (std(dy) + std(dx)) / 2)
+    end
+    e0 = errs(build()...); e1 = errs(build(; stack = :local_linear)...); e2 = errs(build(; stack = :local_linear, polish = 9)...)
+    @test e1.grid < e0.grid && e1.pos < e0.pos
+    @test e2.grid < e0.grid && e2.pos < e1.pos
+    @test_throws "`stack` must be :nearest or :local_linear" build(; stack = :mean)
 end
 
 @testset "Empirical ImagePSF with defective stars" begin

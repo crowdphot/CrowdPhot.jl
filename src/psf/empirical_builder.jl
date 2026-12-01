@@ -87,7 +87,8 @@ struct BuilderState{T}
     sigma_clip::T
     sample_clip::T
     smooth::Bool
-    recenter::Bool
+    recenter::Symbol          # :equal_split, :centroid or :none
+    stack::Symbol             # :nearest or :local_linear
     clip_negative::Bool
     anchor_centroids::Bool
     fill_value::T
@@ -95,10 +96,14 @@ end
 
 function BuilderState(
         oversampling, psf_radius, stars;
-        sigma_clip, sample_clip, smooth, recenter, clip_negative, anchor_centroids, fill_value
+        sigma_clip, sample_clip, smooth, recenter, clip_negative, anchor_centroids, fill_value, stack = :nearest
     )
     T = typeof(stars[1].x)
     os = _as_oversampling(oversampling)
+    stack in (:nearest, :local_linear) || throw(ArgumentError("`stack` must be :nearest or :local_linear, got $(repr(stack))"))
+    recenter = recenter === true ? :centroid : recenter === false ? :none : recenter
+    recenter in (:equal_split, :centroid, :none) ||
+        throw(ArgumentError("`recenter` must be :equal_split, :centroid, true (:centroid) or false, got $(repr(recenter))"))
     # Choose an odd supersampled PSF grid with a central origin.
     radius = if isnothing(psf_radius)
         maximum(stars) do star
@@ -116,7 +121,7 @@ function BuilderState(
     origin = (y = T((shape[1] + 1) / 2), x = T((shape[2] + 1) / 2))
     return BuilderState{T}(
         shape, origin, os,
-        T(sigma_clip), T(sample_clip), smooth, recenter,
+        T(sigma_clip), T(sample_clip), smooth, recenter, stack,
         clip_negative, anchor_centroids, T(fill_value)
     )
 end
@@ -494,14 +499,17 @@ end
 # ==============================================================================
 
 """
-    project_star_pixels_to_grid(image, stars, state, badmask) -> Vector{Vector{T}}
+    project_star_pixels_to_grid(image, stars, state, badmask) -> cells
 
-Project each valid, normalized stellar pixel onto the oversampled ePSF grid,
-returning per-cell sample lists.
+Project each valid, normalized stellar pixel onto the oversampled ePSF grid (each sample to its nearest cell),
+returning per-cell sample lists: `cells.v[k]` holds the samples of cell `k`, and for `state.stack = :local_linear`,
+`cells.dy[k]` and `cells.dx[k]` hold each sample's offset from the cell's center (in cells, within ±1/2).
 """
 function project_star_pixels_to_grid(image, stars, state::BuilderState{T}, badmask) where {T}
     ny, nx = state.shape
-    cells = [T[] for _ in 1:(nx * ny)]
+    v_ = [T[] for _ in 1:(nx * ny)]
+    offs = state.stack === :local_linear
+    dy_ = offs ? [T[] for _ in 1:(nx * ny)] : nothing; dx_ = offs ? [T[] for _ in 1:(nx * ny)] : nothing
     sx, sy = state.oversampling
     ox, oy = state.origin.x, state.origin.y
     for star in stars
@@ -511,35 +519,70 @@ function project_star_pixels_to_grid(image, stars, state::BuilderState{T}, badma
             isnothing(badmask) || !badmask[idx] || continue
             v = image[idx]
             isfinite(v) || continue
-            gx = _round_half_away(T(ox) + T(sx) * (T(idx[2]) - star.x))
-            gy = _round_half_away(T(oy) + T(sy) * (T(idx[1]) - star.y))
+            ux = T(ox) + T(sx) * (T(idx[2]) - star.x); uy = T(oy) + T(sy) * (T(idx[1]) - star.y)
+            gx = _round_half_away(ux)
+            gy = _round_half_away(uy)
             1 ≤ gx ≤ nx && 1 ≤ gy ≤ ny || continue
             sample = T(v - star.bkg) / star.flux
             if abs(sample) > state.sample_clip
                 continue
             end
-            push!(cells[gy + (gx - 1) * ny], sample)
+            k = gy + (gx - 1) * ny
+            push!(v_[k], sample)
+            offs && (push!(dy_[k], uy - gy); push!(dx_[k], ux - gx))
         end
     end
-    return cells
+    return (; v = v_, dy = dy_, dx = dx_)
 end
 
 """
     robust_combine_grid_cells(cells, state) -> AbstractMatrix
 
-Apply sigma-clipped median combination to each ePSF cell, returning a grid
-with NaN markers for unfilled cells.
+Combine each ePSF cell's samples, returning a grid with NaN markers for unfilled cells. With `state.stack =
+:nearest`, the cell is the samples' sigma-clipped median. With `:local_linear`, it is a sigma-clipped least-squares
+fit of the samples against their offsets within the cell (a value plus a slope in y and x), evaluated at the cell's
+center. Each sample sits up to half a cell from the center, which on a steep core shifts a median by the slope times
+the offsets' imbalance, and the fit removes that to first order. It falls back to the median with too few samples, or
+with offsets too bunched to give a slope.
 """
 function robust_combine_grid_cells(cells, state::BuilderState{T}) where {T}
     ny, nx = state.shape
     data = fill(T(NaN), ny, nx)
     Threads.@threads for gx in 1:nx                         # independent cells
         for gy in 1:ny
-            vals = cells[gy + (gx - 1) * ny]
-            isempty(vals) || (data[gy, gx] = _robust_location(vals, state.sigma_clip))
+            k = gy + (gx - 1) * ny; vals = cells.v[k]
+            isempty(vals) && continue
+            data[gy, gx] = state.stack === :local_linear ? _robust_local_linear(vals, cells.dy[k], cells.dx[k], state.sigma_clip) :
+                                                           _robust_location(vals, state.sigma_clip)
         end
     end
     return data
+end
+
+# The value at a cell's center of a sigma-clipped linear fit of its samples `v` against their offsets (dy, dx): clipped
+# first about the median (as _robust_location), then about the fit, up to three times
+function _robust_local_linear(v::Vector{T}, dy::Vector{T}, dx::Vector{T}, sigma_clip) where {T}
+    n = length(v)
+    n < 8 && return _robust_location(v, sigma_clip)
+    med = median(v); σ = T(1.4826) * median(abs.(v .- med))
+    keep = (isnothing(sigma_clip) || !(isfinite(σ) && σ > eps(T))) ? trues(n) : abs.(v .- med) .<= T(sigma_clip) * σ
+    a = med
+    for _ in 1:3
+        m = count(keep); m < 8 && return _robust_location(v, sigma_clip)
+        X = hcat(ones(T, m), dy[keep], dx[keep])
+        A = X' * X
+        # the offsets must spread in both directions to give slopes (a near-singular design: the median instead)
+        LinearAlgebra.eigmin(LinearAlgebra.Symmetric(A)) > T(1e-3) * m || return _robust_location(v, sigma_clip)
+        β = A \ (X' * v[keep]); a = β[1]
+        isnothing(sigma_clip) && break
+        r = v .- (β[1] .+ β[2] .* dy .+ β[3] .* dx)
+        s = T(1.4826) * median(abs.(r[keep]))
+        (isfinite(s) && s > eps(T)) || break
+        newkeep = abs.(r) .<= T(sigma_clip) * s
+        newkeep == keep && break
+        keep = newkeep
+    end
+    return a
 end
 
 """
@@ -565,27 +608,35 @@ function smooth_grid_quartic!(data::AbstractMatrix{T}) where {T}
 end
 
 """
-    recenter_grid_to_origin!(data, origin, oversampling)
+    recenter_grid_to_origin!(data, origin, oversampling; method = :equal_split)
 
-Return a bicubic-shifted copy of an empirical ePSF grid whose positive
-mass-weighted centroid is aligned with `origin`. Very small shifts are skipped,
-and shifts larger than two detector pixels in oversampled coordinates are
-ignored as likely failed stacks.
+Return a bicubic-shifted copy of an empirical ePSF grid whose center is moved to `origin`. With `method = :equal_split`
+the center is defined so that a star on the edge between two neighboring pixels, halfway between their centers, puts
+equal flux in each of them, along each axis: the ePSF's values half a pixel either side of the center, on its row and
+on its column, are equal. It depends
+only on the core, so the nodes of a spatially varying PSF are centered alike whatever their wings. With
+`method = :centroid` it is the positive mass-weighted centroid of the whole grid, wings included. Very small shifts
+are skipped, and shifts larger than two detector pixels in oversampled coordinates are ignored as likely failed stacks.
 """
-function recenter_grid_to_origin!(data, origin, oversampling)
+function recenter_grid_to_origin!(data, origin, oversampling; method::Symbol = :equal_split)
     T = eltype(data)
-    weights = max.(data, zero(T))
-    s = sum(weights)
-    s > eps(T) || return data
-    cx = zero(T)
-    cy = zero(T)
-    for j in axes(data, 2), i in axes(data, 1)
-        w = weights[i, j]
-        cx += T(j) * w
-        cy += T(i) * w
+    if method === :equal_split
+        cy, cx = _equal_split_center(data, T(origin.y), T(origin.x), oversampling)
+        isfinite(cy) && isfinite(cx) || return data
+    else
+        weights = max.(data, zero(T))
+        s = sum(weights)
+        s > eps(T) || return data
+        cx = zero(T)
+        cy = zero(T)
+        for j in axes(data, 2), i in axes(data, 1)
+            w = weights[i, j]
+            cx += T(j) * w
+            cy += T(i) * w
+        end
+        cx /= s
+        cy /= s
     end
-    cx /= s
-    cy /= s
     dx = cx - T(origin.x)
     dy = cy - T(origin.y)
     if abs(dx) < T(1.0e-6) && abs(dy) < T(1.0e-6)
@@ -600,6 +651,27 @@ function recenter_grid_to_origin!(data, origin, oversampling)
         out[i, j], _, _ = bicubic_interpolate(data, T(i) + dy, T(j) + dx; fill_value = zero(T))
     end
     return out
+end
+
+"""
+The equal-split center of a grid near `(oy, ox)` (array coordinates): the root of ψ(c_y, c_x - h_x) - ψ(c_y, c_x + h_x)
+in c_x and of ψ(c_y - h_y, c_x) - ψ(c_y + h_y, c_x) in c_y, with h half a native pixel in samples and ψ the grid's
+bicubic interpolant, by alternating Newton steps; NaN if it does not settle within a pixel.
+"""
+function _equal_split_center(data, oy::T, ox::T, oversampling) where {T}
+    hx = T(oversampling[1]) / 2; hy = T(oversampling[2]) / 2
+    cy, cx = oy, ox
+    for _ in 1:30
+        vl, _, dl = bicubic_interpolate(data, cy, cx - hx); vr, _, dr = bicubic_interpolate(data, cy, cx + hx)
+        dx = (dl - dr) == 0 ? zero(T) : -(vl - vr) / (dl - dr)
+        cx += clamp(dx, -hx, hx)
+        vb, db, _ = bicubic_interpolate(data, cy - hy, cx); va, da, _ = bicubic_interpolate(data, cy + hy, cx)
+        dy = (db - da) == 0 ? zero(T) : -(vb - va) / (db - da)
+        cy += clamp(dy, -hy, hy)
+        (abs(cx - ox) > 2hx || abs(cy - oy) > 2hy) && return T(NaN), T(NaN)
+        abs(dx) < T(1e-7) && abs(dy) < T(1e-7) && break
+    end
+    return cy, cx
 end
 
 """
@@ -647,9 +719,76 @@ function stack_epsf_grid(image, stars, state::BuilderState; badmask = nothing)
     elseif !(state.smooth === false || isnothing(state.smooth))
         throw(ArgumentError("`smooth` must be true, false, `:quartic`, or `nothing`"))
     end
-    state.recenter && (data = recenter_grid_to_origin!(data, state.origin, state.oversampling))
+    state.recenter === :none || (data = recenter_grid_to_origin!(data, state.origin, state.oversampling; method = state.recenter))
     normalize_grid_to_oversampling_area!(data, state.oversampling; clip_negative = state.clip_negative, state.origin)
     return data
+end
+
+"""
+    polish_epsf_grid(data, image, stars, state, passes; badmask=nothing) -> data
+
+Correct a stacked ePSF grid by a perturbation built in `passes` passes of residuals, with the stars' positions,
+fluxes, and backgrounds held fixed. Each pass evaluates every star
+pixel's residual against the grid plus the current perturbation at the pixel's exact offset, so only the residual, not
+the steep profile, is placed approximately. Each grid point then takes the clipped mean of the residuals of the pixels
+within half a pixel of it along each axis, one from each star, and the perturbation becomes the smoothed sum of the old
+one and that mean, zero beyond 5 px. Only the perturbation is smoothed, and nothing is renormalized between passes.
+The phase banks of a stamp-truncated PSF do not have equal sums, so renormalizing them each pass injects a pattern that
+repeats every pixel, which the half-pixel gather cannot see and so never corrects. The center and normalization are
+reset once at the end.
+"""
+function polish_epsf_grid(data::AbstractMatrix{T}, image, stars, state::BuilderState{T}, passes::Integer; badmask = nothing) where {T}
+    ny, nx = state.shape
+    sx, sy = state.oversampling
+    ox, oy = state.origin.x, state.origin.y
+    ref = data; q = zeros(T, ny, nx)
+    for _ in 1:passes
+        data = ref .+ q
+        r_ = [T[] for _ in 1:(nx * ny)]
+        for star in stars
+            star.used || continue
+            isfinite(star.flux) && star.flux > eps(T) || continue
+            for idx in star.pixels
+                isnothing(badmask) || !badmask[idx] || continue
+                v = image[idx]
+                isfinite(v) || continue
+                ux = T(ox) + T(sx) * (T(idx[2]) - star.x); uy = T(oy) + T(sy) * (T(idx[1]) - star.y)
+                m, _, _ = bicubic_interpolate(data, uy, ux; fill_value = zero(T))
+                r = T(v - star.bkg) / star.flux - m
+                # the grid points within half a pixel: sx (sy) of them along each axis, the pixel nearest each
+                for gx in (floor(Int, ux - T(sx) / 2) + 1):(floor(Int, ux + T(sx) / 2)), gy in (floor(Int, uy - T(sy) / 2) + 1):(floor(Int, uy + T(sy) / 2))
+                    1 ≤ gx ≤ nx && 1 ≤ gy ≤ ny || continue
+                    push!(r_[gy + (gx - 1) * ny], r)
+                end
+            end
+        end
+        Δ = zeros(T, ny, nx)
+        Threads.@threads for gx in 1:nx                     # independent cells
+            for gy in 1:ny
+                k = gy + (gx - 1) * ny
+                isempty(r_[k]) || (Δ[gy, gx] = _clipped_mean(r_[k], state.sigma_clip))
+            end
+        end
+        q = q .+ Δ
+        (state.smooth === true || state.smooth === :quartic) && (q = smooth_grid_quartic!(q))
+        # shortcut: a fixed 5 px suits Roman and HST pixels; scale it with the PSF if other instruments need it
+        for gx in 1:nx, gy in 1:ny
+            hypot((gy - T(oy)) / sy, (gx - T(ox)) / sx) > 5 && (q[gy, gx] = zero(T))
+        end
+    end
+    data = ref .+ q
+    state.recenter === :none || (data = recenter_grid_to_origin!(data, state.origin, state.oversampling; method = state.recenter))
+    normalize_grid_to_oversampling_area!(data, state.oversampling; clip_negative = state.clip_negative, state.origin)
+    return data
+end
+
+# The mean of `r` after clipping at `sigma_clip` times the MAD scale about the median
+function _clipped_mean(r::Vector{T}, sigma_clip) where {T}
+    (length(r) < 4 || isnothing(sigma_clip)) && return mean(r)
+    med = median(r); σ = T(1.4826) * median(abs.(r .- med))
+    (isfinite(σ) && σ > eps(T)) || return mean(r)
+    keep = abs.(r .- med) .<= T(sigma_clip) * σ
+    return mean(r[keep])
 end
 
 # ==============================================================================
@@ -825,6 +964,22 @@ The algorithm:
 4. Removes the median centroid drift to break the PSF/centroid degeneracy.
 5. Restacks the ePSF grid from the updated star parameters.
 6. Repeats 3–5 until centroid shifts fall below `centroid_tol`.
+
+`recenter` sets where the ePSF's center is, which is where the positions measured with it place a star
+([`recenter_grid_to_origin!`](@ref)). `:centroid`, the default, centers on the grid's center of light, wings included,
+as photutils' builder does. `:equal_split` centers on the core: a star on the edge between two neighboring pixels,
+halfway between their centers, puts equal flux in each of them, along each axis. `false` does not recenter (`true` is
+`:centroid`).
+
+`stack` sets how each cell combines its samples. `:nearest`, the default, takes their clipped median. `:local_linear`
+fits a value and a slope to them by their offsets within the cell, which removes most of the error of placing each
+sample at its cell's center ([`robust_combine_grid_cells`](@ref CrowdPhot.PSF.robust_combine_grid_cells)). The fit
+needs at least 8 samples in a cell, so about 8 stars for each sub-pixel phase (8 × 16 at oversampling 4); a cell with
+fewer takes the median.
+
+`polish = n` corrects the final stack by `n` passes of residuals with the stars held, after Anderson's PSF perturbation
+([`polish_epsf_grid`](@ref CrowdPhot.PSF.polish_epsf_grid)); 9 passes are typical, and 0, the default, skips it. In
+our tests on simulated and real Roman images, `stack = :local_linear` with `polish = 9` gave the most accurate ePSFs.
 """
 function build_epsf(
         image::AbstractMatrix,
@@ -837,7 +992,9 @@ function build_epsf(
         sigma_clip = 4.0,
         sample_clip = 2.0,
         smooth = true,
-        recenter::Bool = true,
+        recenter::Union{Bool, Symbol} = :centroid,
+        stack::Symbol = :nearest,
+        polish::Integer = 0,
         anchor_centroids::Bool = true,
         clip_negative::Bool = true,
         fill_value = 0,
@@ -855,7 +1012,7 @@ function build_epsf(
     state = BuilderState(
         oversampling, psf_radius, stars;
         sigma_clip, sample_clip, smooth, recenter,
-        clip_negative, anchor_centroids, fill_value
+        clip_negative, anchor_centroids, fill_value, stack
     )
 
     # Phase 1: Initial ePSF stack from current star estimates.
@@ -900,6 +1057,15 @@ function build_epsf(
             )
         end
         max_shift ≤ T(centroid_tol) && break
+    end
+    # Polish: refit the stars against the stack, correct it by a perturbation with the stars held, then refit the stars
+    # so the result's positions match the returned ePSF. One round: repeating it with refit stars diverged in tests (the
+    # stars and the perturbation trade along the per-phase degeneracy, and the noise in the perturbation accumulates).
+    if polish > 0
+        stars = fit_all_stars(stars, psf, image; badmask, reweight, star_max_iter, fit_bkg, show_trace, fit_rad, kwargs...)
+        data = polish_epsf_grid(data, image, stars, state, polish; badmask)
+        psf = ImagePSF(data; origin = state.origin, oversampling = state.oversampling, fill_value = state.fill_value)
+        stars = fit_all_stars(stars, psf, image; badmask, reweight, star_max_iter, fit_bkg, show_trace, fit_rad, kwargs...)
     end
     return psf, build_result(stars, psf, iterations)
 end

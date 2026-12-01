@@ -269,8 +269,11 @@ The procedure:
    `band_prior_width` on the PSF above the band (see [`PSFRefineOptions`](@ref)). The band limit is the optics' cutoff
    in cycles per native pixel, `D θ / λ` for an aperture of diameter `D`, a pixel scale `θ` in radians, and the band's
    shortest wavelength `λ`; for Roman, [`CrowdPhot.Roman.band_limit`](@ref) gives it.
-   The gauge holds each sub-pixel phase's sum and the window's center of light fixed, leaving each phase's center to the
-   data (`gauge = :phase_sums`).  Each fit re-estimates
+   The gauge holds each sub-pixel phase's sum fixed and keeps the PSF's center where the median ePSF put it. A constant
+   build penalizes changes to the window's center of light (`gauge = :phase_sums`). With `nodes` at an even
+   `oversampling`, each node instead keeps the median's differences between the samples half a pixel either side of
+   its center (`gauge = :equal_split`), so that every node, started from the same median, places stars alike; with
+   center-of-light penalties the nodes' centers drift apart with their wings. Each fit re-estimates
    the background with the last PSF, which the wings need (a background held fixed keeps the light the start's wings
    lack).  The steps stop once one changes the PSF by at most `step_tol` of its peak within `R` px; the faint outer
    wings may still be converging then (on a test field, 0.1% of the flux at the stop, 0.02% after 15 steps).  Each
@@ -336,7 +339,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
         steps::Integer = 15, step_tol::Union{Nothing, Real} = 1e-3, smooth::Union{Symbol, Bool} = :auto, reserve_frac::Real = 0.0,
         seed::Integer = 1, snr_min::Real = 100, iso_ratio::Real = 30, iso_pad::Real = 1.5, k_mad::Real = 3, locus_window::Integer = 25,
         cg_iterations::Integer = 1000, cg_tol::Real = 1e-4, redetect::Bool = true, nodes::Union{Nothing, NTuple{2, Integer}} = nothing,
-        check_constant::Bool = false, refine_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
+        check_constant::Bool = false, refine_kw::NamedTuple = (;), median_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
     isempty(images) && throw(ArgumentError("bootstrap_psf needs at least one image"))
     grid = nodes === nothing ? nothing : _node_grid(images, nodes)
     check = check_constant && grid !== nothing && length(grid[1]) > 1
@@ -387,8 +390,9 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
         # the median reference (held-out stars' cores masked from every build)
         function median_ref(ss, sm; masked = held)
             M, bad, ym, xm = _psf_mosaic(images, sub, ents(ss), Rp; masked, mask_rad = f.fit_rad)
-            return PSF.fit_psf(ImagePSF, M, ym, xm; psf_rad = Rp, fit_rad = f.fit_rad, oversampling = os, smooth = sm, recenter = true,
-                               fit_bkg = false, local_bkg = false, badmask = bad, maxiters = 8)
+            # median_kw: experiment hook (temporary), overriding the median's builder settings
+            return PSF.fit_psf(ImagePSF, M, ym, xm; merge((; psf_rad = Rp, fit_rad = f.fit_rad, oversampling = os, smooth = sm, recenter = :centroid,
+                               fit_bkg = false, local_bkg = false, badmask = bad, maxiters = 8), median_kw)...)
         end
         scores = nothing
         if smooth === :auto && length(build) >= 4
@@ -442,12 +446,21 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     # invented 2-4 times the truth's wing variation below ~300 stars; 1e-4 held them closer still but scored worse on
     # held-out stars where the wings vary most)
     # (one node keeps the constant build's priors, so that (1, 1) is that build)
-    node_kw = grid === nothing || length(grid[1]) == 1 ? (;) : (; node_prior_width = 0.05, prior_floor = 3e-4)
-    refopts(nkw) = PSFRefineOptions(; window = R, star_selection = :flagged, gauge = :phase_sums, band_limit = band_limit === nothing ? nothing : Float64(band_limit),
+    multi = grid !== nothing && length(grid[1]) > 1
+    node_kw = multi ? (; node_prior_width = 0.05, prior_floor = 3e-4) : (;)
+    # The gauge. With several nodes, :equal_split holds every node to the median's core-based center: with :phase_sums
+    # (a moment penalty on each node's whole stamp) the nodes' centers drift apart with their wings, a position error
+    # across the detector of ~20 mpx rms on CRDS-grid simulations, almost all of it affine (1-2 mpx with :equal_split).
+    # It needs an even oversampling. One node has nothing to drift against: :phase_sums, which in small scenes held the
+    # shape better than :equal_split (whose held center differences come from a noisy median)
+    multi && isodd(os) &&
+        @warn "bootstrap_psf with nodes at an odd oversampling ($os) uses the :phase_sums gauge, whose nodes' centers can drift apart by tens of mpx across the detector; an even oversampling uses :equal_split, which holds them together"
+    refopts(nkw, gridded = false) = PSFRefineOptions(; window = R, star_selection = :flagged, gauge = gridded && iseven(os) ? :equal_split : :phase_sums,
+                                    band_limit = band_limit === nothing ? nothing : Float64(band_limit),
                                     band_prior_width = Float64(band_prior_width), steps = 1,
                                     step_tol = step_tol === nothing ? nothing : Float64(step_tol), passes = 1:steps, snr_min = 0.0, snr_max = Inf,
                                     max_stars = typemax(Int), cg_iterations, cg_tol = Float64(cg_tol), nkw..., refine_kw...)
-    ro = refopts(node_kw)
+    ro = refopts(node_kw, multi)
     # Each step is one pass (the background of data - model, the fit, one refinement step), so that the background is
     # re-estimated with the last step's PSF and fluxes: the wings and a background mesh near the stamp's size are
     # degenerate, and with the background held, light the start's wings lack stays in it and the refinement confirms the

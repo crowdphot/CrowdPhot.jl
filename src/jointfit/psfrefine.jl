@@ -112,7 +112,14 @@ refined PSFs (`psfs`).  Not supported by `fit_joint_tiled`.
   (trial): every phase sub-lattice's sum, and the first moments of the whole window only (all phases together, held by
   a penalty scaled to the data's curvature), so the data set each phase's center (an undersampled PSF's centroid
   varies with phase) while each phase keeps its light (an ePSF's phase sums are equal, the pixel's transform vanishing
-  at every nonzero integer frequency)
+  at every nonzero integer frequency). `:equal_split`: every phase sub-lattice's sum, and each node's equal-split
+  center, held exactly: the samples half a native pixel either side of the origin, on its row and on its column, keep
+  their differences (zero for a reference recentered that way, `fit_psf(...; recenter = :equal_split)`), so a star on
+  the edge between two neighboring pixels, halfway between their centers, puts equal flux in each of them. It depends
+  only on the core, so every node is centered
+  alike; the window's center of light is left to the data. It needs an even oversampling (the points half a pixel
+  away are then samples of one sub-lattice) and an integer origin. [`bootstrap_psf`](@ref) uses it at even
+  oversampling.
 - `max_masked = 0.25`: a star whose stamps' in-image pixels are more than this fraction masked
   (zero weight; e.g. on a saturated star's flagged core) does not constrain the PSF (as a rejected
   star): its band flux rests on the few pixels left and can be far off
@@ -163,7 +170,8 @@ function _check_refine_options(o::PSFRefineOptions)
     0 <= o.reserve_frac < 1 || throw(ArgumentError("psf_refine reserve_frac must be in [0, 1)"))
     0 <= o.star_max_remove <= 1 || throw(ArgumentError("psf_refine star_max_remove must be in [0, 1]"))
     0 <= o.max_masked <= 1 || throw(ArgumentError("psf_refine max_masked must be in [0, 1]"))
-    o.gauge in (:moment, :derivative, :phase_sums) || throw(ArgumentError("psf_refine gauge must be :moment, :derivative or :phase_sums, got :$(o.gauge)"))
+    o.gauge in (:moment, :derivative, :phase_sums, :equal_split) ||
+        throw(ArgumentError("psf_refine gauge must be :moment, :derivative, :phase_sums or :equal_split, got :$(o.gauge)"))
     o.band_limit === nothing || (isfinite(o.band_limit) && o.band_limit > 0) || throw(ArgumentError("psf_refine band_limit must be finite and > 0 or nothing, got $(o.band_limit)"))
     o.band_prior_width > 0 || throw(ArgumentError("psf_refine band_prior_width must be > 0, got $(o.band_prior_width)"))
     o.star_selection in (:snr, :flagged) || throw(ArgumentError("psf_refine star_selection must be :snr or :flagged, got :$(o.star_selection)"))
@@ -219,9 +227,17 @@ function _refine_group_setup(sc, g, imgs, band, nodes, window, o::PSFRefineOptio
     P0 = o.gauge === :derivative ? sum(nd -> Float64.(nd.data), g.psfs) / N : nothing
     P0at(r, c) = P0[clamp(r0 + r - 1, 1, nd1), clamp(c0 + c - 1, 1, nd2)]
     offs(s) = [(c0 + (s - 1) ÷ nw) - oxf, (r0 + (s - 1) % nw) - oyf]
+    # :equal_split: +1 and -1 at the samples half a native pixel either side of the origin, along x (on its row) and
+    # along y (on its column); each pair lies on one sub-lattice when the oversampling is even
+    if o.gauge === :equal_split
+        (iseven(sy) && iseven(sx)) || throw(ArgumentError("psf_refine gauge = :equal_split needs an even oversampling, got ($sy, $sx)"))
+        (isinteger(oyf) && isinteger(oxf)) || throw(ArgumentError("psf_refine gauge = :equal_split needs an integer PSF origin, got ($oyf, $oxf)"))
+    end
+    pair(dx, dy) = (dy == 0 && abs(dx) == sx ÷ 2 ? -sign(dx) : 0.0, dx == 0 && abs(dy) == sy ÷ 2 ? -sign(dy) : 0.0)
     mode = o.gauge === :derivative ?
         (s -> (r = (s - 1) % nw + 1; c = (s - 1) ÷ nw + 1; [P0at(r, c + 1) - P0at(r, c - 1), P0at(r + 1, c) - P0at(r - 1, c)])) :
-        o.gauge === :phase_sums ? (s -> Float64[]) : offs
+        o.gauge === :phase_sums ? (s -> Float64[]) :
+        o.gauge === :equal_split ? (s -> collect(Float64, pair(round(Int, offs(s)[1]), round(Int, offs(s)[2])))) : offs
     for a in 0:(sy - 1), b in 0:(sx - 1)
         idx = [(c - 1) * nw + r for c in 1:nw for r in 1:nw if phy(r) == a && phx(c) == b]
         Cm = reduce(hcat, [[1.0; mode(s)] for s in idx])'
