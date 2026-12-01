@@ -26,6 +26,22 @@ using Test
     ds = Parquet2.Dataset(p)
     @test Parquet2.nrowgroups(ds) == 3 && [Parquet2.nrow(rg) for rg in Parquet2.rowgroups(ds)] == [3, 6, 1]
     @test read_catalog(p)[1].id == 1:10
+    # by ranges of a column with statistics: the groups that can hold a row in [a, b), every row of each
+    @test read_catalog(p; ranges = "id" => [(5, 6)])[1].id == 4:9
+    @test read_catalog(p; ranges = "id" => [(1, 2), (10, 11)])[1] == (; id = [1, 2, 3, 10], v = [10.0, 9.0, 8.0, 1.0])
+    none = read_catalog(p; ranges = "id" => [(20, 30)])[1]
+    @test keys(none) == (:id, :v) && isempty(none.id) && eltype(none.v) == Float64
+    @test read_catalog(p; ranges = "id" => [(4, 4)])[1].id == Int[]                            # [4, 4) is empty
+    @test read_catalog(p; ranges = "id" => [(5, 5)])[1].id == Int[]                            # inside a group too
+    # NaN statistics say nothing: the group is read
+    f = joinpath(dir, "nan.parquet")
+    write_catalog(f, ["v" => [1.0, NaN, 2.0]]; statistics = ["v"])
+    @test length(read_catalog(f; ranges = "v" => [(1.0, 2.0)])[1].v) == 3
+    # without statistics a group is read
+    q = joinpath(dir, "nostats.parquet")
+    write_catalog(q, ["id" => collect(1:10)]; row_groups = [1:3, 4:9, 10:10])
+    @test read_catalog(q; ranges = "id" => [(20, 30)])[1].id == 1:10
+    @test read_catalog(q; ranges = "id" => [(5, 5)])[1].id == Int[]                            # no range at all: no rows
     @test_throws "consecutive ranges covering rows 1 to 10" write_catalog(p, ["id" => collect(1:10)]; row_groups = [1:3, 5:10])
     @test_throws "statistics for \"w\"" write_catalog(p, ["id" => collect(1:10)]; statistics = ["w"])
     write_catalog(p, ["id" => Int[]]; row_groups = UnitRange{Int}[])

@@ -27,8 +27,9 @@ end
     image_stage_settings(cfg) -> (settings, options)
 
 The `photometry image` stage's settings: the run's images and loader, the Roman loader's options, the starting PSF,
-and the fitting options with `[photometry.image.psf_refine]`.  Its recorded options are the fitting options' tables,
-`images.roman` and `photometry.image.psf`, defaults included.
+the fitting options with `[photometry.image.psf_refine]`, and with a reference the astrometric fit's
+(`astrometry_settings`).  Its recorded options are the fitting options' tables, `images.roman`,
+`photometry.image.psf`, and the astrometry's, defaults included.
 """
 function image_stage_settings(cfg::Config)
     t = subtable(cfg, "photometry.image")
@@ -42,15 +43,38 @@ function image_stage_settings(cfg::Config)
     options, record = fitting_options(cfg, "photometry.image"; psf_refine = true)
     record["images.roman"] = roman_rec
     record["photometry.image.psf"] = psf_rec
-    astrometry_reference(cfg) === nothing || @warn "the astrometric fit is not built yet: the catalog's sky positions are the files' WCSs"
-    return (; images = read_images(cfg), loader, roman, psf, options), record
+    astrometry = astrometry_settings(cfg, "photometry.image")
+    astrometry === nothing || merge!(record, astrometry.record)
+    return (; images = read_images(cfg), loader, roman, psf, options, astrometry), record
 end
 
-image_units(ctx) = [Unit(im.name, joinpath(stage_dir(ctx.run_dir, ctx.stage), im.name), i) for (i, im) in enumerate(ctx.settings.images)]
+# The reference catalog is checked here, before any work: every image needs it (`check` lists no units, so it does not
+# ask for `query` to have run).
+function image_units(ctx)
+    ctx.settings.astrometry === nothing || reference_input(ctx.settings.astrometry)
+    return [Unit(im.name, joinpath(stage_dir(ctx.run_dir, ctx.stage), im.name), i) for (i, im) in enumerate(ctx.settings.images)]
+end
 
-# An image's output depends on its file's content (through the run's image index) and the stage's options; the CRDS
-# files are fixed by the file (its own context) or by the context the options name.
-image_stage_inputs(ctx, u) = image_inputs(Dict(u.name => image_hash(ctx.run_dir, ctx.settings.images[u.index])))
+# An image's output depends on its file's content (through the run's image index), the reference catalog's, and the
+# stage's options; the CRDS files are fixed by the file (its own context) or by the context the options name.
+function image_stage_inputs(ctx, u)
+    inputs = image_inputs(Dict(u.name => image_hash(ctx.run_dir, ctx.settings.images[u.index])))
+    a = ctx.settings.astrometry
+    return a === nothing ? inputs : merge(inputs, reference_input(a))
+end
+
+_mags(f, zeropoint) = [x > 0 ? zeropoint - 2.5 * log10(x) : NaN for x in f]
+
+# The astrometric fit's statistics, as the record holds them (its per-match table and warnings are left out: the
+# warnings are the record's own).
+function astrometry_record(rep)
+    out = Dict{String, Any}(string(k) => (v isa Symbol ? string(v) : v isa Tuple ? collect(v) : v) for (k, v) in pairs(rep)
+                            if v isa Union{Number, Symbol, AbstractString, Tuple})
+    haskey(rep, :cv) && (out["cv"] = Dict{String, Any}(string(k) => [getfield(r, k) for r in rep.cv] for k in keys(first(rep.cv))))
+    haskey(rep, :map_error) && (out["map_error"] = Dict{String, Any}("y" => rep.map_error.y, "x" => rep.map_error.x))
+    delete!(out, "image")
+    return out
+end
 
 
 # The catalog's columns (docs: "catalog.parquet"): positions in the file's pixels (`origin`) and on the sky through
@@ -65,7 +89,7 @@ function image_catalog(cat, m, to_sky, band, origin, zeropoint)
     append!(cols, ["x" => p.x, "y" => p.y, "x_err" => p.x_err, "y_err" => p.y_err, "xy_cov" => p.xy_cov])
     append!(cols, ["ra", "dec", "ra_err", "dec_err", "radec_cov"] .=> [getindex.(sky, i) for i in 1:5])
     f, e = getproperty(cat, Symbol(:flux_, band)), getproperty(cat, Symbol(:flux_err_, band))
-    append!(cols, ["flux_$band" => f, "flux_err_$band" => e, "mag_$band" => [x > 0 ? zeropoint - 2.5 * log10(x) : NaN for x in f],
+    append!(cols, ["flux_$band" => f, "flux_err_$band" => e, "mag_$band" => _mags(f, zeropoint),
                    "mag_err_$band" => [x > 0 ? 2.5 / log(10) * s / x : NaN for (x, s) in zip(f, e)]])
     # the frame's positions are replaced above; the scatter between images, or between bands, is always NaN with one
     skip = Set(Symbol.(("u", "v", "u_err", "v_err", "uv_cov", "ra", "dec", "ra_err", "dec_err", "radec_cov", "nimg", "shift_chi2", "source_id",
@@ -105,13 +129,33 @@ function image_stage_run(ctx, u, dir)
           "(CRDS context $context), $(length(psf.psfs)) nodes"
     R = CrowdPhot.Joint.fit_joint_multipass([ji], frame; backend = dev.backend, T = precision_type(ctx), options = o, show_trace = true)
     origin = img.pixel_origin
+    # the astrometric correction, from the catalog's stars in the image's pixels; the catalog's sky positions take it
+    a = s.astrometry
+    to_sky, sky_map, arec = img.to_sky, "wcs", nothing
+    if a !== nothing
+        t_astrometry = @elapsed begin
+            b = img.band; f, e = getproperty(R.catalog, Symbol(:flux_, b)), getproperty(R.catalog, Symbol(:flux_err_, b))
+            stars = merge(image_positions(R.catalog, only(R.maps); origin),
+                          NamedTuple{(Symbol(:flux_, b), Symbol(:flux_err_, b), Symbol(:mag_, b))}((f, e, _mags(f, img.zeropoint))))
+            gaia = reference_catalog(a, img)
+            A = fit_image_astrometry(stars, gaia, img; a.options, a.reference, pixel_origin = origin, observer_fallback = loader == "roman" ? :l2 : :earth)
+        end
+        arec = astrometry_record(A.report)
+        if A.map !== nothing
+            write_astrometry(joinpath(dir, "astrometry.toml"), A.map; image = im.name, image_hash = image_hash(ctx.run_dir, im))
+            to_sky, sky_map = corrected_to_sky(A.map, img.to_sky), a.kind
+            rp = A.report; mpx(v) = round(1000v; digits = 1)
+            @info "  astrometry in $(round(t_astrometry; digits = 1)) s: $(rp.n_matched) matches, $(rp.n_used) used, order $(rp.order) ($(rp.order_choice)), " *
+                  "rms $(mpx(rp.rms_y)) x $(mpx(rp.rms_x)) mpx, the map's error $(mpx(rp.map_error.y)) x $(mpx(rp.map_error.x)) mpx (y x)"
+        end
+    end
     t_write = time()
-    write_catalog(joinpath(dir, "catalog.parquet"), image_catalog(R.catalog, only(R.maps), img.to_sky, img.band, origin, img.zeropoint);
+    write_catalog(joinpath(dir, "catalog.parquet"), image_catalog(R.catalog, only(R.maps), to_sky, img.band, origin, img.zeropoint);
                   units = Dict("x" => "pix", "y" => "pix", "x_err" => "pix", "y_err" => "pix", "xy_cov" => "pix2", "ra" => "deg", "dec" => "deg",
                                "ra_err" => "deg", "dec_err" => "deg", "radec_cov" => "deg2", "flux_$(img.band)" => img.flux_unit,
                                "flux_err_$(img.band)" => img.flux_unit, "mag_$(img.band)" => "mag", "mag_err_$(img.band)" => "mag"),
                   meta = Dict("band" => img.band, "flux_unit" => img.flux_unit, "mag_system" => img.mag_system, "zeropoint" => string(img.zeropoint),
-                              "pixel_origin" => string(origin), "epoch" => string(img.epoch), "sky_map" => "wcs", "image" => im.name,
+                              "pixel_origin" => string(origin), "epoch" => string(img.epoch), "sky_map" => sky_map, "image" => im.name,
                               "format_version" => string(IMAGE_CATALOG_VERSION)))
     write_catalog(joinpath(dir, "history.parquet"), history_columns(R.history))
     refined = o.psf_refine !== nothing
@@ -129,7 +173,8 @@ function image_stage_run(ctx, u, dir)
                                          "ipc" => p.ipc, "pixel_integration" => p.pixel_integration),
         "crds" => crds,
         "fit" => Dict{String, Any}("converged" => R.converged, "sources" => length(R.catalog), "passes" => length(R.history),
-                                   "seconds_setup" => R.t_setup, "seconds_final" => R.t_final))
+                                   "seconds_setup" => R.t_setup, "seconds_final" => R.t_final),
+        (arec === nothing ? () : ("astrometry" => arec,))...)
 end
 
 register_stage!(Stage(name = "photometry image", table = "photometry.image", unit = :image, parallel = true, fits = true,

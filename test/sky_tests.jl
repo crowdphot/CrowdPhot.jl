@@ -1,7 +1,7 @@
 using CrowdPhot
 using CrowdPhot.Sky
 using CrowdPhot.Sky: healpix_center, healpix_pixel, healpix_max_radius, healpix_npix, healpix_ranges, sky_vector, sky_distance,
-                     TAPError, read_votable, GAIA_DR3_COLUMNS, gaia_source_range, gaia_pixel
+                     TAPError, read_votable, GAIA_DR3_COLUMNS, gaia_source_range, gaia_source_ranges, gaia_pixel
 import ASDF
 import FITSIO
 import GWCS
@@ -39,6 +39,8 @@ _pixel(level, ra, dec) = (x = sky_vector(ra, dec); healpix_pixel(level, x[3], at
     @test gaia_source_range(12, 5) == (5 * 2^35, 6 * 2^35)
     @test gaia_source_range(10, 5) == (5 * 2^39, 6 * 2^39)
     @test gaia_pixel(5 * 2^35 + 17, 12) == 5 && gaia_pixel(5 * 2^35 + 17, 11) == 1
+    # pixels as source_id ranges: consecutive pixels in one range, in any order and with repeats
+    @test gaia_source_ranges([9, 5, 6, 5], 10) == [(5 * 2^39, 7 * 2^39), (9 * 2^39, 10 * 2^39)]
 end
 
 @testset "areas" begin

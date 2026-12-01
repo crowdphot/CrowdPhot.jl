@@ -2,9 +2,9 @@
 
 !!! warning "Partly implemented"
     The contract of the first stage, being built to. So far every image starts from its Roman CRDS ePSF and writes
-    `catalog.parquet`, `psf.fits`, `history.parquet`, and its record; the other starts, the astrometric fit,
-    `products`, `columns`, `--task`, and the PSF refinement's files are not built yet. Items marked **Open** are not
-    decided.
+    `catalog.parquet`, `psf.fits`, `history.parquet`, and its record, and with a Gaia DR3 reference fits its
+    astrometry (`astrometry.toml`); the other starts, the other references, `products`, `columns`, `--task`, and the
+    PSF refinement's files are not built yet. Items marked **Open** are not decided.
 
 ```
 crowdphot photometry image <config.toml> [--image k]
@@ -54,23 +54,28 @@ crowded fields), or pixel errors that are too small.
 
 ```
 [ Info: photometry image image_b (2 of 18)
-[ Info:   loaded in 16.0 s: F213, 4088 x 4088 px; ePSF roman_wfi_epsf_0412.asdf (CRDS context roman_0093.pmap), 9 nodes
-[ Info:   setup 16.9 s: 1 image, bands F213, frame 4083 x 4250 px
+[ Info:   loaded in 15.2 s: F213, 4088 x 4088 px; ePSF roman_wfi_epsf_0412.asdf (CRDS context roman_0093.pmap), 9 nodes
+[ Info:   setup 15.9 s: 1 image, bands F213, frame 4083 x 4250 px
 [ Info:   pass    peaks      new   pruned   catalog   growth  seconds
-[ Info:      1   155793   152893     1270    151623   100.0%     11.2
+[ Info:      1   155793   152893     1270    151623   100.0%     10.0
 [ Info:         PSF F213: 100000 stars (15065 reserved, 107 rejected), χ²/dof fit 3.42, reserved 4.56
 [ Info:      2   109340    56774      539    207858    27.1%      0.5
 [ Info:         PSF F213: 100000 stars (15049 reserved, 108 rejected), χ²/dof fit 2.48, reserved 2.51
   ...
-[ Info:      8    25361     3644      589    320905     1.1%      0.6
+[ Info:      8    25361     3644      589    320905     1.1%      0.4
 [ Info:         PSF F213: 100000 stars (14984 reserved, 96 rejected), χ²/dof fit 1.76, reserved 1.79
 [ Info:      9    24747     2918      542    323281     0.9%      0.5
 [ Info:         PSF F213: 100000 stars (14948 reserved, 107 rejected), χ²/dof fit 1.77, reserved 1.75
 [ Info:   converged after 9 passes; the final fit follows
-[ Info:   final fit and statistics 4.2 s: 323157 sources
-[ Info:   wrote 323157 sources in 5.2 s
+[ Info:   final fit and statistics 3.0 s: 323157 sources
+[ Info:   astrometry in 8.4 s: 8512 matches, 7831 used, order 2 (auto), rms 105.3 x 75.7 mpx, the map's error 1.2 x 1.0 mpx (y x)
+[ Info:   wrote 323157 sources in 4.3 s
 [ Info: photometry image: 1 finished
 ```
+
+With a reference catalog, the astrometric fit's line gives its matches to the reference, the stars it used after
+clipping, the polynomial order and how it was chosen, the rms of the used stars' offsets about the fitted map, and the
+map's own error over the image, each in milli-pixels (y, then x); the record holds the rest of its statistics.
 
 `growth` is the pass's new sources that survived pruning as a fraction of the catalog; from the third pass, the
 passes stop once it is at most `min_growth`. A first run on a machine also compiles CrowdPhot's code for the fit, which

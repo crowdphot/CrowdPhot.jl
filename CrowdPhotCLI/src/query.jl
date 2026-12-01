@@ -2,7 +2,6 @@
 # TAP service by CrowdPhot.Sky and written as a Parquet file in row groups of whole HEALPix pixels.
 
 const QUERY_KEYS = ("area", "margin", "level", "where", "concurrency")
-const GAIA_DR3_KEYS = ("file", "epoch", "g_max", "ruwe_max", "isolation")
 const CATALOG_VERSION = 1
 
 "The function that runs one TAP query (`CrowdPhot.Sky.tap_request`); the tests put a fake service here."

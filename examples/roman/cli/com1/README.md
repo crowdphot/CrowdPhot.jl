@@ -31,7 +31,7 @@ Install the command line (CrowdPhot's documentation, "Command-Line Interface", "
 ```
 crowdphot check config.toml                 # reads the whole configuration and reports every problem
 crowdphot query config.toml                 # Gaia DR3 over the images' footprints, for the astrometry
-crowdphot photometry image config.toml      # photometry of each image alone (being built)
+crowdphot photometry image config.toml      # photometry and astrometry of each image alone
 ```
 
 Every output goes under `run/`, one folder per stage (`run/query/`, `run/photometry/image/<image>/`). A command

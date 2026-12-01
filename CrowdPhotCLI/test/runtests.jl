@@ -800,7 +800,7 @@ function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 1
                           "CRPIX2" => 32.5, "CRVAL1" => 268.5, "CRVAL2" => -28.6, "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5)
     GWCS.write_asdf(joinpath(dir, "wcs.asdf"), GWCS.parse_fits_wcs(h))
     wcs = ASDF.load(joinpath(dir, "wcs.asdf"); extensions = true)["wcs"]
-    meta = OrderedDict("exposure" => OrderedDict("effective_exposure_time" => 100.0),
+    meta = OrderedDict("exposure" => OrderedDict("effective_exposure_time" => 100.0, "start_time" => "2026-11-01T00:00:00", "end_time" => "2026-11-01T00:01:40"),
                        "instrument" => OrderedDict("name" => "WFI", "detector" => "WFI02", "optical_element" => "F146"),
                        "ref_file" => OrderedDict("crds" => OrderedDict("context" => "roman_0001.pmap")), "wcs" => wcs,
                        # the GWCS's own pixel area (sr), so the area map is about 1
@@ -870,6 +870,73 @@ end
     @test ctx("roman_0093.pmap")[2]["crds_context"] == "roman_0093.pmap"
     @test_throws "a date such as \"2026-11-30\" (UTC), or \"latest\", not \"newest\"" ctx("newest")
     @test_throws "or \"latest\", not \"2026-13-01\"" ctx("2026-13-01")
+    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
+end
+
+# A Gaia DR3 catalog of `stars` (1-based (y, x)) at the sky positions `to_sky` gives them corrected by `shift` (px): the
+# correction the astrometric fit should find; still stars, with small errors and no correlations.  Written as `query`
+# writes Gaia, sorted by source_id (2^35 times the level-12 HEALPix pixel, as Gaia's) in row groups of whole pixels with
+# each group's source_id range; with `far`, as many stars again 5 degrees away, in groups of their own.
+function synthetic_gaia(path, stars, to_sky; shift = (0.3, -0.2), far = false)
+    sky = [to_sky(y + shift[1], x + shift[2]) for (y, x) in stars]
+    far && append!(sky, [(ra + 5, dec) for (ra, dec) in sky])
+    n = length(sky)
+    ids = [Int64(CrowdPhot.Sky.healpix_pixel(12, sind(dec), deg2rad(ra))) << 35 + k for (k, (ra, dec)) in enumerate(sky)]
+    o = sortperm(ids)
+    d = Dict{String, AbstractVector}(c => zeros(n) for c in GAIA_DR3_COLUMNS)
+    d["source_id"] = ids[o]; d["ra"] = first.(sky)[o]; d["dec"] = last.(sky)[o]
+    for c in ("ra_error", "dec_error", "parallax_error", "pmra_error", "pmdec_error")
+        d[c] = fill(0.05, n)
+    end
+    d["phot_g_mean_mag"] = fill(15.0, n); d["phot_bp_mean_mag"] = fill(15.3, n); d["phot_rp_mean_mag"] = fill(14.6, n); d["ruwe"] = fill(1.0, n)
+    write_catalog(path, [c => d[c] for c in GAIA_DR3_COLUMNS]; row_groups = [g.rows for g in CrowdPhotCLI.gaia_row_groups(d["source_id"])],
+                  statistics = ["source_id"])
+    return path
+end
+
+@testset "photometry image: astrometry" begin
+    dir = mktempdir()
+    stars, epsf = synthetic_roman(dir)
+    write(joinpath(dir, "images.txt"), "r01_wfi02_f146_cal.asdf\n")
+    file = joinpath(dir, "data", "r01_wfi02_f146_cal.asdf")
+    to_sky = CrowdPhot.load_metadata(file).to_sky
+    synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky)
+    # the synthetic stars have S/N about 40, below the default snr_min
+    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[astrometry]\nsnr_min = 20.0\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> Dict("epsf" => epsf)
+    stage = CrowdPhotCLI.STAGES["photometry image"]
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 || (println(text); false)
+    out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
+    @test isfile(joinpath(out, "astrometry.toml")) && occursin("astrometry in", text)
+    # the correction found is the shift the Gaia positions were given, and the catalog's sky is through it
+    a = CrowdPhot.Astrometry.read_astrometry(joinpath(out, "astrometry.toml"))
+    @test a.image == "r01_wfi02_f146_cal" && a.image_hash == file_hash(file) && a.map.pixel_origin == 0
+    @test all(isapprox.(a.map(1000.0, 1000.0), (0.3, -0.2); atol = 0.02))
+    cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+    @test meta["sky_map"] == "gaia_dr3"
+    corrected = CrowdPhot.Astrometry.corrected_to_sky(a.map, to_sky)
+    @test all(isapprox(collect(corrected(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test rec["astrometry"]["n_matched"] == length(stars) && haskey(rec["options"], "astrometry") && haskey(rec["inputs"], "reference gaia_dr3")
+    # only the row groups of the image's area are read: the stars 5 degrees away are not
+    synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky; far = true)
+    a = CrowdPhotCLI.astrometry_settings(load_config(joinpath(dir, "run.toml")), "photometry.image")
+    g = CrowdPhotCLI.reference_catalog(a, CrowdPhot.load_metadata(file))
+    @test length(g.source_id) == length(stars) && all(<(268.6), g.ra)
+    # the reference's content is an input: a changed catalog makes the image stale
+    synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky; shift = (0.31, -0.2))
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
+    # options: checked in the table that has them; the stage's table can't name a reference; a reference not built yet
+    write(joinpath(dir, "bad.toml"), BASE * "[astrometry]\nsnr_minimum = 3.0\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+    @test_throws "snr_minimum" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+    write(joinpath(dir, "bad.toml"), BASE * "[photometry.image.astrometry.reference.gaia_dr3]\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+    @test_throws "a run has one reference" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+    write(joinpath(dir, "bad.toml"), BASE * "[astrometry.reference.mean]\n")
+    @test_throws "is planned, not supported yet" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+    # with query's output as the reference, an error before any work until query has run
+    write(joinpath(dir, "q.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runq\"") * "[astrometry.reference.gaia_dr3]\n")
+    @test_throws "run `crowdphot query` first" run_stage(stage, load_config(joinpath(dir, "q.toml")))
     CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 

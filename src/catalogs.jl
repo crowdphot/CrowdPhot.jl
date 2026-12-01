@@ -17,9 +17,12 @@ Needs Parquet2.jl loaded (`using Parquet2`), which provides the method (CrowdPho
 function write_catalog end
 
 """
-    read_catalog(path) -> (columns, meta)
+    read_catalog(path; ranges = nothing) -> (columns, meta)
 
 A catalog written by [`write_catalog`](@ref): its columns as a NamedTuple of vectors, and its key-value metadata.
+`ranges = column => [(a, b), ...]` reads only the row groups that can hold a row with `column` in one of the ranges
+`[a, b)`, by each group's minimum and maximum of `column` (`write_catalog`'s `statistics`); a group without them is
+read.  Every row of a group read is returned, so rows outside the ranges may be among them.
 
 Needs Parquet2.jl loaded (`using Parquet2`), which provides the method (CrowdPhot's Parquet2 extension).
 """
