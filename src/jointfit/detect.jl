@@ -20,7 +20,7 @@
 # per-peak kernel and the host-side wing template.
 
 """
-    JointDetector(; method = :dolphot, aperture_rad_fwhm = 1.4, chi2_rad_fwhm = 1.0, level = true,
+    JointDetectionOptions(; method = :dolphot, aperture_rad_fwhm = 1.4, chi2_rad_fwhm = 1.0, level = true,
                     model_error = 0.055, kernel_rad = 5, subpixel_phases = 32, detection_oversampling = 2, psf_regions = 1)
 
 Joint detection settings.
@@ -38,7 +38,7 @@ Joint detection settings.
   grid is the same)
 - `psf_regions`: `n` builds an `n x n` grid of banks per image for a spatially varying PSF
 """
-Base.@kwdef struct JointDetector
+Base.@kwdef struct JointDetectionOptions
     method::Symbol = :dolphot
     aperture_rad_fwhm::Float64 = 1.4
     chi2_rad_fwhm::Float64 = 1.0
@@ -48,7 +48,7 @@ Base.@kwdef struct JointDetector
     subpixel_phases::Int = 32
     detection_oversampling::Int = 2
     psf_regions::Int = 1
-    function JointDetector(method, aperture_rad_fwhm, chi2_rad_fwhm, level, model_error, kernel_rad, subpixel_phases, detection_oversampling,
+    function JointDetectionOptions(method, aperture_rad_fwhm, chi2_rad_fwhm, level, model_error, kernel_rad, subpixel_phases, detection_oversampling,
                            psf_regions)
         method in (:dolphot, :matched_filter) || throw(ArgumentError("method must be :dolphot or :matched_filter, got $(repr(method))"))
         (subpixel_phases > 0 && detection_oversampling > 0 && psf_regions > 0 && kernel_rad > 0) ||
@@ -57,13 +57,13 @@ Base.@kwdef struct JointDetector
     end
 end
 
-uses_chi(det::JointDetector) = det.method === :dolphot
+uses_chi(det::JointDetectionOptions) = det.method === :dolphot
 
 # Stamps of the unit PRF and the apertures for a source at offset δ = k/Q - 1/2 (k = 0..Q per
 # axis) from the stamp's center pixel, index k + 1, built at PSF-frame position (Y, X).  The
 # aperture weights are stored as UInt8 (round(255 w)): interior weights of 1 stay exact, edge
 # weights move by at most 1/510, and the maps read a quarter (Float32) or eighth of the bytes.
-function _bank(psf, det::JointDetector, Y, X)
+function _bank(psf, det::JointDetectionOptions, Y, X)
     Q = det.subpixel_phases
     fwhm = PSF.effective_fwhm(unit_psf(psf, Y, X))
     mf = det.method === :matched_filter
@@ -131,7 +131,7 @@ function _aperture_runs(c::AbstractArray{UInt8, 4})
     return r
 end
 
-function DeviceBanks(sc::JointScene{T}, psfs, offsets, det::JointDetector) where {T}
+function DeviceBanks(sc::JointScene{T}, psfs, offsets, det::JointDetectionOptions) where {T}
     E = nimages(sc); nr = det.psf_regions
     # group images by bank inputs; unit_psf drops position, flux and background
     units = [unit_psf(p, 0, 0) for p in psfs]
@@ -339,7 +339,7 @@ Everything the detector reuses across passes: device banks, the detection grid
 `psfs`/`offsets` are the images' host PSFs and PSF offsets.
 """
 struct JointDetection{B, VI, V}
-    det::JointDetector
+    det::JointDetectionOptions
     grid::TanGrid
     banks::B
     tptr::VI
@@ -349,7 +349,7 @@ struct JointDetection{B, VI, V}
     ntr::Int
 end
 
-function JointDetection(sc::JointScene{T}, psfs, offsets, det::JointDetector; weights = Dict{Symbol, Float64}(), tile::Int = 64) where {T}
+function JointDetection(sc::JointScene{T}, psfs, offsets, det::JointDetectionOptions; weights = Dict{Symbol, Float64}(), tile::Int = 64) where {T}
     be = sc.backend
     grid = oversample(sc.frame, det.detection_oversampling)
     banks = DeviceBanks(sc, psfs, offsets, det)

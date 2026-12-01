@@ -8,7 +8,7 @@ module CrowdPhotCLI
 
 using CrowdPhot
 using CrowdPhot: write_catalog, read_catalog      # their methods: CrowdPhot's Parquet2 extension, loaded with Parquet2 and Tables below
-using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions, image_positions, read_options, options_table, check_options, option_subtables
+using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetectionOptions, PSFRefineOptions, image_positions, read_options, options_table, check_options, option_subtables
 using CrowdPhot.PSF: write_stpsf
 using CRDSClient: CRDSError, CRDSOfflineError, get_references, flatten_header, resolve_context
 using CrowdPhot.Sky: SkyArea, SkyCone, SkyPolygon, footprint_polygon, query_gaia_dr3, gaia_pixel, gaia_source_range, tap_request, sky_errors
@@ -58,7 +58,7 @@ __init__() = atexit(release_all)
                 max_iter = 3
                 [loop.background]
                 bkg_box_size = 30
-                [detector]
+                [detection]
                 kernel_rad = 4
                 [photometry.image.fit]
                 fit_rad = 4

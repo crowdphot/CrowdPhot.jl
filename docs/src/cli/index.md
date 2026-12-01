@@ -131,13 +131,13 @@ name (`list`), a key of the table that section describes.
   options).
 - Two keys that make the same choice in different ways (`file` and `model` of `[photometry.image.psf]`, say) are an
   error naming both: which one was meant can't be told.
-- A key that the chosen mode ignores (`kernel_rad` with `[detector].method = "dolphot"`, say) gives a warning naming
+- A key that the chosen mode ignores (`kernel_rad` with `[detection].method = "dolphot"`, say) gives a warning naming
   the key, the table it was set in and why it has no effect, and the run goes on. Only keys written in the file are
   checked, so a default never warns. An ignored key is left out of the options the stage records, written or not, so
   changing it does not make a finished unit [stale](@ref cli_stale). So far these are `kernel_rad` unless
-  `[detector].method` is `"matched_filter"`, and with the matched filter, whose aperture is its box and which
+  `[detection].method` is `"matched_filter"`, and with the matched filter, whose aperture is its box and which
   computes no χ², `aperture_rad_fwhm`, `chi2_rad_fwhm` and `model_error`.
-- Option tables mirror the Julia option types (`JointLoopOptions`, `JointFitOptions`, `JointDetector`,
+- Option tables mirror the Julia option types (`JointLoopOptions`, `JointFitOptions`, `JointDetectionOptions`,
   `PSFRefineOptions`), and are read by the same code that reads a plan file's options, so the two can't differ.
   The reference of every key, type and default will be generated from those types. The fitter's own checks of its
   options (an `accept` or a PSF refinement `gauge` it doesn't know, say) run when the configuration is read, so a
@@ -153,7 +153,7 @@ name (`list`), a key of the table that section describes.
 | `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `loader`, how each image's loader is chosen (`"auto"`, the default: by the file's content; or `"roman"` or `"generic_fits"` for every image) ([Images and loaders](@ref cli_images)) |
 | `[images.roman]`, `[images.generic_fits]` | each loader's options, for the images it reads ([Roman](@ref cli_roman_loader), [generic FITS](@ref cli_generic_loader)) |
 | `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
-| `[loop]`, `[fit]`, `[detector]` | the fitting options every fitting stage starts from |
+| `[loop]`, `[fit]`, `[detection]` | the fitting options every fitting stage starts from |
 
 The images and their loader are run-wide because every stage that reads pixels (`photometry image`, `photometry
 joint`) must read them the same way: the same masks, the same errors. The astrometric reference and the fit
@@ -165,7 +165,7 @@ on). A stage's options start from the defaults of its Julia function, which are 
 then the top-level tables apply; then its own tables. Each stage writes its fully merged options into its record, so
 the options a stage used are always stated in one place.
 
-Tables merge key by key, including the tables of options inside them (`[loop.background]` and its `bkg_kws`): a
+Tables merge key by key, including the tables of options inside them (`[loop.background]`): a
 stage's `[photometry.image.loop.background]` that sets `bkg_box_size` keeps the run-wide `bkg_estimator`. An option
 whose value is itself a table, such as `band_weights` or an estimator given with its parameters (`{type =
 "MMMBackground", median_factor = 3.0}`), is one value, and a stage's table replaces it whole: the parameters of two

@@ -348,7 +348,7 @@ function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; t
                                  product_eltype, backend, T, columns)
         bands = plan.bands
         _check_bands(bands, plan.columns); _check_epochs(images, plan.columns)
-        K = o.detector.detection_oversampling; grid = oversample(frame, K)
+        K = o.detection.detection_oversampling; grid = oversample(frame, K)
         prods = _assembly(plan.products, images, bands, grid, plan.product_eltype)
         results = []; tiles = []
         for (k, t) in enumerate(plan.tiles)
@@ -482,7 +482,7 @@ function merge_tiles(plan, c::Integer, results)
     rs = [r for r in results if r !== nothing]
     m = _merge_cell(plan, c, rs)
     # the products: the cell's detection grid, each tile's core nodes copied in
-    cell = plan.cells[c]; f = plan.frame; K = plan.options.detector.detection_oversampling; off = first.(cell) .- 1
+    cell = plan.cells[c]; f = plan.frame; K = plan.options.detection.detection_oversampling; off = first.(cell) .- 1
     grid = oversample(TanGrid(f.ra0, f.dec0, f.scale, length(cell[1]), length(cell[2]), f.cy - off[1], f.cx - off[2]), K)
     names = Tuple(p for p in plan.products if p in _MAP_PRODUCTS || p in _COADD_PRODUCTS)
     prods = _assembly(names, (), plan.bands, grid, plan.product_eltype)

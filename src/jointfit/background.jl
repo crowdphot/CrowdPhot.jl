@@ -480,8 +480,9 @@ Asynchronous: nothing is synchronized with the host.
 """
 function background2d!(bkg::AbstractMatrix{T}, rms::AbstractMatrix{T}, resid::AbstractMatrix, box_size;
         estimator = SExtractorBackground(), rms_estimator = MADStdRMS(), mask = nothing,
-        coverage_mask = nothing, fill_value::Real = 0, filter_size = (3, 3),
-        exclude_percentile::Real = 10.0, sigma = 3.0, maxiters::Integer = 10, mesh = nothing) where {T}
+        coverage_mask = nothing, fill_value::Real = _BACKGROUND_DEFAULTS.fill_value, filter_size = _BACKGROUND_DEFAULTS.filter_size,
+        exclude_percentile::Real = _BACKGROUND_DEFAULTS.exclude_percentile, sigma = _BACKGROUND_DEFAULTS.sigma,
+        maxiters::Integer = _BACKGROUND_DEFAULTS.maxiters, mesh = nothing) where {T}
     H, W = size(resid)
     size(bkg) == size(rms) == (H, W) || throw(DimensionMismatch("bkg and rms must match resid"))
     for (m, name) in ((mask, "mask"), (coverage_mask, "coverage_mask"))

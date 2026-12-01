@@ -39,7 +39,7 @@ with(o::PSFRefineOptions; kw...) = PSFRefineOptions(; (f => getfield(o, f) for f
 function run_state(imgs, frame, lo; T = Float64)
     sc = JointScene(imgs, frame; T); psfs = [im.psf for im in imgs]; offs = [Float64.(im.origin) for im in imgs]; f = lo.fit
     rt = J.RadiusTable(sc, psfs, [im.weight for im in imgs]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
-    jd = J.JointDetection(sc, psfs, offs, lo.detector; weights = lo.band_weights)
+    jd = J.JointDetection(sc, psfs, offs, lo.detection; weights = lo.band_weights)
     det_data = similar(sc.data); det_iv = similar(sc.data)
     ivs = [median(filter(w -> isfinite(w) && w > 0, vec(im.weight))) for im in imgs]
     tmpl = lo.gate > 0 ? J.wing_template(jd, sc, ivs; data = det_data, iv = det_iv) : nothing

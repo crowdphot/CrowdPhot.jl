@@ -16,7 +16,7 @@ _toml(x::Union{Tuple, AbstractVector}) = Any[_toml(y) for y in x]
 _toml(x::UnitRange{Int}) = [first(x), last(x)]     # `PSFRefineOptions.passes`, as its first and last
 _toml(x::AbstractDict) = Dict{String, Any}(string(k) => _toml(v) for (k, v) in x)
 _toml(x::NamedTuple) = Dict{String, Any}(string(k) => _toml(v) for (k, v) in pairs(x))
-_toml(x::Union{JointLoopOptions, JointDetector, JointFitOptions, PSFRefineOptions}) = Dict{String, Any}(string(f) => _toml(getfield(x, f)) for f in fieldnames(typeof(x)))
+_toml(x::Union{JointLoopOptions, JointDetectionOptions, JointFitOptions, PSFRefineOptions}) = Dict{String, Any}(string(f) => _toml(getfield(x, f)) for f in fieldnames(typeof(x)))
 function _toml(x::Union{CrowdPhot.Background.AbstractBackgroundEstimator, CrowdPhot.Background.AbstractBackgroundRMSEstimator})
     E = typeof(x)
     parentmodule(E) === CrowdPhot.Background || throw(ArgumentError("a plan can name only CrowdPhot.Background's estimators, not $E"))
@@ -61,7 +61,7 @@ function _option_value(FT, v, path; strict)
     v == "nothing" && Nothing <: FT && return nothing
     FT <: _ESTIMATOR && return _estimator(FT, v, path; strict)
     if v isa AbstractDict
-        for S in (JointDetector, JointFitOptions, PSFRefineOptions)
+        for S in (JointDetectionOptions, JointFitOptions, PSFRefineOptions)
             S <: FT && return _options_from(S, v, path * "."; strict)
         end
         FT <: AbstractDict && return FT(Symbol(k) => _option_value(valtype(FT), x, "$path.$k"; strict) for (k, x) in v)   # band_weights
@@ -112,7 +112,7 @@ end
 """
     read_options(T, table; strict = false, prefix = "") -> T
 
-The options struct `T` (`JointLoopOptions`, `JointFitOptions`, `JointDetector` or `PSFRefineOptions`) from a
+The options struct `T` (`JointLoopOptions`, `JointFitOptions`, `JointDetectionOptions` or `PSFRefineOptions`) from a
 TOML table: each key converted by its field's declared type, `"nothing"` as `nothing` where the type allows it,
 nested option structs from nested tables, Symbols from strings, a `UnitRange` from `[first, last]`, and
 background estimators by name.  An unknown key, or a value of the wrong type, throws an `ArgumentError` naming
@@ -120,13 +120,13 @@ the key, after `prefix` (a configuration's table, `"[loop]."`); a missing key ta
 (a file that records every field) throws.  This is the reader plan files use, so options read from a configuration
 and from a plan can't differ.  [`options_table`](@ref) writes the table back.
 """
-read_options(::Type{T}, table::AbstractDict; strict::Bool = false, prefix::AbstractString = "") where {T <: Union{JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions}} =
+read_options(::Type{T}, table::AbstractDict; strict::Bool = false, prefix::AbstractString = "") where {T <: Union{JointLoopOptions, JointFitOptions, JointDetectionOptions, PSFRefineOptions}} =
     _options_from(T, table, prefix; strict)
 
 """
     option_subtables(T) -> Vector{String}
 
-The options of `T` that are tables of options (as dotted paths: `["background", "background.bkg_kws"]` for
+The options of `T` that are tables of options (as dotted paths: `["background"]` for
 `JointLoopOptions`), as opposed to options whose value is a table (`band_weights`, an estimator with its parameters).
 A configuration that layers tables merges these key by key, and replaces the others whole.
 """
@@ -152,7 +152,7 @@ end
 The options struct `x` as a TOML table that [`read_options`](@ref) reads back: every field, `nothing` as
 `"nothing"`, Symbols as strings, a `UnitRange` as `[first, last]`, background estimators by name.
 """
-options_table(x::Union{JointLoopOptions, JointFitOptions, JointDetector, PSFRefineOptions}) = _toml(x)
+options_table(x::Union{JointLoopOptions, JointFitOptions, JointDetectionOptions, PSFRefineOptions}) = _toml(x)
 
 # ---- the plan's tables ----
 

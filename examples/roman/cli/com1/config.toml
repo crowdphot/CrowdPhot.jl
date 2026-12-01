@@ -37,15 +37,13 @@ min_growth = 0.01               # after pass 3, stop once a pass adds at most th
 bkg_box_size = 20               # the mesh's box side (native px, full width): smaller follows structure but absorbs more starlight
 bkg_estimator = "SExtractorBackground"   # estimator for each box's level
 bkg_rms_estimator = "MADStdRMS"          # estimator for each box's noise
-
-[loop.background.bkg_kws]       # keywords passed to the background routine
 filter_size = 3                 # the median filter over the mesh (boxes)
 sigma = 3.0                     # the clipping of each box's pixels (σ)
 
 [fit]
 fit_rad = 3                     # each source's fit stamp half-width (native px): a (2 fit_rad + 1)² stamp
 
-[detector]
+[detection]
 method = "dolphot"              # "dolphot": a PSF fit at each pixel; "matched_filter": a box filter, faster, less sensitive
 aperture_rad_fwhm = 1.4         # the detection fit's aperture radius, in FWHM
 model_error = 0.055             # the PSF model's error, as a fraction of the signal, used in the detection χ²

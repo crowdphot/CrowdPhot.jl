@@ -85,7 +85,8 @@ The image: every field of [`load_metadata`](@ref) (with the same options), read 
   `:measured` is SExtractor's: ``\\sigma^2 = \\sigma_\\mathrm{bkg}^2 + \\max(d - B, 0)/g``; `:detector` is DOLPHOT's:
   ``\\sigma^2 = \\max(d, B)/g + r^2/g^2``, both by `calc_total_error`.
 - `background`: the background options, as `JointLoopOptions`' `background` (`bkg_box_size`, `bkg_estimator`,
-  `bkg_rms_estimator`, `bkg_kws`), for the background level and RMS the computed errors use.
+  `bkg_rms_estimator`, and the mesh's settings, such as `filter_size`), for the background level and RMS the computed
+  errors use.
 - `saturate_key`: the keyword holding the level at or above which a pixel is masked; no masking when the header lacks
   it.
 - `bad_pixels`: a mask, nonzero pixels masked: an HDU of the file (by name or number), or a file, whose first

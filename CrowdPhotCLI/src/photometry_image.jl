@@ -3,7 +3,7 @@
 # history of its passes.  So far every image starts from its Roman CRDS ePSF; the other starts, the astrometric fit,
 # `products` and `columns` are not built yet.
 
-const IMAGE_STAGE_KEYS = ("products", "columns", "backend", "precision", "psf", "loop", "fit", "detector", "psf_refine", "astrometry")
+const IMAGE_STAGE_KEYS = ("products", "columns", "backend", "precision", "psf", "loop", "fit", "detection", "psf_refine", "astrometry")
 const PSF_START_KEYS = ("spectral_type", "defocus", "ipc", "pixel_integration")
 const PSF_LATER_KEYS = ("file", "format", "model", "broaden", "oversampling", "size", "nodes", "bootstrap", "check_constant")
 const IMAGE_CATALOG_VERSION = 1

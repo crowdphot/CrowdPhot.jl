@@ -10,7 +10,7 @@ struct Config
 end
 
 const RUN_KEYS = ("run_dir", "backend", "precision")
-const RUN_TABLES = ("images", "astrometry", "loop", "fit", "detector")
+const RUN_TABLES = ("images", "astrometry", "loop", "fit", "detection")
 # every stage's table, built or not, so that every command knows them all
 const STAGE_TABLES = ["query", "photometry.image", "register", "plan", "photometry.joint", "merge"]
 
@@ -164,9 +164,9 @@ end
 # ---- the fitting options ----
 
 # The tables of fitting options every fitting stage starts from, and the option type each mirrors.  `[loop]` is
-# `JointLoopOptions` without its `fit`, `detector` and `psf_refine`, which have tables of their own.
-const FIT_TABLES = ("loop" => JointLoopOptions, "fit" => JointFitOptions, "detector" => JointDetector)
-const LOOP_ELSEWHERE = ("fit" => "[fit]", "detector" => "[detector]", "psf_refine" => "the stage's psf_refine table")
+# `JointLoopOptions` without its `fit`, `detection` and `psf_refine`, which have tables of their own.
+const FIT_TABLES = ("loop" => JointLoopOptions, "fit" => JointFitOptions, "detection" => JointDetectionOptions)
+const LOOP_ELSEWHERE = ("fit" => "[fit]", "detection" => "[detection]", "psf_refine" => "the stage's psf_refine table")
 
 # The keys of each table that are tables of options (merged key by key across tables), as opposed to options whose
 # value is a table (`band_weights`, an estimator with parameters), which a stage's table replaces whole.
@@ -183,15 +183,15 @@ struct IgnoredKey
     ignored::Function
     why::String
 end
-# From JointDetector's docstring and its banks (`_bank` in detect.jl): `kernel_rad` sets the matched filter's box and
+# From JointDetectionOptions's docstring and its banks (`_bank` in detect.jl): `kernel_rad` sets the matched filter's box and
 # nothing else; the matched filter's aperture is that box (not `aperture_rad_fwhm`), and it computes no χ², which is
 # all `chi2_rad_fwhm` and `model_error` enter.
-const _MF = "[detector].method is \"matched_filter\""
+const _MF = "[detection].method is \"matched_filter\""
 const IGNORED_KEYS = [
-    IgnoredKey("detector", "kernel_rad", o -> o.detector.method !== :matched_filter, "it is the matched filter's, and [detector].method is not \"matched_filter\""),
-    IgnoredKey("detector", "aperture_rad_fwhm", o -> o.detector.method === :matched_filter, "$_MF, whose aperture is its box (kernel_rad)"),
-    IgnoredKey("detector", "chi2_rad_fwhm", o -> o.detector.method === :matched_filter, "$_MF, which computes no χ²"),
-    IgnoredKey("detector", "model_error", o -> o.detector.method === :matched_filter, "$_MF, which computes no χ²"),
+    IgnoredKey("detection", "kernel_rad", o -> o.detection.method !== :matched_filter, "it is the matched filter's, and [detection].method is not \"matched_filter\""),
+    IgnoredKey("detection", "aperture_rad_fwhm", o -> o.detection.method === :matched_filter, "$_MF, whose aperture is its box (kernel_rad)"),
+    IgnoredKey("detection", "chi2_rad_fwhm", o -> o.detection.method === :matched_filter, "$_MF, which computes no χ²"),
+    IgnoredKey("detection", "model_error", o -> o.detection.method === :matched_filter, "$_MF, which computes no χ²"),
 ]
 
 # t2's keys over t1's, recursing into the nested option tables `nested` (dotted paths relative to here).
@@ -206,7 +206,7 @@ function _merge_options(t1, t2, nested, prefix = "")
 end
 
 # Read table `t` (named `table`) as option type T, so that a bad key or value is reported in the table that has it:
-# the reader names the key after the table (`option [loop].x: ...`), and an option type's own check (JointDetector's
+# the reader names the key after the table (`option [loop].x: ...`), and an option type's own check (JointDetectionOptions's
 # `method`, say) is given the table here.
 function _read_options(::Type{T}, t, table::AbstractString) where {T}
     try
@@ -222,9 +222,9 @@ end
     fitting_options(cfg, stage_table; psf_refine = false) -> (options, record)
 
 The fitting options of the stage whose table is `stage_table` (`""`: the run-wide ones alone): the `JointLoopOptions` from the option types'
-defaults, then the top-level `[loop]`, `[fit]` and `[detector]`, then the stage's own `[<stage>.loop]`, ... over
+defaults, then the top-level `[loop]`, `[fit]` and `[detection]`, then the stage's own `[<stage>.loop]`, ... over
 single keys.  With `psf_refine`, the stage's `[<stage>.psf_refine]` table turns PSF refinement on.  `record` is the
-options as the stage records them: every one, defaults included, by table (`loop`, `fit`, `detector`, and
+options as the stage records them: every one, defaults included, by table (`loop`, `fit`, `detection`, and
 `<stage>.psf_refine`, `"nothing"` when off), without the keys the chosen mode ignores (each of which, if written in
 the file, gives a warning).
 """
@@ -249,7 +249,7 @@ function fitting_options(cfg::Config, stage_table::AbstractString; psf_refine::B
     end
     full = merged["loop"]
     full["fit"] = merged["fit"]
-    full["detector"] = merged["detector"]
+    full["detection"] = merged["detection"]
     if psf_refine
         pr = subtable(cfg, "$stage_table.psf_refine")
         pr === nothing || (check_keys(pr, "$stage_table.psf_refine", string.(fieldnames(PSFRefineOptions))); _read_options(PSFRefineOptions, pr, "$stage_table.psf_refine"))
@@ -264,8 +264,8 @@ function fitting_options(cfg::Config, stage_table::AbstractString; psf_refine::B
         cli_error("the fitting options$(isempty(stage_table) ? "" : " of [$stage_table]"): $(err.msg)")
     end
     rec = options_table(options)
-    record = Dict{String, Any}("loop" => Dict{String, Any}(k => v for (k, v) in rec if k ∉ ("fit", "detector", "psf_refine")),
-                               "fit" => rec["fit"], "detector" => rec["detector"])
+    record = Dict{String, Any}("loop" => Dict{String, Any}(k => v for (k, v) in rec if k ∉ ("fit", "detection", "psf_refine")),
+                               "fit" => rec["fit"], "detection" => rec["detection"])
     psf_refine && (record["$stage_table.psf_refine"] = rec["psf_refine"])
     for r in IGNORED_KEYS
         r.ignored(options) || continue

@@ -112,12 +112,12 @@ end
         bkg_estimator = {type = "MMMBackground", median_factor = 3.0, mean_factor = 2.0}
         [fit]
         fit_rad = 4
-        [detector]
+        [detection]
         method = "dolphot"
         [photometry.image.loop]
         min_growth = 0.002
         band_weights = {F158 = 1.0}
-        [photometry.image.loop.background.bkg_kws]
+        [photometry.image.loop.background]
         sigma = "nothing"
         [photometry.image.fit]
         fit_rad = 5
@@ -128,10 +128,10 @@ end
     o, rec = fitting_options(cfg, "photometry.image"; psf_refine = true)
     @test o.max_iter == 20 && o.min_growth == 0.002 && o.fit.fit_rad == 5 && o.detect_sigma == JointLoopOptions().detect_sigma
     # nested option tables merge key by key; a table-valued option (band_weights, an estimator) is replaced whole
-    @test o.background.bkg_box_size == 30 && o.background.bkg_kws.sigma === nothing && o.background.bkg_estimator isa CrowdPhotCLI.CrowdPhot.Background.MMMBackground
+    @test o.background.bkg_box_size == (30, 30) && o.background.sigma === nothing && o.background.bkg_estimator isa CrowdPhotCLI.CrowdPhot.Background.MMMBackground
     @test o.band_weights == Dict(:F158 => 1.0)
     @test o.psf_refine.window == 3
-    @test sort!(collect(keys(rec))) == ["detector", "fit", "loop", "photometry.image.psf_refine"]
+    @test sort!(collect(keys(rec))) == ["detection", "fit", "loop", "photometry.image.psf_refine"]
     @test rec["loop"]["max_iter"] == 20 && !haskey(rec["loop"], "fit") && rec["fit"]["fit_rad"] == 5 && rec["photometry.image.psf_refine"]["window"] == 3
     # the run-wide options alone; without psf_refine the stage's table isn't read
     o2, rec2 = fitting_options(cfg, "")
@@ -141,7 +141,7 @@ end
                         ("[photometry.image.fit]\nfit_rad = \"big\"\n", "option [photometry.image.fit].fit_rad: \"big\" is not a Int"),
                         ("[loop]\nfit = {fit_rad = 3}\n", "[loop].fit: set these options in [fit]"),
                         ("[loop]\npsf_refine = {window = 3}\n", "[loop].psf_refine: set these options in the stage's psf_refine table"),
-                        ("[detector]\nmethod = \"psf\"\n", "[detector]: method must be :dolphot or :matched_filter"),
+                        ("[detection]\nmethod = \"psf\"\n", "[detection]: method must be :dolphot or :matched_filter"),
                         ("[loop.background]\nbkg_box_size = \"x\"\n", "option [loop].background.bkg_box_size"),
                         ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"),
                         ("[loop]\naccept = \"typo\"\n", "the fitting options of [photometry.image]: accept must be :nu or :snm"),
@@ -151,14 +151,14 @@ end
     end
 
     # a key the chosen mode ignores: a warning naming it and its table, written or not it is left out of the record
-    _, f = scratch_run(BASE * "[detector]\nkernel_rad = 7\n[photometry.image.detector]\nkernel_rad = 8\n")
-    o3, rec3 = @test_logs (:warn, "[detector].kernel_rad has no effect: it is the matched filter's, and [detector].method is not \"matched_filter\"") (:warn, r"\[photometry.image.detector\].kernel_rad has no effect") fitting_options(load_config(f), "photometry.image")
-    @test o3.detector.kernel_rad == 8 && !haskey(rec3["detector"], "kernel_rad")
+    _, f = scratch_run(BASE * "[detection]\nkernel_rad = 7\n[photometry.image.detection]\nkernel_rad = 8\n")
+    o3, rec3 = @test_logs (:warn, "[detection].kernel_rad has no effect: it is the matched filter's, and [detection].method is not \"matched_filter\"") (:warn, r"\[photometry.image.detection\].kernel_rad has no effect") fitting_options(load_config(f), "photometry.image")
+    @test o3.detection.kernel_rad == 8 && !haskey(rec3["detection"], "kernel_rad")
     _, f = scratch_run(BASE)
-    @test !haskey(fitting_options(load_config(f), "photometry.image")[2]["detector"], "kernel_rad")
-    _, f = scratch_run(BASE * "[detector]\nmethod = \"matched_filter\"\nchi2_rad_fwhm = 2.0\nkernel_rad = 4\nmodel_error = 0.1\n")
-    o4, rec4 = @test_logs (:warn, r"\[detector\].chi2_rad_fwhm has no effect: .*which computes no χ²") (:warn, r"\[detector\].model_error has no effect") fitting_options(load_config(f), "photometry.image")
-    @test rec4["detector"]["kernel_rad"] == 4 && all(k -> !haskey(rec4["detector"], k), ("chi2_rad_fwhm", "model_error", "aperture_rad_fwhm"))
+    @test !haskey(fitting_options(load_config(f), "photometry.image")[2]["detection"], "kernel_rad")
+    _, f = scratch_run(BASE * "[detection]\nmethod = \"matched_filter\"\nchi2_rad_fwhm = 2.0\nkernel_rad = 4\nmodel_error = 0.1\n")
+    o4, rec4 = @test_logs (:warn, r"\[detection\].chi2_rad_fwhm has no effect: .*which computes no χ²") (:warn, r"\[detection\].model_error has no effect") fitting_options(load_config(f), "photometry.image")
+    @test rec4["detection"]["kernel_rad"] == 4 && all(k -> !haskey(rec4["detection"], k), ("chi2_rad_fwhm", "model_error", "aperture_rad_fwhm"))
 end
 
 @testset "images" begin
@@ -347,9 +347,9 @@ end
 @testset "stale" begin
     old = Dict{String, Any}("loop" => Dict{String, Any}("max_iter" => 20, "background" => Dict{String, Any}("bkg_box_size" => 30)),
                             "precision" => "float32", "x" => Dict{String, Any}("exclude" => ["a"]))
-    new = Dict{String, Any}("loop" => Dict{String, Any}("max_iter" => 30, "background" => Dict{String, Any}("bkg_box_size" => 30, "bkg_kws" => Dict{String, Any}("sigma" => 3.0))),
+    new = Dict{String, Any}("loop" => Dict{String, Any}("max_iter" => 30, "background" => Dict{String, Any}("bkg_box_size" => 30, "sigma" => 3.0)),
                             "precision" => "float64", "x" => Dict{String, Any}("exclude" => ["a", "b"]))
-    @test option_changes(old, new) == ["[loop].background.bkg_kws.sigma: (not set) → 3.0", "[loop].max_iter: 20 → 30",
+    @test option_changes(old, new) == ["[loop].background.sigma: (not set) → 3.0", "[loop].max_iter: 20 → 30",
                                        "precision: \"float32\" → \"float64\"", "[x].exclude: [\"a\"] → [\"a\", \"b\"]"]
     @test isempty(option_changes(old, deepcopy(old)))
     @test isempty(option_changes(Dict{String, Any}("a" => Dict{String, Any}("v" => NaN)), Dict{String, Any}("a" => Dict{String, Any}("v" => NaN))))
@@ -418,7 +418,7 @@ const RUNS = Ref(0)
 register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = :image, parallel = true, fits = true,
     settings = function (cfg)
         t = subtable(cfg, "placeholder")
-        check_keys(t, "placeholder", ("backend", "precision", "value", "exclude", "loop", "fit", "detector"))
+        check_keys(t, "placeholder", ("backend", "precision", "value", "exclude", "loop", "fit", "detection"))
         value = setting(t, "placeholder", "value", Int; default = 1)
         exclude = name_list(cfg, setting(t, "placeholder", "exclude", Union{String, Vector{String}}; default = String[]), "[placeholder].exclude")
         options, record = fitting_options(cfg, "placeholder")
@@ -598,10 +598,10 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
 end
 
 @testset "commands" begin
-    dir, file = scratch_run(BASE * "[loop]\nmax_iter = 20\n[detector]\nkernel_rad = 7\n[photometry.image.loop]\nmin_growth = 0.002\n[placeholder]\nvalue = 2\n")
+    dir, file = scratch_run(BASE * "[loop]\nmax_iter = 20\n[detection]\nkernel_rad = 7\n[photometry.image.loop]\nmin_growth = 0.002\n[placeholder]\nvalue = 2\n")
     code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
     @test code == 0 && occursin("images: 2 from", text) && occursin("[loop].max_iter: 10 → 20", text) && occursin("[loop].min_growth: 0.01 → 0.002", text)
-    @test occursin("[detector].kernel_rad has no effect", text) && occursin("[placeholder]:\n", text) && occursin("its settings: ok", text) && occursin("no problems found", text)
+    @test occursin("[detection].kernel_rad has no effect", text) && occursin("[placeholder]:\n", text) && occursin("its settings: ok", text) && occursin("no problems found", text)
     @test count("kernel_rad has no effect", text) == 1
     write(file, BASE * "[loop]\nmax_iters = 20\n[placeholder]\nvalue = \"two\"\n[photometry.image]\nbackend = \"tpu\"\n")
     code, text = capture(() -> CrowdPhotCLI.main(["check", file]))

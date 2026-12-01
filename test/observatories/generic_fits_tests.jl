@@ -111,7 +111,7 @@ end
         @test_throws "needs `read_noise_key`" load_image(pf; errors = (; source = :detector, gain_key = "GAIN"))
         @test_throws "errors.source must be :map, :measured or :detector" load_image(p; errors = (; source = :guess))
         @test_throws "load_image needs `errors`" load_image(p)
-        @test_throws "unsupported joint background keyword" load_image(p; errors = meas(), background = (; box = 10))
+        @test_throws "unsupported background keyword(s) box" load_image(p; errors = meas(), background = (; box = 10))
     end
 end
 
@@ -148,7 +148,7 @@ end
         @test load_metadata(pn).band === nothing
         @test_throws "has no band: its header has no FILTER" load_image(pn; o...)
         # the background's own keywords only: a mask there would replace the loader's
-        @test_throws "unsupported background bkg_kws keyword(s) mask" load_image(p; errors = meas(), background = (; bkg_kws = (; mask = falses(ny, nx))))
+        @test_throws "unsupported background keyword(s) mask" load_image(p; errors = meas(), background = (; mask = falses(ny, nx)))
         # compressed files, written by CFITSIO: gzip, and tile compression (whose HDUs are found by their own names)
         gz = joinpath(dir, "m.fits.gz")
         FITSIO.FITS(gz, "w") do f
