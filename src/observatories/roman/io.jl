@@ -310,8 +310,8 @@ The metadata of a Roman WFI Level 2 file, without reading its pixels:
   lacks either time;
 - `observer`: Roman's barycentric position in AU, on EME2000's axes (ICRS's within 0.03 arcsec), from
   `meta.ephemeris`, carried by its velocity from the ephemeris's time to `epoch` when both are given (the ephemeris's
-  time is within seconds of the exposure, in which Roman moves under 1e-6 AU); `nothing` when the file has no ephemeris
-  or its position is not finite.
+  time is within seconds of the exposure, in which Roman moves under 1e-6 AU); `nothing` when the file has no ephemeris,
+  its position is not finite, or its frame is not EME2000 (with a warning naming the frame).
 
 [`load_image`](@ref) returns the same values, read by the same code.
 """
@@ -342,9 +342,13 @@ function _observer(meta, epoch, fname)
     known(v) = v isa Real && isfinite(v)
     pos = [get(e, "spatial_" * c, nothing) for c in ("x", "y", "z")]
     all(known, pos) || return nothing
-    frame = get(e, "ephemeris_reference_frame", "EME2000")
-    uppercase(String(string(frame))) in ("EME2000", "ICRS", "J2000") ||
-        throw(ArgumentError("$fname: meta.ephemeris is in the frame $(repr(String(string(frame)))), not EME2000"))
+    frame = String(string(get(e, "ephemeris_reference_frame", "EME2000")))
+    # a frame not known (simulated files write "?") gives no position, as a file without an ephemeris: only the
+    # astrometric fit needs it, and it falls back with its own warning
+    if !(uppercase(frame) in ("EME2000", "ICRS", "J2000"))
+        @warn "$fname: meta.ephemeris is in the frame $(repr(frame)), not EME2000: the file gives no observer position"
+        return nothing
+    end
     p = SVector{3, Float64}(pos...)
     vel = [get(e, "velocity_" * c, nothing) for c in ("x", "y", "z")]
     t = get(e, "time", nothing)

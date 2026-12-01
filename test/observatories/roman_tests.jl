@@ -506,7 +506,8 @@ end
         @test abs((load_metadata(q).epoch - epoch) * 86400 + 69.184) < 1e-3
         q = with_meta(OrderedDict("exposure" => OrderedDict("start_time" => tag(t0), "end_time" => tag(t1)),
                                   "ephemeris" => merge(eph, OrderedDict("ephemeris_reference_frame" => "GALACTIC"))))
-        @test_throws "meta.ephemeris is in the frame \"GALACTIC\", not EME2000" load_metadata(q)
+        md = @test_logs (:warn, r"meta.ephemeris is in the frame \"GALACTIC\", not EME2000: the file gives no observer position") load_metadata(q)
+        @test md.observer === nothing && isfinite(md.epoch)
         # the top-level functions, with the loader chosen by the file's content
         @test CrowdPhot.load_image(pathm; roman = (; area = nothing)).data == l2u.data
         @test CrowdPhot.load_metadata(pathm).epoch === l2m.epoch
