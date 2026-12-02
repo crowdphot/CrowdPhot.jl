@@ -93,10 +93,27 @@ function CrowdPhot.write_catalog(path::AbstractString, columns; units::AbstractD
     return path
 end
 
-function CrowdPhot.read_catalog(path::AbstractString)
+function CrowdPhot.read_catalog(path::AbstractString; ranges::Union{Nothing, Pair{<:AbstractString}} = nothing)
     ds = Parquet2.Dataset(path)
-    cols = map(collect, Tables.columntable(ds))
-    return cols, Dict{String, String}(String(k) => String(v) for (k, v) in Parquet2.metadata(ds))
+    meta = Dict{String, String}(String(k) => String(v) for (k, v) in Parquet2.metadata(ds))
+    ranges === nothing && return map(collect, Tables.columntable(ds)), meta
+    column, rs = ranges
+    # the columns, empty, from the file's schema, without reading its data
+    none() = (s = Tables.schema(ds); NamedTuple{s.names}(Tuple(Vector{T}(undef, 0) for T in s.types)))
+    rs = [(a, b) for (a, b) in rs if a < b]            # [a, a) holds nothing
+    isempty(rs) && return none(), meta
+    # a group can hold a row in [a, b) unless its statistics say otherwise; a group without them (or with NaN bounds,
+    # which compare false with everything) is read
+    unknown(v) = v === nothing || (v isa AbstractFloat && isnan(v))
+    function wanted(g)
+        s = Parquet2.ColumnStatistics(Parquet2.Column(g, column))
+        (unknown(s.min) || unknown(s.max)) && return true
+        return any(((a, b),) -> s.min < b && s.max >= a, rs)
+    end
+    groups = filter(wanted, Parquet2.rowgroups(ds))
+    isempty(groups) && return none(), meta
+    parts = [map(collect, Tables.columntable(g)) for g in groups]
+    return map((cs...) -> reduce(vcat, collect(cs)), parts...), meta
 end
 
 end # module

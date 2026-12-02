@@ -17,6 +17,15 @@ const GAIA_DR3_COLUMNS = ["source_id", "ra", "dec", "parallax", "pmra", "pmdec",
 "The `source_id` range of the nested HEALPix pixel `p` at `level` (12 or less): `[first, stop)`."
 gaia_source_range(level::Integer, p::Integer) = (s = 59 - 2level; (Int64(p) << s, Int64(p + 1) << s))
 
+"""
+    gaia_source_ranges(pixels, level) -> Vector{Tuple{Int64, Int64}}
+
+The `source_id` ranges `[first, stop)` of the nested HEALPix `pixels` at `level` (any order, repeats allowed), runs of
+consecutive pixels merged into one range: in a catalog sorted by `source_id`, the rows those pixels hold.
+"""
+gaia_source_ranges(pixels, level::Integer) =
+    [(gaia_source_range(level, first(r))[1], gaia_source_range(level, last(r))[2]) for r in healpix_ranges(collect(pixels))]
+
 "The nested HEALPix pixel at `level` (12 or less) that a Gaia `source_id` encodes."
 gaia_pixel(source_id::Integer, level::Integer) = Int(source_id >> (59 - 2level))
 
@@ -113,12 +122,11 @@ function query_gaia_dr3(area::SkyArea; level::Integer = 10, where::Union{Nothing
     end
 
     cover = healpix_cover(area, level; pad)
-    runs = healpix_ranges(collect(keys(cover)))
+    runs = gaia_source_ranges(keys(cover), level)
     @info "Gaia DR3: $(length(cover)) level-$level HEALPix pixels in $(length(runs)) runs; counting"
     # each run's counts packed into ranges of at most `limit` rows, which together span the run
     ranges = Tuple{Int64, Int64, Int}[]
-    for (run, cells) in zip(runs, _each(r -> counts(gaia_source_range(level, first(r))[1], gaia_source_range(level, last(r))[2], level), runs, concurrency))
-        a, b = gaia_source_range(level, first(run))[1], gaia_source_range(level, last(run))[2]
+    for ((a, b), cells) in zip(runs, _each(((a, b),) -> counts(a, b, level), runs, concurrency))
         lo, n = a, 0
         for (clo, _, cn) in cells
             if n + cn > limit

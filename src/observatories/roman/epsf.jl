@@ -1,4 +1,11 @@
 """
+The width (pixels) of a Roman detector's reference-pixel border, which an L2 image leaves out: STPSF's detector pixels,
+and so the node positions of CRDS's ePSF files, are 0-based pixels of the detector with it (`border` of
+[`CrowdPhot.PSF.read_stpsf`](@ref) and `write_stpsf`).
+"""
+const REFERENCE_BORDER = 4
+
+"""
     crds_gridded_epsf(path; defocus=0, spectral_type="G2V", psf_subtype="psf",
                       origin=nothing, normalize=false,
                       pixel_integration=:exact) -> GriddedPSFModel
@@ -100,5 +107,5 @@ function crds_gridded_epsf(path::AbstractString;
     # (4088 x 4088; the L2 file keeps the border in `border_ref_pix_*`), so a node's 0-based L2 pixel is its position
     # less 4, and CrowdPhot's 1-based pixel is its position less 3: the nodes above fall on the first, central and
     # last L2 pixels, 1, 2044.5 and 4088.
-    return GriddedPSFModel(psfs, Vector{T}(pixel_y .- 3), Vector{T}(pixel_x .- 3))
+    return GriddedPSFModel(psfs, Vector{T}(pixel_y .+ (1 - REFERENCE_BORDER)), Vector{T}(pixel_x .+ (1 - REFERENCE_BORDER)))
 end

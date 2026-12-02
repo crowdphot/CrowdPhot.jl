@@ -1556,7 +1556,7 @@ function _refine!(st, groups, θh, hd, lo; reserve = nothing, flagged = nothing)
     rt = radii(psfs)
     bk = st.jd.banks
     foreach(KA.unsafe_free!, (bk.P, bk.c, bk.cχ, bk.rng))
-    jd = JointDetection(sc, psfs, st.offs, lo.detector; weights = lo.band_weights)
+    jd = JointDetection(sc, psfs, st.offs, lo.detection; weights = lo.band_weights)
     tmpl = lo.gate > 0 ? wing_template(jd, sc, st.ivs; data = st.det_data, iv = st.det_iv) : nothing
     return merge(st, (; rt, jd, tmpl, psfs)), θh, stats, rows
 end

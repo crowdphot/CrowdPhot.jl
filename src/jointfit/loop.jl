@@ -13,7 +13,7 @@
 """
     JointLoopOptions(; kwargs...)
 
-- `detector = JointDetector()`, `detect_sigma = 5.0`, `accept = :nu`: peaks are thresholded on
+- `detection = JointDetectionOptions()`, `detect_sigma = 5.0`, `accept = :nu`: peaks are thresholded on
   `accept` (`:nu` or `:snm`) at `detect_sigma`
 - `dedup = 1.5`: peak suppression radius (frame px)
 - `gate = 2.0`: wing-gate factor (`0` disables it).  It compares each peak with the brighter
@@ -53,11 +53,13 @@
   Roman fields of 6k to 100k sources, growth after passes 2, 3 and 4 was ~17%, ~2.5% and
   0.3-0.8%, so the default stops after 4 passes at every size.
 - `fit = JointFitOptions()`, `error_neighbors = 8`
-- `background`: the background keywords `bkg_box_size = 20` (native pixels of each image, or `(ny, nx)`; one
-  mesh for the level and RMS maps, in every pass), `bkg_estimator = SExtractorBackground()`,
-  `bkg_rms_estimator = MADStdRMS()`, `bkg_kws = (;)` (the background estimator's settings, any of `fill_value`,
-  `filter_size` in mesh boxes, `exclude_percentile`, `sigma` and `maxiters`); any other key, in `background` or in
-  `bkg_kws`, throws when the options are made.  Pixels with zero fit weight are masked.
+- `background`: the background keywords `bkg_box_size = 20` (the side of a mesh box, native pixels of each image, or
+  `(ny, nx)`; one mesh for the level and RMS maps, in every pass), `bkg_estimator = SExtractorBackground()`,
+  `bkg_rms_estimator = MADStdRMS()`, and the mesh's settings, `Background2D`'s: `fill_value = 0.0`, `filter_size = 3`
+  (the median filter over the mesh, in boxes, or `(ny, nx)`), `exclude_percentile = 10.0`, `sigma = 3.0` (the
+  clipping of each box's pixels; `nothing` clips none) and `maxiters = 10`.  Any other key throws when the options are
+  made.  The options hold every key, the defaults filled in and the sizes as `(ny, nx)`, so options given with or
+  without a default's key are the same.  Pixels with zero fit weight are masked.
 - `device_background = true`: estimate the background on the backend ([`background2d!`]);
   boxes over $MAX_BOX_PIXELS pixels and the biweight estimators use the host `Background2D`
 - `psf_refine = nothing`: a [`PSFRefineOptions`](@ref) refines the PSFs after the fit and prune
@@ -88,7 +90,7 @@
   its fluxes are fitted (detected sources stay free)
 """
 Base.@kwdef struct JointLoopOptions
-    detector::JointDetector = JointDetector()
+    detection::JointDetectionOptions = JointDetectionOptions()
     detect_sigma::Float64 = 5.0
     accept::Symbol = :nu
     dedup::Float64 = 1.5
@@ -113,34 +115,41 @@ Base.@kwdef struct JointLoopOptions
     detect::Bool = true
     initial_prune::Bool = true
     initial_fixed_positions::Bool = false
-    # the background options are checked when the options are made (`_background_settings`, which also resolves them)
+    # the background options are checked, and resolved, when the options are made
     function JointLoopOptions(args...)
-        o = new(args...)
-        _background_settings(o.background)
-        return o
+        i = Base.fieldindex(JointLoopOptions, :background)
+        return new(args[1:(i - 1)]..., _background_resolved(args[i]), args[(i + 1):end]...)
     end
 end
 
-# The `background` keywords and the types a plan reads them as.  `bkg_kws` lists the settings of `Background2D` and
-# `background2d!` every fit takes: their other keywords are the loop's own (`mask`, `coverage_mask`, which a shared
-# `bkg_kws` would replace for every image, `estimator` and `rms_estimator`, which `bkg_estimator` and
-# `bkg_rms_estimator` set) or internal (`mesh`).
-const _BKG_KWS = (; fill_value = Float64, filter_size = Union{Int, NTuple{2, Int}}, exclude_percentile = Float64,
-                   sigma = Union{Nothing, Float64, NTuple{2, Float64}}, maxiters = Int)
+# The `background` keywords, the types a plan reads them as, and their defaults.  Of the keywords of `Background2D` and
+# `background2d!`, the mesh's settings are here; the rest are the loop's own (`mask`, `coverage_mask`, which a shared
+# value would replace for every image, `estimator` and `rms_estimator`, which `bkg_estimator` and `bkg_rms_estimator`
+# set) or internal (`mesh`).  `background2d!` takes its defaults from here.
 const _BACKGROUND_OPTIONS = (; bkg_box_size = Union{Int, NTuple{2, Int}}, bkg_estimator = CrowdPhot.Background.AbstractBackgroundEstimator,
-                              bkg_rms_estimator = CrowdPhot.Background.AbstractBackgroundRMSEstimator, bkg_kws = _BKG_KWS)
+                              bkg_rms_estimator = CrowdPhot.Background.AbstractBackgroundRMSEstimator, fill_value = Float64,
+                              filter_size = Union{Int, NTuple{2, Int}}, exclude_percentile = Float64, sigma = Union{Nothing, Float64, NTuple{2, Float64}},
+                              maxiters = Int)
+const _BACKGROUND_DEFAULTS = (; bkg_box_size = (20, 20), bkg_estimator = CrowdPhot.SExtractorBackground(), bkg_rms_estimator = CrowdPhot.MADStdRMS(),
+                               fill_value = 0.0, filter_size = (3, 3), exclude_percentile = 10.0, sigma = 3.0, maxiters = 10)
 
-# The resolved background keywords, with the single-image loop's defaults; the one check of them, wherever they are
-# given (`JointLoopOptions`, and the generic FITS loader's `background`).
-function _background_settings(kw::NamedTuple)
+_pair(n::Integer) = (Int(n), Int(n))
+_pair(n) = Tuple(Int.(n))
+
+# The background keywords `kw` with every default filled in and the sizes as `(ny, nx)`: the one check of them, wherever
+# they are given (`JointLoopOptions`, and the generic FITS loader's `background`).
+function _background_resolved(kw::NamedTuple)
     bad = setdiff(keys(kw), keys(_BACKGROUND_OPTIONS))
-    isempty(bad) || throw(ArgumentError("unsupported joint background keyword(s) $(join(bad, ", ")); accepted: $(join(keys(_BACKGROUND_OPTIONS), ", "))"))
-    bk = get(kw, :bkg_kws, (;))
-    bk isa NamedTuple || throw(ArgumentError("background bkg_kws must be a NamedTuple, not $(typeof(bk))"))
-    badk = setdiff(keys(bk), keys(_BKG_KWS))
-    isempty(badk) || throw(ArgumentError("unsupported background bkg_kws keyword(s) $(join(badk, ", ")); accepted: $(join(keys(_BKG_KWS), ", "))"))
-    return (; box = get(kw, :bkg_box_size, 20), estimator = get(kw, :bkg_estimator, CrowdPhot.SExtractorBackground()),
-              rms_estimator = get(kw, :bkg_rms_estimator, CrowdPhot.MADStdRMS()), kws = get(kw, :bkg_kws, (;)))
+    isempty(bad) || throw(ArgumentError("unsupported background keyword(s) $(join(bad, ", ")); accepted: $(join(keys(_BACKGROUND_OPTIONS), ", "))"))
+    r = merge(_BACKGROUND_DEFAULTS, kw)
+    return merge(r, (; bkg_box_size = _pair(r.bkg_box_size), filter_size = _pair(r.filter_size)))
+end
+
+# The background keywords `kw` as the estimators take them: the mesh's box, the two estimators, and the mesh's settings.
+function _background_settings(kw::NamedTuple)
+    r = _background_resolved(kw)
+    return (; box = r.bkg_box_size, estimator = r.bkg_estimator, rms_estimator = r.bkg_rms_estimator,
+              kws = (; r.fill_value, r.filter_size, r.exclude_percentile, r.sigma, r.maxiters))
 end
 
 """
@@ -229,7 +238,7 @@ end
 # above it 2-4x.  Detection keeps the level, which absorbs the ePSF's wing and diffraction structure.  The banks do not
 # depend on it.
 _without_level(jd::JointDetection) = (d = jd.det;
-    JointDetection(JointDetector(d.method, d.aperture_rad_fwhm, d.chi2_rad_fwhm, false, d.model_error, d.kernel_rad, d.subpixel_phases,
+    JointDetection(JointDetectionOptions(d.method, d.aperture_rad_fwhm, d.chi2_rad_fwhm, false, d.model_error, d.kernel_rad, d.subpixel_phases,
                                 d.detection_oversampling, d.psf_regions), jd.grid, jd.banks, jd.tptr, jd.timg, jd.wf, jd.tile, jd.ntr))
 
 # Uniform-bucket index answering "is there a point within `sep`?" (strictly, so `sep = 0` finds none).
@@ -483,6 +492,12 @@ times `t_estimate`, `t_solve` and `t_steps`.
 An unknown name, or one whose option is off, throws.  `t_setup`, `t_final` and `t_statistics` (part of `t_final`) are
 the seconds spent.
 
+`show_trace = true` logs the run as it goes (Julia's logging, `@info`, so it goes where the active logger sends it,
+by default stderr): the setup's time, then a table with a row per pass as it ends (the peaks found, the new sources,
+those pruned, the catalog's size, its growth, which the `min_growth` rule stops on, and the pass's seconds),
+with PSF refinement a line per PSF group (its stars, reserved and rejected, and the χ²/dof of the fitted and of the
+reserved stars), and how the passes ended and the final fit's time.
+
 `initial_catalog` starts the run from given sources (a warm start) instead of an empty catalog. Its columns are read
 by name, so it may be a NamedTuple of vectors, a `StructArray` such as a run's `catalog`, or a DataFrame. `u` and `v`
 (frame px) are required; sky positions convert with `world_to_grid(frame, ra, dec)`. A band's `flux_<band>` is its
@@ -499,8 +514,9 @@ given catalog, not a continuation of the run that made it.
 counts `:nimg` and `:coadd_nimg` in `Int32`), at the final catalog (the background and RMS are
 the terminal pass's, the ones the final fit used); `products.grid` is always the detection grid
 (`TanGrid`):
-- per image, one matrix per image in `images` order on its pixel grid (a window's own, for a window): `:background`, `:rms`
-  (the measured background RMS), `:model`, `:residual` (data - background - model; `NaN` where the fit a weight of 0);
+- per image, one matrix per image in `images` order on its pixel grid (a window's own, for a window), in the image's
+  data units (divide by its `flux_scale` for its band's flux units): `:background`, `:rms` (the measured background
+  RMS), `:model`, `:residual` (data - background - model; `NaN` where the fit a weight of 0);
 - detection maps, one matrix on `products.grid`: `:nu` (the calibrated joint significance),
   `:snm` (`ν / √(χ²_red + 0.25)`, the statistic peaks are found on), `:chi2` (`χ²_red`), each
   computed on data - background, the same three with suffix `_residual` computed on the final
@@ -533,7 +549,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         f = o.fit
         _check_psf_extent(psfs, f.fit_rad)
         rt = RadiusTable(sc, psfs, [im.weight for im in images]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
-        jd = JointDetection(sc, psfs, offs, o.detector; weights = o.band_weights)
+        jd = JointDetection(sc, psfs, offs, o.detection; weights = o.band_weights)
         bset = _background_settings(o.background)
         _report_background_fallback(bset, o, backend)
         det_data = similar(sc.data); det_iv = similar(sc.data)
@@ -579,6 +595,8 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     warm_h() = warm ? (; n_initial = n_given, n_initial_surviving = count(>(0), irow)) : (;)
     no_det = (; u = Float64[], v = Float64[], flux = zeros(B, 0), n_peaks = 0, n_gated = 0, n_blend = 0, nd_cat = 0, nd_disc = 0)
     λ = f.damping_init; history = NamedTuple[]; converged = false; pass_run = 0; mem_warned = false
+    show_trace && (@info "  setup $(_seconds(t_setup)) s: $(length(images)) image$(length(images) == 1 ? "" : "s"), bands $(join(sc.bands, ", ")), frame $(frame.ny) x $(frame.nx) px";
+                   @info _TRACE_HEADER)
     for pass in 1:o.max_iter
         pass_run = pass
         t_bkg = @elapsed _backgrounds!(st, to_device(backend, T, θh), pass, o)
@@ -592,6 +610,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         # (an empty field or tile is a result, not an error)
         if isempty(born)
             push!(history, merge((; pass, dn.n_peaks, n_new = 0, n_catalog = 0), warm_h()))
+            show_trace && _trace_row(pass, dn.n_peaks, 0, 0, 0, "-", t_bkg + t_det)
             converged = true
             break
         end
@@ -636,14 +655,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
                t_refine, refine)
         h = merge(h, warm_h())
         push!(history, h)
-        if show_trace
-            println(Base.structdiff(h, (; refine = 0)))
-            refine === nothing || for r in refine
-                println("  refine $(r.band): $(r.nsel) stars ($(r.n_reserve) reserved, $(r.n_rejected) rejected), iterations $(r.iters), ",
-                        "chi2/dof fit $(round(r.chi2_fit, sigdigits = 3)) reserve $(round(r.chi2_reserve, sigdigits = 3)), ",
-                        "build $(round(r.t_build, digits = 3)) s, solve $(round(r.t_solve, digits = 3)) s")
-            end
-        end
+        show_trace && _trace_pass(h)
         # everything pruned: as an empty detection, the next pass would repeat this one
         if isempty(born)
             converged = true
@@ -664,6 +676,8 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         !o.detect && o.psf_refine !== nothing && o.psf_refine.step_tol !== nothing && pass == o.max_iter &&
             @warn "psf_refine's step_tol = $(o.psf_refine.step_tol) was not met in max_iter = $(o.max_iter) passes without detection"
     end
+    show_trace && @info "  " * (converged ? "converged after $pass_run pass$(pass_run == 1 ? "" : "es")" : "stopped at max_iter = $(o.max_iter) passes, not converged") *
+                        "; the final fit follows"
     t_final = @elapsed begin
         cat, prods, ok, why, bkgcov, forced, t_statistics = _terminal_and_finalize(st, θh, born, λ, pass_run + 1, o, products, coadd_options,
                                                                                    product_eltype, request; irow = warm ? irow : nothing,
@@ -678,9 +692,23 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     foreach(KA.unsafe_free!, (sc.data, sc.weight, st.bkg, st.rms, st.tmp, st.bmask, st.det_data, st.det_iv, st.work.model, st.work.resid,
                               st.work.mask, bk.P, bk.c, bk.cχ, bk.rng))
     psf_stars = psf_stars === nothing ? nothing : StructArray(merge((; row = psf_stars.col), Base.structdiff(psf_stars, (; col = 0))))
+    show_trace && @info "  final fit and statistics $(_seconds(t_final)) s: $(length(cat)) sources"
     maps = [_shift(m, im.origin) for (m, im) in zip(sc.maps, images)]      # in the parents' pixels
     return (; catalog = cat, bands = sc.bands, history, converged, products = prods, psfs = st.psfs, psf_stars, maps, background_covariance = bkgcov,
             forced, initial_dropped, t_setup, t_final, t_statistics)
+end
+
+# `show_trace`'s table: one row per pass, and with PSF refinement one line per PSF group, each a logged message.
+_seconds(t) = round(t; digits = 1)
+const _TRACE_HEADER = "  pass    peaks      new   pruned   catalog   growth  seconds"
+_trace_row(cols...) = @info "  " * join(lpad.((cols[1:6]..., _seconds(cols[7])), (4, 8, 8, 8, 9, 8, 8)), " ")
+function _trace_pass(h)
+    growth = h.n_catalog > 0 ? "$(round(100 * h.n_new_surviving / h.n_catalog; digits = 1))%" : "-"
+    _trace_row(h.pass, h.n_peaks, h.n_new, h.n_pruned_snr + h.n_pruned_close, h.n_catalog, growth, h.t_bkg + h.t_det + h.t_fit + h.t_refine)
+    h.refine === nothing && return
+    for r in h.refine
+        @info "        PSF $(r.band): $(r.nsel) stars ($(r.n_reserve) reserved, $(r.n_rejected) rejected), χ²/dof fit $(round(r.chi2_fit; sigdigits = 3)), reserved $(round(r.chi2_reserve; sigdigits = 3))"
+    end
 end
 
 # The `coadd_options` `fit_joint_multipass` passes to `coadd`, with the types a plan file reads them as.
@@ -708,8 +736,8 @@ function _check_run_args(o::JointLoopOptions, products, coadd_options)
     okc = keys(_COADD_OPTIONS)
     badc = setdiff(keys(coadd_options), okc)
     isempty(badc) || throw(ArgumentError("unsupported coadd_options $(join(badc, ", ")); accepted: $(join(okc, ", "))"))
-    !uses_chi(o.detector) && any(in(products), (:chi2, :chi2_residual)) &&
-        throw(ArgumentError("products :chi2 and :chi2_residual need a detector with a χ² (method = :dolphot), not method = $(repr(o.detector.method))"))
+    !uses_chi(o.detection) && any(in(products), (:chi2, :chi2_residual)) &&
+        throw(ArgumentError("products :chi2 and :chi2_residual need a detector with a χ² (method = :dolphot), not method = $(repr(o.detection.method))"))
     return products
 end
 

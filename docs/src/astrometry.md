@@ -18,7 +18,9 @@ using CrowdPhot.Astrometry
 
 image = CrowdPhot.Roman.load_metadata("image_cal.asdf")
 gaia = CrowdPhot.Sky.query_gaia_dr3(CrowdPhot.Sky.SkyArea([CrowdPhot.Sky.footprint_polygon(image)]; margin = 1 / 60)).columns
-# `stars`: the image's catalog, with columns y, x (1-based), y_err, x_err, xy_cov, and flux_<band>, flux_err_<band>
+# `stars`: the image's catalog in its pixels (1-based) with its fluxes, from a fit of the image alone, `R0`
+c = R0.catalog
+stars = merge(CrowdPhot.Joint.image_positions(c, only(R0.maps)), (; flux_F158 = c.flux_F158, flux_err_F158 = c.flux_err_F158))
 R = fit_image_astrometry(stars, gaia, image; observer_fallback = :l2)
 R.map(2044.5, 2044.5)                       # (dy, dx) at the detector's center, px
 to_sky = corrected_to_sky(R.map, image.to_sky)

@@ -35,6 +35,7 @@ meas(gain = "GAIN") = (; source = :measured, gain_key = gain)
         @test m.name == "img" && (m.ny, m.nx) == (ny, nx) && m.band == "F606W" && m.observer === nothing
         @test all(m.to_sky((ny + 1) / 2, (nx + 1) / 2) .≈ (268.5, -28.6))
         @test abs(m.epoch - CrowdPhot._utc_mjd(61000.5, "TT")) * 86400 < 1e-5          # MJD-AVG in TIMESYS's scale
+        @test m.pixel_origin == 1                                   # a FITS WCS's
         @test m.meta["FILTER"] == "F606W" && load_metadata(p; band_key = "BUNIT").band == "e-/s" && load_metadata(p; band_key = nothing).band === nothing
         # the epoch's keywords: DATE-AVG; DATE-OBS plus half of EXPTIME; the caller's
         q(h) = write_fits(joinpath(dir, "t.fits"), ("SCI", img, merge(tan(), Dict{String, Any}("FILTER" => "R", "GAIN" => 1.0), h)))
@@ -110,7 +111,7 @@ end
         @test_throws "needs `read_noise_key`" load_image(pf; errors = (; source = :detector, gain_key = "GAIN"))
         @test_throws "errors.source must be :map, :measured or :detector" load_image(p; errors = (; source = :guess))
         @test_throws "load_image needs `errors`" load_image(p)
-        @test_throws "unsupported joint background keyword" load_image(p; errors = meas(), background = (; box = 10))
+        @test_throws "unsupported background keyword(s) box" load_image(p; errors = meas(), background = (; box = 10))
     end
 end
 
@@ -147,7 +148,7 @@ end
         @test load_metadata(pn).band === nothing
         @test_throws "has no band: its header has no FILTER" load_image(pn; o...)
         # the background's own keywords only: a mask there would replace the loader's
-        @test_throws "unsupported background bkg_kws keyword(s) mask" load_image(p; errors = meas(), background = (; bkg_kws = (; mask = falses(ny, nx))))
+        @test_throws "unsupported background keyword(s) mask" load_image(p; errors = meas(), background = (; mask = falses(ny, nx)))
         # compressed files, written by CFITSIO: gzip, and tile compression (whose HDUs are found by their own names)
         gz = joinpath(dir, "m.fits.gz")
         FITSIO.FITS(gz, "w") do f

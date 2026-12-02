@@ -2,8 +2,9 @@
 
 !!! warning "Design, partly implemented"
     This section is the contract the command-line interface is being built to. The rules on this page, the
-    commands `check` and `backends`, and the stage [`query`](@ref cli_query) are implemented; the other stages are not
-    yet. Items marked **Open** are not decided.
+    commands `check` and `backends`, and the stage [`query`](@ref cli_query) are implemented, and
+    [`photometry image`](@ref cli_photometry_image) in part; the other stages are not yet. Items marked **Open** are
+    not decided.
 
 CrowdPhot runs as a sequence of *stages*, each of which can be run from the command line. A stage reads its inputs
 from disk and writes everything the next stage needs, so a run can be driven from any language: a shell script,
@@ -86,6 +87,22 @@ record states the threads it ran with. BLAS (the linear algebra library) runs on
 over their own work with Julia's threads, and BLAS's own threads would compete with them for the cores (fitting
 images in parallel measured 31% faster with BLAS on one thread).
 
+### [Messages](@id cli_messages)
+
+A stage's results are its file outputs. The progress updates it prints while it runs go through Julia's logging to
+the terminal's diagnostic stream, *stderr*. `check` and `backends` print
+their reports to *stdout*, so `crowdphot check config.toml > report.txt` saves the report alone. Redirecting stdout
+therefore captures none of a stage's progress update messages; to keep them in a file, redirect stderr too:
+
+```bash
+crowdphot photometry image config.toml > run.log 2>&1    # both streams in run.log
+crowdphot photometry image config.toml 2> run.log        # the messages alone
+```
+
+`2>&1` sends stderr wherever stdout goes at that point, so it must come after `> run.log`. On a SLURM cluster, a
+job's log (`--output`) holds both streams by default; only `--error` gives stderr a log of its own. Either way, each
+unit's record keeps the warnings it gave.
+
 ## Configuration
 
 One configuration file holds every option of a run. Each command reads the tables it uses; no stage needs a runner
@@ -131,13 +148,13 @@ name (`list`), a key of the table that section describes.
   options).
 - Two keys that make the same choice in different ways (`file` and `model` of `[photometry.image.psf]`, say) are an
   error naming both: which one was meant can't be told.
-- A key that the chosen mode ignores (`kernel_rad` with `[detector].method = "dolphot"`, say) gives a warning naming
+- A key that the chosen mode ignores (`kernel_rad` with `[detection].method = "dolphot"`, say) gives a warning naming
   the key, the table it was set in and why it has no effect, and the run goes on. Only keys written in the file are
   checked, so a default never warns. An ignored key is left out of the options the stage records, written or not, so
   changing it does not make a finished unit [stale](@ref cli_stale). So far these are `kernel_rad` unless
-  `[detector].method` is `"matched_filter"`, and with the matched filter, whose aperture is its box and which
+  `[detection].method` is `"matched_filter"`, and with the matched filter, whose aperture is its box and which
   computes no χ², `aperture_rad_fwhm`, `chi2_rad_fwhm` and `model_error`.
-- Option tables mirror the Julia option types (`JointLoopOptions`, `JointFitOptions`, `JointDetector`,
+- Option tables mirror the Julia option types (`JointLoopOptions`, `JointFitOptions`, `JointDetectionOptions`,
   `PSFRefineOptions`), and are read by the same code that reads a plan file's options, so the two can't differ.
   The reference of every key, type and default will be generated from those types. The fitter's own checks of its
   options (an `accept` or a PSF refinement `gauge` it doesn't know, say) run when the configuration is read, so a
@@ -153,7 +170,7 @@ name (`list`), a key of the table that section describes.
 | `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `loader`, how each image's loader is chosen (`"auto"`, the default: by the file's content; or `"roman"` or `"generic_fits"` for every image) ([Images and loaders](@ref cli_images)) |
 | `[images.roman]`, `[images.generic_fits]` | each loader's options, for the images it reads ([Roman](@ref cli_roman_loader), [generic FITS](@ref cli_generic_loader)) |
 | `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
-| `[loop]`, `[fit]`, `[detector]` | the fitting options every fitting stage starts from |
+| `[loop]`, `[fit]`, `[detection]` | the fitting options every fitting stage starts from |
 
 The images and their loader are run-wide because every stage that reads pixels (`photometry image`, `photometry
 joint`) must read them the same way: the same masks, the same errors. The astrometric reference and the fit
@@ -165,7 +182,7 @@ on). A stage's options start from the defaults of its Julia function, which are 
 then the top-level tables apply; then its own tables. Each stage writes its fully merged options into its record, so
 the options a stage used are always stated in one place.
 
-Tables merge key by key, including the tables of options inside them (`[loop.background]` and its `bkg_kws`): a
+Tables merge key by key, including the tables of options inside them (`[loop.background]`): a
 stage's `[photometry.image.loop.background]` that sets `bkg_box_size` keeps the run-wide `bkg_estimator`. An option
 whose value is itself a table, such as `band_weights` or an estimator given with its parameters (`{type =
 "MMMBackground", median_factor = 3.0}`), is one value, and a stage's table replaces it whole: the parameters of two
@@ -362,7 +379,7 @@ What happens to stale units:
 |:--|:--|:--|
 | default | an error naming each stale unit and what changed (`[loop].max_iter: 20 → 30`), before any work | not run |
 | `--rerun-stale` | redone; the old output is replaced only once the new one is finished | run |
-| `--keep-stale` | kept as they are, with a warning naming each and what changed | run |
+| `--keep-stale` | kept as they are, with one line naming them and what changed | run |
 
 `--keep-stale` serves a run that is mostly done when a few units need different settings: the finished units keep
 their results, and only the units without outputs run with the current configuration. Each unit's record still
@@ -373,7 +390,7 @@ old output in place.
 
 The same rule applies to an output another unit finished while this one waited for its claim or computed (with
 other settings, say): a current one is kept and this unit's copy discarded; a stale one is replaced with
-`--rerun-stale`, kept with a warning with `--keep-stale`, and otherwise this unit fails: naming what changed when it
+`--rerun-stale`, kept with a line naming what changed with `--keep-stale`, and otherwise this unit fails: naming what changed when it
 found the output on taking its claim, and naming the output, with other settings, when the output appeared while it
 computed.
 

@@ -31,8 +31,11 @@ function _roman_tree(af, path::AbstractString)
     return af["roman"]
 end
 
+"The DQ flags [`load_image`](@ref) masks by default."
+const DEFAULT_DQ_FLAGS = (:DO_NOT_USE, :NO_LIN_CORR, :HOT)
+
 """
-    load_image(fname; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip,
+    load_image(fname; dq_flags = DEFAULT_DQ_FLAGS, bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip,
             area = :wcs, scale_err = true) -> NamedTuple
 
 Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photometry.
@@ -41,7 +44,7 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photom
 - `fname::AbstractString`: path to the `.asdf` file.
 
 # Keyword arguments
-- `dq_flags`: the [`DQ_FLAGS`](@ref) names that mark a pixel unusable.  See
+- `dq_flags`: the [`DQ_FLAGS`](@ref) names that mark a pixel unusable, by default `DEFAULT_DQ_FLAGS` (`DO_NOT_USE`, `NO_LIN_CORR`, and `HOT`).  See
   [`parse_dq_mask`](@ref).
 - `bad_pixels`: use heuristics to try to mark unusable pixels that the DQ array does not flag
   (invalid errors, cold and hot pixels; see [`bad_pixel_mask`](@ref)). Mostly used on `romanisim`
@@ -111,7 +114,7 @@ lacks them (a synthetic file, say).
     `permutedims`ed back on the way out.  Arrays are returned in CrowdPhot's
     `(y, x)` convention.
 """
-function load_image(fname::AbstractString; dq_flags = (:DO_NOT_USE, :NO_LIN_CORR, :HOT), bad_pixels::Bool = false, ramp_weights::Symbol = :optimal,
+function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixels::Bool = false, ramp_weights::Symbol = :optimal,
                  uniform_jumps::Symbol = :clip, area::Union{Nothing, AbstractString, AbstractMatrix{<:Real}, Symbol} = :wcs, scale_err::Bool = true)
     ramp_weights in (:optimal, :uniform) || throw(ArgumentError("ramp_weights must be :optimal or :uniform, got :$ramp_weights"))
     area isa Symbol && area !== :wcs && throw(ArgumentError("area must be nothing, a path, a matrix or :wcs, not :$area"))
@@ -295,6 +298,8 @@ end
 The metadata of a Roman WFI Level 2 file, without reading its pixels:
 
 - `ny`, `nx`: the image's size;
+- `pixel_origin`: 0, the origin of a GWCS's pixels, in which positions are written out (docs/src/cli/index.md, "Pixel
+  coordinates in outputs");
 - `to_sky`: the map of its GWCS, `to_sky(y, x) -> (ra, dec)` (1-based pixels, degrees), used past its bounding box so
   that the image's outer edges (half a pixel beyond the edge pixels' centers) map too; `nothing` for a file without a
   GWCS (a synthetic file, say), and `wcs` the GWCS itself;
@@ -305,8 +310,8 @@ The metadata of a Roman WFI Level 2 file, without reading its pixels:
   lacks either time;
 - `observer`: Roman's barycentric position in AU, on EME2000's axes (ICRS's within 0.03 arcsec), from
   `meta.ephemeris`, carried by its velocity from the ephemeris's time to `epoch` when both are given (the ephemeris's
-  time is within seconds of the exposure, in which Roman moves under 1e-6 AU); `nothing` when the file has no ephemeris
-  or its position is not finite.
+  time is within seconds of the exposure, in which Roman moves under 1e-6 AU); `nothing` when the file has no ephemeris,
+  its position is not finite, or its frame is not EME2000 (with a warning naming the frame).
 
 [`load_image`](@ref) returns the same values, read by the same code.
 """
@@ -322,7 +327,7 @@ function _metadata(afr, fname)
     t0, t1 = _meta_time(meta, "start_time", fname), _meta_time(meta, "end_time", fname)
     # halfway in TAI, which is continuous (an exposure may span a leap second), then UTC
     epoch = t0 === nothing || t1 === nothing ? NaN : _tai_to_utc((_tai_mjd(t0.mjd, t0.scale) + _tai_mjd(t1.mjd, t1.scale)) / 2)
-    return (; name = image_name(fname), ny = Int(ny), nx = Int(nx), wcs, to_sky = wcs === nothing ? nothing : sky_map(wcs, fname),
+    return (; name = image_name(fname), ny = Int(ny), nx = Int(nx), pixel_origin = 0, wcs, to_sky = wcs === nothing ? nothing : sky_map(wcs, fname),
             band = _meta_string(meta, "instrument", "optical_element"), detector = _meta_string(meta, "instrument", "detector"),
             start_time = t0 === nothing ? nothing : t0.time, epoch, observer = _observer(meta, epoch, fname), meta)
 end
@@ -337,9 +342,13 @@ function _observer(meta, epoch, fname)
     known(v) = v isa Real && isfinite(v)
     pos = [get(e, "spatial_" * c, nothing) for c in ("x", "y", "z")]
     all(known, pos) || return nothing
-    frame = get(e, "ephemeris_reference_frame", "EME2000")
-    uppercase(String(string(frame))) in ("EME2000", "ICRS", "J2000") ||
-        throw(ArgumentError("$fname: meta.ephemeris is in the frame $(repr(String(string(frame)))), not EME2000"))
+    frame = String(string(get(e, "ephemeris_reference_frame", "EME2000")))
+    # a frame not known (simulated files write "?") gives no position, as a file without an ephemeris: only the
+    # astrometric fit needs it, and it falls back with its own warning
+    if !(uppercase(frame) in ("EME2000", "ICRS", "J2000"))
+        @warn "$fname: meta.ephemeris is in the frame $(repr(frame)), not EME2000: the file gives no observer position"
+        return nothing
+    end
     p = SVector{3, Float64}(pos...)
     vel = [get(e, "velocity_" * c, nothing) for c in ("x", "y", "z")]
     t = get(e, "time", nothing)
@@ -361,4 +370,21 @@ Read a Roman WFI pixel area map (PAM) reference file.
 function load_area(fname::AbstractString)
     afr = _roman_tree(_load_asdf(fname), fname)
     return (; data = Matrix{Float32}(permutedims(afr["data"][])), meta = afr["meta"])
+end
+
+"""
+    write_image(path, data; wcs = nothing, meta = Dict()) -> path
+
+`data`, a matrix in CrowdPhot's `(y, x)` order, as an ASDF file in a Roman L2 file's layout, so that code written for
+L2 files finds its parts: the array at `roman/data` (Float32, in the file's Python order, as [`load_image`](@ref) reads
+it), the GWCS `wcs` (an L2 file's `meta.wcs`, as [`load_metadata`](@ref) returns it in `meta`) at `roman/meta/wcs`,
+and `meta` at `roman/meta/crowdphot`.
+"""
+function write_image(path::AbstractString, data::AbstractMatrix; wcs = nothing, meta::AbstractDict = Dict{String, Any}())
+    a = permutedims(Float32.(data))
+    nd = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), "float32", nothing)
+    m = Dict{String, Any}("crowdphot" => meta)
+    wcs === nothing || (m["wcs"] = wcs)
+    ASDF.save(path, Dict("roman" => Dict("meta" => m, "data" => nd)))
+    return path
 end

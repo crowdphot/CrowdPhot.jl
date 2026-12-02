@@ -7,3 +7,7 @@ Manifest.toml
 /.claude/
 # Catalogs written by the examples' default `outdir`
 /examples/**/results/
+# The examples' downloaded images (a folder, or a link to one) and run outputs
+/examples/**/data
+/examples/**/run
+/examples/**/figures

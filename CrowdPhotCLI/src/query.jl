@@ -2,9 +2,6 @@
 # TAP service by CrowdPhot.Sky and written as a Parquet file in row groups of whole HEALPix pixels.
 
 const QUERY_KEYS = ("area", "margin", "level", "where", "concurrency")
-const GAIA_DR3_KEYS = ("file", "epoch", "g_max", "ruwe_max", "isolation")
-const GENERIC_LOADER_KEYS = ("science", "band_key", "time_key", "start_time_key", "exposure_time_key", "saturate_key", "zeropoint", "bad_pixels",
-                             "errors")
 const CATALOG_VERSION = 1
 
 "The function that runs one TAP query (`CrowdPhot.Sky.tap_request`); the tests put a fake service here."
@@ -32,18 +29,6 @@ function _query_area(a)
         err isa ArgumentError || rethrow()
         cli_error("[query].area: $(err.msg)")
     end
-end
-
-# The loader's settings that decide an image's footprint: the loader, and the generic FITS loader's science HDU (read
-# whatever `loader` is, since with "auto" any file may be a FITS image).
-function _footprint_settings(cfg::Config)
-    s = images_settings(cfg)
-    t = subtable(cfg, "images.generic_fits")
-    check_keys(t, "images.generic_fits", GENERIC_LOADER_KEYS)
-    sci = t === nothing ? nothing : get(t, "science", nothing)
-    (sci === nothing || sci isa String || (sci isa Integer && !(sci isa Bool) && sci >= 1)) ||
-        cli_error("[images.generic_fits].science must be an HDU's name or its number (from 1), not $(repr(sci))")
-    return (; s.loader, science = sci)
 end
 
 """

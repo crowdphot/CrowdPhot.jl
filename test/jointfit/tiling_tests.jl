@@ -291,7 +291,7 @@ end
         d = [minimum(hypot.(c.u .- c1.u[i], c.v .- c1.v[i])) for i in eachindex(c1.u) if c1.depth[i] > 0]
         @test count(<(0.5), d) >= 0.99 * length(d) && abs(count(>(0), c.depth) - length(d)) <= 0.01 * length(d)
         # the products: each tile's core on the cell's detection grid
-        K = JointDetector().detection_oversampling; g = m.products.grid
+        K = JointDetectionOptions().detection_oversampling; g = m.products.grid
         @test keys(m.products) == (:nu, :nimg, :coadd_data, :coadd_nimg, :grid) && size(m.products.nu) == K .* length.(cell)
         @test all(isapprox.(grid_to_world(g, 1.0, 1.0), grid_to_world(J.oversample(f.frame, K), K * (first(cell[1]) - 1) + 1.0, K * (first(cell[2]) - 1) + 1.0); atol = 1e-12))
         for k in ks
@@ -353,7 +353,7 @@ end
         k = findall((d .< 0.5) .& isfinite.(c0.flux_err_A))
         @test median(abs.((c.flux_A[j[k]] .- c0.flux_A[k]) ./ c0.flux_err_A[k])) < 0.01
         # the assembled products are each tile's own products over its core
-        g = R.products.grid; K = JointDetector().detection_oversampling
+        g = R.products.grid; K = JointDetectionOptions().detection_oversampling
         @test g == R0.products.grid && R.products.nimg == R0.products.nimg
         @test all(e -> !any(isnan, R.products.background[e]), 1:4)
         for (kt, t) in enumerate(p.tiles)
@@ -394,7 +394,7 @@ end
         @test all(k -> R.tiles[k].status === :ok, (1, 3, 4)) && !any(==(2), R.catalog.tile)
         cr, cc = p.tiles[2].core
         @test !any(i -> first(cr) + 0.5 <= R.catalog.u[i] < last(cr) - 0.5 && first(cc) + 0.5 <= R.catalog.v[i] < last(cc) - 0.5, eachindex(R.catalog.u))
-        K = JointDetector().detection_oversampling
+        K = JointDetectionOptions().detection_oversampling
         core2 = falses(size(R.products.nu)); core2[(K * (first(cr) - 1) + 1):(K * last(cr)), (K * (first(cc) - 1) + 1):(K * last(cc))] .= true
         @test all(isnan, R.products.nu[core2]) && isnan.(R.products.nu)[.!core2] == isnan.(R0.products.nu)[.!core2]
         reads[] = 0
@@ -420,7 +420,7 @@ end
     # columns are matched by band name: the right tile's B fluxes are its band-1 fluxes
     @test count(isfinite, c.flux_B[r]) > 0.8 * count(r) && median(filter(isfinite, c.flux_B[r])) > 0
     @test keys(R.products.coadd_data) == (:A, :B)
-    K = JointDetector().detection_oversampling; cc = R.plan.tiles[3].core[2]
+    K = JointDetectionOptions().detection_oversampling; cc = R.plan.tiles[3].core[2]
     @test count(isfinite, R.products.coadd_data.B[:, (K * (first(cc) - 1) + 1):(K * last(cc))]) > 0.5 * K^2 * 326 * length(cc)
     # a fully masked cutout is left out of its tile: A2 masked over its left-tile cutout only
     w = copy(f.imgs[4].weight); w[:, only(c.cols for c in R.plan.tiles[1].cutouts if c.image == 4)] .= 0
@@ -437,7 +437,7 @@ end
 
     @testset "options as TOML" begin
         o = JointLoopOptions(detect_sigma = 4.0, blend_threshold = nothing, band_weights = Dict(:A => 2.0, :B => 0.5), discard_passes = 2,
-                             detector = JointDetector(detection_oversampling = 4), fit = JointFitOptions(model_rad_max = 30, model_rad = 2.5),
+                             detection = JointDetectionOptions(detection_oversampling = 4), fit = JointFitOptions(model_rad_max = 30, model_rad = 2.5),
                              background = (; bkg_estimator = CrowdPhot.MMMBackground(median_factor = 3.5, mean_factor = 2.0), bkg_box_size = (20, 30),
                                            bkg_rms_estimator = CrowdPhot.MADStdRMS()))
         d = J.TOML.parse(sprint(io -> J.TOML.print(io, J._toml(o); sorted = true)))
@@ -447,8 +447,8 @@ end
         @test d["background"]["bkg_rms_estimator"] == "MADStdRMS" && d["background"]["bkg_estimator"] == Dict("type" => "MMMBackground", "median_factor" => 3.5, "mean_factor" => 2.0)
         r = J._options_from(JointLoopOptions, d, "options."; strict = true)
         @test J._toml(r) == J._toml(o) && r.blend_threshold === nothing && r.psf_refine === nothing && r.fit.model_rad === 2.5 && r.fit.model_rad_max === 30
-        @test r.accept === :nu && r.detector.detection_oversampling == 4 && r.band_weights == o.band_weights && r.background.bkg_estimator == o.background.bkg_estimator
-        @test keys(r.background) == (:bkg_box_size, :bkg_estimator, :bkg_rms_estimator) && r.background.bkg_box_size === (20, 30)
+        @test r.accept === :nu && r.detection.detection_oversampling == 4 && r.band_weights == o.band_weights && r.background.bkg_estimator == o.background.bkg_estimator
+        @test keys(r.background) == keys(J._BACKGROUND_OPTIONS) && r.background.bkg_box_size === (20, 30)
         # a plan records every field, so a missing one is an error; a user's configuration takes the default
         d2 = deepcopy(d); delete!(d2, "dedup"); delete!(d2["fit"], "fit_rad")
         @test_throws "option options.dedup is missing" J._options_from(JointLoopOptions, d2, "options."; strict = true)
@@ -479,12 +479,12 @@ end
         @test_throws "option max_iter: true is not a Int" J.read_options(JointLoopOptions, Dict{String, Any}("max_iter" => true))
         @test_throws "option prune_snr_min: false is not a Float64" J.read_options(JointLoopOptions, Dict{String, Any}("prune_snr_min" => false))
         @test J.read_options(JointLoopOptions, Dict{String, Any}("device_background" => false)).device_background === false
-        @test_throws "option background.bkg_kws.sigma: Bool[1, 0] is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_kws" => Dict{String, Any}("sigma" => [true, false]))))
+        @test_throws "option background.sigma: Bool[1, 0] is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("sigma" => [true, false])))
         @test_throws "option background.bkg_box_size: Bool[1, 0] is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_box_size" => [true, false])))
         @test_throws "is not a" J._options_from(J._BACKGROUND_OPTIONS, (; bkg_box_size = (true, false)), "b."; strict = false)    # in memory, as from a file
         @test J.check_options(JointLoopOptions()) === nothing
         # the configuration's view: options that are tables of options, and the table named before a bad key
-        @test J.option_subtables(JointLoopOptions) == ["background", "background.bkg_kws"] && isempty(J.option_subtables(JointFitOptions))
+        @test J.option_subtables(JointLoopOptions) == ["background"] && isempty(J.option_subtables(JointFitOptions))
         @test_throws "option [loop].background.bkg_box_size: \"x\" is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_box_size" => "x")); prefix = "[loop].")
         @test_throws "unknown option [fit].bogus" J.read_options(JointFitOptions, Dict{String, Any}("bogus" => 1); prefix = "[fit].")
         if VERSION >= v"1.11"
@@ -492,28 +492,29 @@ end
         end
         @test_throws "accept must be :nu or :snm" J.check_options(JointLoopOptions(accept = :typo))
         @test_throws "gauge must be :moment, :derivative or :phase_sums" J.check_options(JointLoopOptions(psf_refine = PSFRefineOptions(gauge = :typo)))
-        @test_throws "unknown option bogus" J.read_options(JointDetector, Dict{String, Any}("bogus" => 1))
+        @test_throws "unknown option bogus" J.read_options(JointDetectionOptions, Dict{String, Any}("bogus" => 1))
         @test J.options_table(J.read_options(JointLoopOptions, d2)) == J.options_table(J._options_from(JointLoopOptions, d2, ""; strict = false))
         # background keywords and estimator fields read by their schema: `nothing` and tuples survive, estimator
         # fields are Float64, and plan_tiles normalizes the same way, so a plan matches its file
         bo = JointLoopOptions(background = (; bkg_estimator = CrowdPhot.MMMBackground(median_factor = 3.5f0, mean_factor = 2.0f0),
-                                             bkg_kws = (; sigma = nothing, filter_size = (3, 5), maxiters = 4)))
+                                             sigma = nothing, filter_size = (3, 5), maxiters = 4))
         db = J.TOML.parse(sprint(io -> J.TOML.print(io, J._toml(bo); sorted = true)))
         rb = J._options_from(JointLoopOptions, db, "options."; strict = true).background
-        @test rb.bkg_kws === (; filter_size = (3, 5), sigma = nothing, maxiters = 4)
+        @test (rb.filter_size, rb.sigma, rb.maxiters) === ((3, 5), nothing, 4)
         @test rb.bkg_estimator === CrowdPhot.MMMBackground(median_factor = 3.5, mean_factor = 2.0)
         @test plan_tiles(fps, f.frame; overlap = 80, options = bo).options.background === rb
-        @test J._options_from(J._BKG_KWS, (; sigma = 3, filter_size = [3, 3]), "k."; strict = true) === (; filter_size = (3, 3), sigma = 3.0)
-        @test J._options_from(J._BKG_KWS, (; sigma = (2, 5)), "k."; strict = true) === (; sigma = (2.0, 5.0))
-        @test_throws "option k.sigma: (1, 2, 3) is not a" J._options_from(J._BKG_KWS, (; sigma = (1, 2, 3)), "k."; strict = true)
-        @test_throws "unsupported background bkg_kws keyword(s) mask" JointLoopOptions(background = (; bkg_kws = (; mask = trues(2, 2))))
+        @test J._options_from(J._BACKGROUND_OPTIONS, (; sigma = 3, filter_size = [3, 3]), "k."; strict = true) === (; filter_size = (3, 3), sigma = 3.0)
+        @test J._options_from(J._BACKGROUND_OPTIONS, (; sigma = (2, 5)), "k."; strict = true) === (; sigma = (2.0, 5.0))
+        @test_throws "option k.sigma: (1, 2, 3) is not a" J._options_from(J._BACKGROUND_OPTIONS, (; sigma = (1, 2, 3)), "k."; strict = true)
+        @test_throws "unsupported background keyword(s) mask" JointLoopOptions(background = (; mask = trues(2, 2)))
         # another module's estimator, or a function, is kept in memory (only write_plan refuses it)
         @test plan_tiles(fps, f.frame; overlap = 80, options = JointLoopOptions(background = (; bkg_estimator = NotOursBackground()))).options.background.bkg_estimator === NotOursBackground()
         pf = plan_tiles(fps, f.frame; overlap = 80, options = JointLoopOptions(background = (; bkg_estimator = median, bkg_rms_estimator = std)))
         @test pf.options.background.bkg_estimator === median && pf.options.background.bkg_rms_estimator === std
         @test_throws "a plan file can't hold a" write_plan(joinpath(mktempdir(), "fn"), pf)
-        # the schema's keywords are ones Background2D and background2d! take
-        @test any(m -> keys(J._BKG_KWS) ⊆ Base.kwarg_decl(m), methods(CrowdPhot.Background2D)) && keys(J._BKG_KWS) ⊆ Base.kwarg_decl(only(methods(J.background2d!)))
+        # the mesh's settings are keywords Background2D and background2d! take, with the defaults the options fill in
+        mesh = keys(J._background_settings((;)).kws)
+        @test any(m -> mesh ⊆ Base.kwarg_decl(m), methods(CrowdPhot.Background2D)) && mesh ⊆ Base.kwarg_decl(only(methods(J.background2d!)))
     end
 
     @testset "exclusions" begin

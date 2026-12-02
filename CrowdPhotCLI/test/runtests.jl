@@ -9,7 +9,11 @@ import CrowdPhot
 using CrowdPhot: write_catalog, read_catalog
 using CrowdPhot.Joint: JointLoopOptions
 using CrowdPhot.Sky: SkyArea, SkyPolygon, SkyCone, footprint_polygon, healpix_pixel, sky_vector, TAPError, GAIA_DR3_COLUMNS
+import ASDF
 import FITSIO
+import GWCS
+using OrderedCollections: OrderedDict
+import Random
 import Parquet2
 using Logging
 using Test
@@ -108,12 +112,12 @@ end
         bkg_estimator = {type = "MMMBackground", median_factor = 3.0, mean_factor = 2.0}
         [fit]
         fit_rad = 4
-        [detector]
+        [detection]
         method = "dolphot"
         [photometry.image.loop]
         min_growth = 0.002
         band_weights = {F158 = 1.0}
-        [photometry.image.loop.background.bkg_kws]
+        [photometry.image.loop.background]
         sigma = "nothing"
         [photometry.image.fit]
         fit_rad = 5
@@ -124,10 +128,10 @@ end
     o, rec = fitting_options(cfg, "photometry.image"; psf_refine = true)
     @test o.max_iter == 20 && o.min_growth == 0.002 && o.fit.fit_rad == 5 && o.detect_sigma == JointLoopOptions().detect_sigma
     # nested option tables merge key by key; a table-valued option (band_weights, an estimator) is replaced whole
-    @test o.background.bkg_box_size == 30 && o.background.bkg_kws.sigma === nothing && o.background.bkg_estimator isa CrowdPhotCLI.CrowdPhot.Background.MMMBackground
+    @test o.background.bkg_box_size == (30, 30) && o.background.sigma === nothing && o.background.bkg_estimator isa CrowdPhotCLI.CrowdPhot.Background.MMMBackground
     @test o.band_weights == Dict(:F158 => 1.0)
     @test o.psf_refine.window == 3
-    @test sort!(collect(keys(rec))) == ["detector", "fit", "loop", "photometry.image.psf_refine"]
+    @test sort!(collect(keys(rec))) == ["detection", "fit", "loop", "photometry.image.psf_refine"]
     @test rec["loop"]["max_iter"] == 20 && !haskey(rec["loop"], "fit") && rec["fit"]["fit_rad"] == 5 && rec["photometry.image.psf_refine"]["window"] == 3
     # the run-wide options alone; without psf_refine the stage's table isn't read
     o2, rec2 = fitting_options(cfg, "")
@@ -137,7 +141,7 @@ end
                         ("[photometry.image.fit]\nfit_rad = \"big\"\n", "option [photometry.image.fit].fit_rad: \"big\" is not a Int"),
                         ("[loop]\nfit = {fit_rad = 3}\n", "[loop].fit: set these options in [fit]"),
                         ("[loop]\npsf_refine = {window = 3}\n", "[loop].psf_refine: set these options in the stage's psf_refine table"),
-                        ("[detector]\nmethod = \"psf\"\n", "[detector]: method must be :dolphot or :matched_filter"),
+                        ("[detection]\nmethod = \"psf\"\n", "[detection]: method must be :dolphot or :matched_filter"),
                         ("[loop.background]\nbkg_box_size = \"x\"\n", "option [loop].background.bkg_box_size"),
                         ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"),
                         ("[loop]\naccept = \"typo\"\n", "the fitting options of [photometry.image]: accept must be :nu or :snm"),
@@ -147,14 +151,14 @@ end
     end
 
     # a key the chosen mode ignores: a warning naming it and its table, written or not it is left out of the record
-    _, f = scratch_run(BASE * "[detector]\nkernel_rad = 7\n[photometry.image.detector]\nkernel_rad = 8\n")
-    o3, rec3 = @test_logs (:warn, "[detector].kernel_rad has no effect: it is the matched filter's, and [detector].method is not \"matched_filter\"") (:warn, r"\[photometry.image.detector\].kernel_rad has no effect") fitting_options(load_config(f), "photometry.image")
-    @test o3.detector.kernel_rad == 8 && !haskey(rec3["detector"], "kernel_rad")
+    _, f = scratch_run(BASE * "[detection]\nkernel_rad = 7\n[photometry.image.detection]\nkernel_rad = 8\n")
+    o3, rec3 = @test_logs (:warn, "[detection].kernel_rad has no effect: it is the matched filter's, and [detection].method is not \"matched_filter\"") (:warn, r"\[photometry.image.detection\].kernel_rad has no effect") fitting_options(load_config(f), "photometry.image")
+    @test o3.detection.kernel_rad == 8 && !haskey(rec3["detection"], "kernel_rad")
     _, f = scratch_run(BASE)
-    @test !haskey(fitting_options(load_config(f), "photometry.image")[2]["detector"], "kernel_rad")
-    _, f = scratch_run(BASE * "[detector]\nmethod = \"matched_filter\"\nchi2_rad_fwhm = 2.0\nkernel_rad = 4\nmodel_error = 0.1\n")
-    o4, rec4 = @test_logs (:warn, r"\[detector\].chi2_rad_fwhm has no effect: .*which computes no χ²") (:warn, r"\[detector\].model_error has no effect") fitting_options(load_config(f), "photometry.image")
-    @test rec4["detector"]["kernel_rad"] == 4 && all(k -> !haskey(rec4["detector"], k), ("chi2_rad_fwhm", "model_error", "aperture_rad_fwhm"))
+    @test !haskey(fitting_options(load_config(f), "photometry.image")[2]["detection"], "kernel_rad")
+    _, f = scratch_run(BASE * "[detection]\nmethod = \"matched_filter\"\nchi2_rad_fwhm = 2.0\nkernel_rad = 4\nmodel_error = 0.1\n")
+    o4, rec4 = @test_logs (:warn, r"\[detection\].chi2_rad_fwhm has no effect: .*which computes no χ²") (:warn, r"\[detection\].model_error has no effect") fitting_options(load_config(f), "photometry.image")
+    @test rec4["detection"]["kernel_rad"] == 4 && all(k -> !haskey(rec4["detection"], k), ("chi2_rad_fwhm", "model_error", "aperture_rad_fwhm"))
 end
 
 @testset "images" begin
@@ -281,7 +285,7 @@ end
     # ... unless the stale mode says otherwise: kept with a warning, or an error; either way this one is discarded
     other() = (t = temp_dir(out); mkdir(t); write(joinpath(t, "a"), "c"); write_record(t, Dict{String, Any}("stage" => "other")); t)
     t = other()
-    @test (@test_logs (:warn, r"kept the output another unit finished") install!(t, out; current = rec -> false, on_stale = :keep)) == false
+    @test (@test_logs (:info, r"kept the output another unit finished meanwhile with other settings, as --keep-stale asks") install!(t, out; current = rec -> false, on_stale = :keep)) == false
     @test !ispath(t) && finished_record(out)["stage"] == "test5"
     t = other()
     @test_throws "finished by another unit, with other settings" install!(t, out; current = rec -> false, on_stale = :fail)
@@ -343,9 +347,9 @@ end
 @testset "stale" begin
     old = Dict{String, Any}("loop" => Dict{String, Any}("max_iter" => 20, "background" => Dict{String, Any}("bkg_box_size" => 30)),
                             "precision" => "float32", "x" => Dict{String, Any}("exclude" => ["a"]))
-    new = Dict{String, Any}("loop" => Dict{String, Any}("max_iter" => 30, "background" => Dict{String, Any}("bkg_box_size" => 30, "bkg_kws" => Dict{String, Any}("sigma" => 3.0))),
+    new = Dict{String, Any}("loop" => Dict{String, Any}("max_iter" => 30, "background" => Dict{String, Any}("bkg_box_size" => 30, "sigma" => 3.0)),
                             "precision" => "float64", "x" => Dict{String, Any}("exclude" => ["a", "b"]))
-    @test option_changes(old, new) == ["[loop].background.bkg_kws.sigma: (not set) → 3.0", "[loop].max_iter: 20 → 30",
+    @test option_changes(old, new) == ["[loop].background.sigma: (not set) → 3.0", "[loop].max_iter: 20 → 30",
                                        "precision: \"float32\" → \"float64\"", "[x].exclude: [\"a\"] → [\"a\", \"b\"]"]
     @test isempty(option_changes(old, deepcopy(old)))
     @test isempty(option_changes(Dict{String, Any}("a" => Dict{String, Any}("v" => NaN)), Dict{String, Any}("a" => Dict{String, Any}("v" => NaN))))
@@ -411,10 +415,10 @@ end
 # A stage for the tests alone, exercising the driver: one unit per image, claimed, fitted (a backend and precision),
 # writing a catalog and a text file.
 const RUNS = Ref(0)
-register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = :image, parallel = true, fits = true,
+register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = :image, parallel = true, tasks = true, fits = true,
     settings = function (cfg)
         t = subtable(cfg, "placeholder")
-        check_keys(t, "placeholder", ("backend", "precision", "value", "exclude", "loop", "fit", "detector"))
+        check_keys(t, "placeholder", ("backend", "precision", "value", "exclude", "loop", "fit", "detection"))
         value = setting(t, "placeholder", "value", Int; default = 1)
         exclude = name_list(cfg, setting(t, "placeholder", "exclude", Union{String, Vector{String}}; default = String[]), "[placeholder].exclude")
         options, record = fitting_options(cfg, "placeholder")
@@ -432,6 +436,43 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
         write_catalog(joinpath(dir, "catalog.parquet"), ["x" => [1.0, 2.0]]; units = Dict("x" => "pix"), meta = Dict("image" => u.name))
         return Dict{String, Any}("pixel_origin" => 0)
     end))
+
+@testset "--task" begin
+    names = ["r0$(k)_cal.asdf" for k in 1:5]
+    dir, file = scratch_run(BASE * "[placeholder]\nvalue = 2\n"; images = names)
+    runp(args...) = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file, args...]))
+    done() = sort!([n for n in readdir(joinpath(dir, "run", "placeholder")) if finished_record(joinpath(dir, "run", "placeholder", n)) !== nothing])
+    # task i of n takes the units i, i + n, ...: every nth from the ith
+    code, text = runp("--task", "2/2")
+    @test code == 0 && done() == ["r02_cal", "r04_cal"] && occursin("task 2 of 2, 2 of its units", text)
+    code, text = runp("--task=1/2")
+    @test code == 0 && done() == ["r01_cal", "r02_cal", "r03_cal", "r04_cal", "r05_cal"]
+    code, text = runp("--task", "1/2")
+    @test code == 0 && occursin("0 finished, 3 already finished", text) && occursin("3 already finished, skipped: r01_cal, r03_cal, r05_cal", text)
+    # a unit found finished when this process reaches it (another process finished it meanwhile): skipped, and said so
+    cfg = load_config(file); stage = CrowdPhotCLI.STAGES["placeholder image"]
+    settings, options = stage.settings(cfg)
+    ctx = CrowdPhotCLI.Context(cfg, stage, CrowdPhotCLI.run_dir(cfg), settings, merge(Dict{String, Any}(options), Dict{String, Any}("precision" => "float32")),
+                               "cpu", "float32", nothing)
+    r, text = capture(() -> CrowdPhotCLI.run_unit(ctx, first(stage.units(ctx)), CrowdPhotCLI.RecordingLogger(current_logger())))
+    @test r === :skipped && occursin("placeholder image r01_cal: finished meanwhile by another process, skipped", text)
+    # many units: the first five by name, and how many more
+    @test CrowdPhotCLI._names([Unit("u$k", "") for k in 1:12]) == "u1, u2, u3, u4, u5, and 7 more"
+    # a task beyond the units has none
+    code, text = runp("--task", "7/7")
+    @test code == 0 && occursin("0 of its units", text)
+    for (bad, why) in (("3/2", "i must be from 1 to n"), ("0/2", "i must be from 1 to n"), ("2", "takes i/n"), ("a/b", "takes i/n"))
+        code, text = runp("--task", bad)
+        @test code == 2 && occursin(why, text)
+    end
+    code, text = runp("--task", "1/2", "--image", "1")
+    @test code == 2 && occursin("one unit flag at most", text)
+    # a stage that is one unit takes no --task
+    @test_throws "query takes no --task: it is one unit" run_stage(CrowdPhotCLI.STAGES["query"], load_config(file); unit = (:task, "1/2"))
+    # a usage error even before a missing configuration
+    code, text = capture(() -> CrowdPhotCLI.main(["query", joinpath(dir, "missing.toml"), "--task", "1/2"]))
+    @test code == 2 && occursin("query takes no --task", text)
+end
 
 @testset "a stage, end to end" begin
     dir, file = scratch_run(BASE * "[placeholder]\nvalue = 2\n")
@@ -452,7 +493,7 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
 
     # finished units are skipped
     code, text = runp()
-    @test code == 0 && RUNS[] == 2 && occursin("0 finished, 2 already finished", text)
+    @test code == 0 && RUNS[] == 2 && occursin("0 finished, 2 already finished", text) && occursin("2 already finished, skipped: r01_cal, r02_cal", text)
 
     # a changed option: stale, an error before any work, naming each unit and what changed
     write(file, BASE * "[placeholder]\nvalue = 3\n[loop]\nmax_iter = 4\n")
@@ -460,7 +501,8 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
     @test code == 1 && RUNS[] == 2 && occursin("2 finished units are stale", text) && occursin("[placeholder].value: 2 → 3", text) &&
           occursin("[loop].max_iter: 10 → 4", text) && occursin("placeholder image r02_cal:", text)
     code, text = runp("--keep-stale")
-    @test code == 0 && RUNS[] == 2 && occursin("kept stale: placeholder image r01_cal", text)
+    @test code == 0 && RUNS[] == 2 && occursin("2 stale units kept, as --keep-stale asks: r01_cal, r02_cal; changed: [loop].max_iter: 10 → 4; [placeholder].value: 2 → 3", text) &&
+          !occursin("Warning", text)
     # a changed input is stale too; the backend isn't (it says where a unit ran, not what it made)
     write(joinpath(dir, "data", "r01_cal.asdf"), "reprocessed pixels")
     write(file, replace(BASE, "backend = \"cpu\"" => "backend = [\"cpu\"]") * "[placeholder]\nvalue = 2\n")
@@ -594,10 +636,10 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
 end
 
 @testset "commands" begin
-    dir, file = scratch_run(BASE * "[loop]\nmax_iter = 20\n[detector]\nkernel_rad = 7\n[photometry.image.loop]\nmin_growth = 0.002\n[placeholder]\nvalue = 2\n")
+    dir, file = scratch_run(BASE * "[loop]\nmax_iter = 20\n[detection]\nkernel_rad = 7\n[photometry.image.loop]\nmin_growth = 0.002\n[placeholder]\nvalue = 2\n")
     code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
     @test code == 0 && occursin("images: 2 from", text) && occursin("[loop].max_iter: 10 → 20", text) && occursin("[loop].min_growth: 0.01 → 0.002", text)
-    @test occursin("[detector].kernel_rad has no effect", text) && occursin("[placeholder]:\n", text) && occursin("its settings: ok", text) && occursin("no problems found", text)
+    @test occursin("[detection].kernel_rad has no effect", text) && occursin("[placeholder]:\n", text) && occursin("its settings: ok", text) && occursin("no problems found", text)
     @test count("kernel_rad has no effect", text) == 1
     write(file, BASE * "[loop]\nmax_iters = 20\n[placeholder]\nvalue = \"two\"\n[photometry.image]\nbackend = \"tpu\"\n")
     code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
@@ -779,6 +821,209 @@ end
         @test code == 0 && !occursin("[query]", text)
     finally
         CrowdPhotCLI.TAP_REQUEST[] = CrowdPhot.Sky.tap_request
+    end
+end
+
+# A synthetic Roman L2 file (64 x 64, a TAN GWCS, 9 Gaussian stars of σ = 1 px) and a CRDS-format ePSF of the same
+# Gaussian (2 x 2 nodes, oversampling 2), as the Roman loader and `crds_gridded_epsf` read them.
+function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0)
+    nd(a, T) = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), T, nothing)
+    stars = [(y, x) for y in (16.3, 32.6, 48.2) for x in (15.7, 31.4, 47.9)]
+    sub = ((1:10) .- 5.5) ./ 10       # each pixel integrated by 10 x 10 midpoints
+    g(y, x) = sum(exp(-((y + a)^2 + (x + b)^2) / (2σ^2)) for a in sub, b in sub) / (100 * 2π * σ^2)
+    model = [sum(flux * g(i - y, j - x) for (y, x) in stars) for i in 1:ny, j in 1:nx]
+    err = sqrt.(bkg .+ model)
+    data = Float32.(bkg .+ model .+ err .* randn(Random.Xoshiro(1), ny, nx))
+    h = Dict{String, Any}("NAXIS" => 2, "NAXIS1" => nx, "NAXIS2" => ny, "CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN", "CRPIX1" => 32.5,
+                          "CRPIX2" => 32.5, "CRVAL1" => 268.5, "CRVAL2" => -28.6, "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5)
+    GWCS.write_asdf(joinpath(dir, "wcs.asdf"), GWCS.parse_fits_wcs(h))
+    wcs = ASDF.load(joinpath(dir, "wcs.asdf"); extensions = true)["wcs"]
+    meta = OrderedDict("exposure" => OrderedDict("effective_exposure_time" => 100.0, "start_time" => "2026-11-01T00:00:00", "end_time" => "2026-11-01T00:01:40"),
+                       "instrument" => OrderedDict("name" => "WFI", "detector" => "WFI02", "optical_element" => "F146"),
+                       "ref_file" => OrderedDict("crds" => OrderedDict("context" => "roman_0001.pmap")), "wcs" => wcs,
+                       # the GWCS's own pixel area (sr), so the area map is about 1
+                       "photometry" => OrderedDict("conversion_megajanskys" => 0.5, "pixel_area" => deg2rad(3e-5)^2))
+    xfast(a) = permutedims(a)          # ASDF holds arrays in Python's order
+    mkpath(joinpath(dir, "data"))
+    ASDF.save(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf"),
+              OrderedDict("roman" => OrderedDict("meta" => meta, "data" => nd(xfast(data), "float32"), "err" => nd(xfast(Float32.(err)), "float32"),
+                                                 "var_poisson" => nd(xfast(Float32.(model)), "float32"), "dq" => nd(zeros(UInt32, nx, ny), "uint32"))))
+    p = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 4)
+    cube = Float32.(repeat(reshape(p.data, size(p.data)..., 1, 1, 1), 1, 1, 4, 2, 1))     # (x, y, node, spectral type, defocus)
+    epsf = joinpath(dir, "roman_wfi_epsf_test.asdf")
+    # STPSF's detector pixels: the L2 file's plus 3 (0-based, with the 4-pixel reference border)
+    ASDF.save(epsf, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("pixel_x" => [4.0, nx + 3.0, 4.0, nx + 3.0], "pixel_y" => [4.0, 4.0, ny + 3.0, ny + 3.0],
+                                                                             "oversample" => 2, "spectral_type" => ["A0V", "G2V"], "defocus" => [0]),
+                                                       "psf" => nd(cube, "float32"))))
+    return stars, epsf
+end
+
+@testset "photometry image" begin
+    dir = mktempdir()
+    stars, epsf = synthetic_roman(dir)
+    write(joinpath(dir, "images.txt"), "r01_wfi02_f146_cal.asdf\n")
+    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf_refine]\nreserve_frac = 0.2\n")
+    asked = []
+    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, (; header, context, reftypes)); Dict("epsf" => epsf))
+    stage = CrowdPhotCLI.STAGES["photometry image"]
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 || (println(text); false)
+    # the fit's table of passes through the logger, between the stage's own lines
+    @test occursin("(1 of 1)", text) && occursin(r"pass +peaks +new", text) && occursin("PSF F146:", text) && occursin(r"wrote \d+ sources", text)
+    out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
+    @test sort(readdir(out)) == ["catalog.parquet", "history.parquet", "psf.fits", "psf_stars.parquet", "record.toml", "refine.parquet", "refine_profiles.parquet"]
+    # CRDS was asked with the file's metadata and its own context
+    a = only(asked)
+    @test a.context == "roman_0001.pmap" && a.reftypes == ["epsf"] && a.header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] == "F146"
+    cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+    @test meta["band"] == "F146" && meta["pixel_origin"] == "0" && meta["sky_map"] == "wcs" && meta["image"] == "r01_wfi02_f146_cal"
+    @test :x in keys(cat) && :u ∉ keys(cat) && :nimg ∉ keys(cat) && :shift_chi2 ∉ keys(cat) && :flux_chi2_F146 ∉ keys(cat) && :mag_F146 in keys(cat)
+    # every star found where it is, in 0-based pixels
+    @test length(cat.x) == length(stars)
+    @test all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
+    # the sky positions are the file's WCS at the 1-based pixels, and their errors its scale (3e-5 deg/px, no rotation) times the pixels'
+    to_sky = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf")).to_sky
+    @test all(isapprox(collect(to_sky(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
+    @test all(isapprox(cat.ra_err[k], 3e-5 * cat.x_err[k]; rtol = 1e-3) && isapprox(cat.dec_err[k], 3e-5 * cat.y_err[k]; rtol = 1e-3) for k in eachindex(cat.x))
+    # the refinement's files: the last step's stars by source_id, a row per pass (one PSF group), and the profiles
+    ps, _ = read_catalog(joinpath(out, "psf_stars.parquet"))
+    @test 0 < length(ps.source_id) <= length(stars) && all(in(cat.source_id), ps.source_id) && count(ps.reserved) > 0 && !any(ps.reserved .& ps.fitted)
+    @test eltype(ps.source_id) == eltype(cat.source_id) && eltype(ps.reserved) == Bool && eltype(ps.dof) <: Integer
+    rf, _ = read_catalog(joinpath(out, "refine.parquet"))
+    hist, _ = read_catalog(joinpath(out, "history.parquet"))
+    @test rf.pass == hist.pass && all(==(1), rf.group) && all(>(0), rf.nsel) && all(isfinite, rf.chi2_reserve) && all(>(0), rf.iterations)
+    pr, _ = read_catalog(joinpath(out, "refine_profiles.parquet"))
+    @test Set(pr.sample) == Set(["fit", "reserve"]) && minimum(pr.ring) == 0 && Set(pr.snr_min) == Set([20.0, 50.0, 200.0])
+    @test length(pr.pass) == length(rf.pass) * 2 * (maximum(pr.ring) + 1) * 3
+    # the refined ePSF, at the starting nodes (L2 pixels 1 and 64), its window fit_rad
+    psf = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"); border = 4)
+    @test sort(unique(psf.grid_y)) == [1.0, 64.0] && sort(unique(psf.grid_x)) == [1.0, 64.0]
+    @test FITSIO.FITS(f -> FITSIO.read_header(f[1])["WINDOW"], joinpath(out, "psf.fits")) == 3
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test rec["psf_start"]["file"] == basename(epsf) && rec["crds"]["context"] == "roman_0001.pmap" && rec["image"]["pixel_origin"] == 0
+    @test rec["options"]["images.roman"]["dq_flags"] == ["DO_NOT_USE", "NO_LIN_CORR", "HOT"] && haskey(rec["inputs"], "image r01_wfi02_f146_cal")
+    # products: each on the image's pixels, in the L2 layout with the file's GWCS; asking for one makes the image stale
+    write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
+                                            "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\"]\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "products.toml"))))
+    @test code == 0 || (println(text); false)
+    pout = joinpath(dir, "runp", "photometry", "image", "r01_wfi02_f146_cal")
+    @test isfile(joinpath(pout, "residual.asdf")) && isfile(joinpath(pout, "model.asdf")) && !isfile(joinpath(pout, "rms.asdf"))
+    md = CrowdPhot.load_metadata(joinpath(pout, "model.asdf"); loader = :roman)
+    fmd = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf"))
+    @test (md.ny, md.nx) == (64, 64) && md.to_sky(10.0, 20.0) == fmd.to_sky(10.0, 20.0)
+    @test md.meta["crowdphot"]["product"] == "model" && md.meta["crowdphot"]["pixel_origin"] == 0 && md.meta["crowdphot"]["unit"] == "nJy per pixel"
+    model = permutedims(ASDF.load(joinpath(pout, "model.asdf"); extensions = true)["roman"]["data"][])
+    # in the catalog's units: a source's sum over the model is its fitted flux (an isolated star, its stamp holding the light)
+    pcat, _ = read_catalog(joinpath(pout, "catalog.parquet"))
+    k = argmax(pcat.flux_F146); y, x = round(Int, pcat.y[k]) + 1, round(Int, pcat.x[k]) + 1
+    @test isapprox(sum(model[y - 6:y + 6, x - 6:x + 6]), pcat.flux_F146[k]; rtol = 0.02)
+    @test all(maximum(model[round(Int, y) - 1:round(Int, y) + 1, round(Int, x) - 1:round(Int, x) + 1]) > 10 for (y, x) in stars)   # the stars are in the model
+    @test TOML.parsefile(joinpath(pout, "record.toml"))["options"]["photometry.image"]["products"] == ["model", "residual"]
+    write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
+                                            "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\", \"rms\"]\n")
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "products.toml")))
+    write(joinpath(dir, "bad.toml"), BASE * "[photometry.image]\nproducts = [\"resid\"]\n")
+    @test_throws "unknown \"resid\"; valid: \"residual\", \"model\", \"background\", \"rms\"" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+    # finished, then stale when the starting PSF's choice changes
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 && occursin("1 already finished", text)
+    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf_refine]\nreserve_frac = 0.2\n[photometry.image.psf]\nspectral_type = \"A0V\"\n")
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
+    # the starts not built yet, and a misspelled DQ flag, are errors before any work
+    write(joinpath(dir, "later.toml"), BASE * "[photometry.image.psf]\nmodel = {profile = \"CircularGaussianPSF\", fwhm = 2.0}\n")
+    @test_throws "[photometry.image.psf].model: not supported yet" run_stage(stage, load_config(joinpath(dir, "later.toml")))
+    write(joinpath(dir, "dq.toml"), BASE * "[images.roman]\ndq_flags = [\"DO_NOT_USE\", \"SATURATD\"]\n")
+    @test_throws "unknown flag \"SATURATD\"" run_stage(stage, load_config(joinpath(dir, "dq.toml")))
+    # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
+    # is asked (resolving a date or "latest" is CRDSClient's)
+    ctx(c) = (write(joinpath(dir, "ctx.toml"), BASE * "[images.roman]\ncrds_context = \"$c\"\n"); CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "ctx.toml"))))
+    @test ctx("roman_0093.pmap")[2]["crds_context"] == "roman_0093.pmap"
+    @test_throws "a date such as \"2026-11-30\" (UTC), or \"latest\", not \"newest\"" ctx("newest")
+    @test_throws "or \"latest\", not \"2026-13-01\"" ctx("2026-13-01")
+    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
+end
+
+# A Gaia DR3 catalog of `stars` (1-based (y, x)) at the sky positions `to_sky` gives them corrected by `shift` (px): the
+# correction the astrometric fit should find; still stars, with small errors and no correlations.  Written as `query`
+# writes Gaia, sorted by source_id (2^35 times the level-12 HEALPix pixel, as Gaia's) in row groups of whole pixels with
+# each group's source_id range; with `far`, as many stars again 5 degrees away, in groups of their own.
+function synthetic_gaia(path, stars, to_sky; shift = (0.3, -0.2), far = false)
+    sky = [to_sky(y + shift[1], x + shift[2]) for (y, x) in stars]
+    far && append!(sky, [(ra + 5, dec) for (ra, dec) in sky])
+    n = length(sky)
+    ids = [Int64(CrowdPhot.Sky.healpix_pixel(12, sind(dec), deg2rad(ra))) << 35 + k for (k, (ra, dec)) in enumerate(sky)]
+    o = sortperm(ids)
+    d = Dict{String, AbstractVector}(c => zeros(n) for c in GAIA_DR3_COLUMNS)
+    d["source_id"] = ids[o]; d["ra"] = first.(sky)[o]; d["dec"] = last.(sky)[o]
+    for c in ("ra_error", "dec_error", "parallax_error", "pmra_error", "pmdec_error")
+        d[c] = fill(0.05, n)
+    end
+    d["phot_g_mean_mag"] = fill(15.0, n); d["phot_bp_mean_mag"] = fill(15.3, n); d["phot_rp_mean_mag"] = fill(14.6, n); d["ruwe"] = fill(1.0, n)
+    write_catalog(path, [c => d[c] for c in GAIA_DR3_COLUMNS]; row_groups = [g.rows for g in CrowdPhotCLI.gaia_row_groups(d["source_id"])],
+                  statistics = ["source_id"])
+    return path
+end
+
+@testset "photometry image: astrometry" begin
+    dir = mktempdir()
+    stars, epsf = synthetic_roman(dir)
+    write(joinpath(dir, "images.txt"), "r01_wfi02_f146_cal.asdf\n")
+    file = joinpath(dir, "data", "r01_wfi02_f146_cal.asdf")
+    to_sky = CrowdPhot.load_metadata(file).to_sky
+    synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky)
+    # the synthetic stars have S/N about 40, below the default snr_min
+    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[astrometry]\nsnr_min = 20.0\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> Dict("epsf" => epsf)
+    stage = CrowdPhotCLI.STAGES["photometry image"]
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 || (println(text); false)
+    out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
+    @test isfile(joinpath(out, "astrometry.toml")) && occursin("astrometry in", text)
+    # the correction found is the shift the Gaia positions were given, and the catalog's sky is through it
+    a = CrowdPhot.Astrometry.read_astrometry(joinpath(out, "astrometry.toml"))
+    @test a.image == "r01_wfi02_f146_cal" && a.image_hash == file_hash(file) && a.map.pixel_origin == 0
+    @test all(isapprox.(a.map(1000.0, 1000.0), (0.3, -0.2); atol = 0.02))
+    cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+    @test meta["sky_map"] == "gaia_dr3"
+    corrected = CrowdPhot.Astrometry.corrected_to_sky(a.map, to_sky)
+    @test all(isapprox(collect(corrected(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test rec["astrometry"]["n_matched"] == length(stars) && haskey(rec["options"], "astrometry") && haskey(rec["inputs"], "reference gaia_dr3")
+    # only the row groups of the image's area are read: the stars 5 degrees away are not
+    synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky; far = true)
+    a = CrowdPhotCLI.astrometry_settings(load_config(joinpath(dir, "run.toml")), "photometry.image")
+    g = CrowdPhotCLI.reference_catalog(a, CrowdPhot.load_metadata(file))
+    @test length(g.source_id) == length(stars) && all(<(268.6), g.ra)
+    # the reference's content is an input: a changed catalog makes the image stale
+    synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky; shift = (0.31, -0.2))
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
+    # options: checked in the table that has them; the stage's table can't name a reference; a reference not built yet
+    write(joinpath(dir, "bad.toml"), BASE * "[astrometry]\nsnr_minimum = 3.0\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+    @test_throws "snr_minimum" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+    write(joinpath(dir, "bad.toml"), BASE * "[photometry.image.astrometry.reference.gaia_dr3]\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+    @test_throws "a run has one reference" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+    write(joinpath(dir, "bad.toml"), BASE * "[astrometry.reference.mean]\n")
+    @test_throws "is planned, not supported yet" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+    # with query's output as the reference, an error before any work until query has run
+    write(joinpath(dir, "q.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runq\"") * "[astrometry.reference.gaia_dr3]\n")
+    @test_throws "run `crowdphot query " run_stage(stage, load_config(joinpath(dir, "q.toml")))
+    # the command names the configuration as the current folder reaches it
+    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "q.toml")), "query"), dir) == "crowdphot query q.toml"
+    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "q.toml")), "query"), joinpath(dir, "data")) == "crowdphot query ../q.toml"
+    mkdir(joinpath(dir, "a b")); cp(joinpath(dir, "q.toml"), joinpath(dir, "a b", "q.toml"))
+    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "a b", "q.toml")), "query"), dir) == "crowdphot query 'a b/q.toml'"
+    # a configuration that is a link is named as the link (its paths are read from the link's folder)
+    mkdir(joinpath(dir, "linked")); symlink(joinpath(dir, "q.toml"), joinpath(dir, "linked", "q.toml"))
+    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "linked", "q.toml")), "query"), dir) == "crowdphot query linked/q.toml"
+    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
+end
+
+# The examples' configurations are what users copy: they must stay valid as the stages are built (no data needed).
+@testset "examples' configurations" begin
+    for cfg in (joinpath(@__DIR__, "..", "..", "examples", "roman", "cli", "com1", "config.toml"),)
+        code, text = capture(() -> check(cfg))
+        @test code == 0 || (println(text); false)
     end
 end
 

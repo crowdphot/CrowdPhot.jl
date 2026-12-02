@@ -4,6 +4,7 @@ using CrowdPhot.PSF: CircularGaussianPRF, ImagePSF, GriddedPSFModel, evaluate, e
 using StableRNGs: StableRNG
 using LinearAlgebra: norm, diag
 using Test
+import Logging
 
 const J = CrowdPhot.Joint
 
@@ -77,15 +78,24 @@ end
     y, x, Jm = pm(77.0, 91.0)
     @test [y, x] ≈ A \ ([77.0, 91.0] .- [40.0, 60.0]) atol = 1e-6
     @test Jm ≈ inv(A) atol = 1e-6
-    # A degree-7 distortion: degree 5 is not enough, so the fit escalates once (with a warning).
+    # image_positions: the catalog's frame positions in the image's pixels, their covariance carried by the Jacobian
+    cat = (; u = [77.0, 90.0, NaN], v = [91.0, 80.0, 85.0], u_err = [0.02, 0.01, NaN], v_err = [0.01, 0.03, NaN], uv_cov = [5e-5, -1e-4, NaN])
+    p0, p1 = image_positions(cat, pm; origin = 0), image_positions(cat, pm)
+    @test p1.y[1:2] ≈ p0.y[1:2] .+ 1 && p1.x[1:2] ≈ p0.x[1:2] .+ 1 && (p1.y[1], p1.x[1]) == (y, x)
+    for k in 1:2
+        C = inv(A) * [cat.u_err[k]^2 cat.uv_cov[k]; cat.uv_cov[k] cat.v_err[k]^2] * inv(A)'
+        @test [p1.y_err[k]^2, p1.x_err[k]^2, p1.xy_cov[k]] ≈ [C[1, 1], C[2, 2], C[1, 2]] rtol = 1e-6
+    end
+    @test all(isnan, (p1.x[3], p1.y[3], p1.x_err[3], p1.xy_cov[3]))
+    # A degree-7 distortion: degree 5 is not enough, so the fit escalates once (logged at debug level).
     seventh = (y, x) -> sky(y + 2 * ((x - 45) / 60)^7, x)
-    pm7 = @test_logs (:warn, r"retrying at degree 7") PolyMap(seventh, (100, 90), frame)
+    pm7 = @test_logs (:debug, r"retrying at degree 7") min_level = Logging.Debug PolyMap(seventh, (100, 90), frame)
     @test pm7.degree == 7
     @test pm7.maxerr < 1e-4
     # A scene mixing the two degrees evaluates every image's own map on the device.
     psf = CircularGaussianPRF(y = 0, x = 0, fwhm = 2.0, flux = 1, bkg = 0)
     imgs = [JointImage(zeros(100, 90), ones(100, 90), psf, s; band = :A) for s in (sky, seventh)]
-    sc = @test_logs (:warn, r"retrying at degree 7") match_mode = :any JointScene(imgs, frame)
+    sc = JointScene(imgs, frame)
     @test sc.dev.degree == 7
     for e in 1:2, (u, v) in ((77.0, 91.0), (60.0, 130.0))
         _, y, x = J.source_pixel(sc.dev, e, u, v)
@@ -438,7 +448,7 @@ end
     s = two_image_scene()
     rng = StableRNG(21)
     psfs = [im.psf for im in s.imgs]; offs = [im.origin for im in s.imgs]
-    det = JointDetector(detection_oversampling = 2)
+    det = JointDetectionOptions(detection_oversampling = 2)
     jd = J.JointDetection(s.sc, psfs, offs, det)
     # Pure noise with unit inverse variance: ν is N(0, 1) under the null.
     noise = randn(rng, length(s.sc.data))
@@ -463,7 +473,7 @@ end
     # over-subtracted neighbor's wing) keeps its flux with the level, and the seed without it reads the dip
     jd0 = J._without_level(jd)
     @test Array(J.joint_point(jd0, s.sc, data, s.sc.weight, θ1[1:2, :])) ≈
-          Array(J.joint_point(J.JointDetection(s.sc, psfs, offs, JointDetector(detection_oversampling = 2, level = false)), s.sc, data, s.sc.weight, θ1[1:2, :]))
+          Array(J.joint_point(J.JointDetection(s.sc, psfs, offs, JointDetectionOptions(detection_oversampling = 2, level = false)), s.sc, data, s.sc.weight, θ1[1:2, :]))
     dip = data .- 0.05 * maximum(data)
     @test Array(J.joint_point(jd, s.sc, dip, s.sc.weight, θ1[1:2, :]))[4:5, 1] ≈ θ1[3:4, 1] rtol = 0.02
     @test all(Array(J.joint_point(jd0, s.sc, dip, s.sc.weight, θ1[1:2, :]))[4:5, 1] .< 0.95 .* θ1[3:4, 1])
@@ -510,7 +520,7 @@ end
     # (psf, dims, origin): images 1 and 2 share; 3-6 each differ from 1 in one input
     spec = [(A, (60, 64), (0, 0)), (deepcopy(A), (60, 64), (0, 0)), (A, (60, 64), (5, -3)), (A2, (60, 64), (0, 0)), (g(2.6), (60, 64), (0, 0)), (A, (64, 60), (0, 0))]
     imgs = [JointImage(zeros(d), ones(d), p, affine_sky(frame, 0.0, [30.0, 30.0]); band = :A, flux_scale = 1.0, origin = o) for (p, d, o) in spec]
-    nr = 2; det = JointDetector(psf_regions = nr)
+    nr = 2; det = JointDetectionOptions(psf_regions = nr)
     bk = J.DeviceBanks(JointScene(imgs, frame), [im.psf for im in imgs], [im.origin for im in imgs], det)
     @test length(bk.h) == 5 * nr^2
     @test bk.reg[1, 1] == bk.reg[1, 2] && allunique(bk.reg[1, 2:6])
@@ -574,7 +584,7 @@ end
     data = 1e4 .+ 30 .* randn(rng, n); iv = rand(rng, n) .+ 0.5
     bad = rand(rng, n) .< 0.05; iv[bad] .= 0; data[bad] .= NaN
     for method in (:dolphot, :matched_filter), level in (true, false)
-        jd = J.JointDetection(s.sc, psfs, offs, JointDetector(; method, level))
+        jd = J.JointDetection(s.sc, psfs, offs, JointDetectionOptions(; method, level))
         bk = jd.banks; chi = J.uses_chi(jd.det); μ = jd.det.model_error^2
         for e in 1:2, _ in 1:200
             ny, nx = s.sc.dims[e]
@@ -817,15 +827,21 @@ end
     o = JointLoopOptions(max_iter = 1, background = (; bkg_estimator = CrowdPhot.Background.BiweightLocationBackground()))
     @test_logs (:info, r"falls back to the host Background2D: bkg_estimator") fit_joint_multipass(imgs, s.frame; options = o)
     @test_logs fit_joint_multipass(imgs, s.frame; options = JointLoopOptions(max_iter = 1, device_background = false))
+    # show_trace logs the run (through the logger, not stdout): the setup, the table's header and a row per pass, how it ended
+    @test_logs (:info, r"^  setup .* s: \d+ images?, bands") (:info, r"^  pass +peaks +new") (:info, r"^ +1 +\d+") (:info, r"after 1 pass|max_iter = 1") (:info, r"final fit and statistics") match_mode = :any fit_joint_multipass(imgs, s.frame; options = JointLoopOptions(max_iter = 1, device_background = false), show_trace = true)
     # single-image keywords the joint loop does not support, and typos, throw when the options are made
     for kw in ((; bkg_coarse_passes = 1), (; bkg_rms_box_size = 40), (; bkg_box = 30))
-        @test_throws "unsupported joint background keyword(s) $(only(keys(kw)))" JointLoopOptions(background = kw)
+        @test_throws "unsupported background keyword(s) $(only(keys(kw)))" JointLoopOptions(background = kw)
     end
-    # and in bkg_kws, the estimator's settings only: a mask would replace the loop's own for every image
-    for k in (:mask, :coverage_mask, :estimator, :mesh)
-        @test_throws "unsupported background bkg_kws keyword(s) $k" JointLoopOptions(background = (; bkg_kws = NamedTuple{(k,)}((nothing,))))
+    # of Background2D's keywords, the mesh's settings only: a mask would replace the loop's own for every image
+    for k in (:mask, :coverage_mask, :estimator, :mesh, :bkg_kws)
+        @test_throws "unsupported background keyword(s) $k" JointLoopOptions(background = NamedTuple{(k,)}((nothing,)))
     end
-    @test JointLoopOptions(background = (; bkg_kws = (; sigma = 2.5, filter_size = (5, 5)))).background.bkg_kws.sigma == 2.5
+    @test JointLoopOptions(background = (; sigma = 2.5, filter_size = 5)).background.sigma == 2.5
+    # the options hold every key, the defaults filled in and the sizes as pairs: a default written is a default left out
+    @test JointLoopOptions().background === J._BACKGROUND_DEFAULTS
+    @test JointLoopOptions(background = (; bkg_box_size = 20, filter_size = (3, 3), sigma = 3.0)).background === JointLoopOptions().background
+    @test JointLoopOptions(background = (; bkg_box_size = 30)).background.bkg_box_size == (30, 30)
 end
 
 @testset "JointScene masks non-finite data and weights" begin
@@ -864,6 +880,8 @@ end
     R = fit_joint_multipass(blank, s.frame; options = JointLoopOptions(max_iter = 5), products = (:residual,))
     @test isempty(R.catalog) && R.converged && length(R.history) == 1 && R.history[1].n_new == 0
     @test all(r -> all(isfinite, r), R.products.residual)
+    # its trace has the one pass's row, with no sources
+    @test_logs (:info, r"^  pass +peaks") (:info, r"^ +1 +\d+ +0 +0 +0 +- +") (:info, r"converged after 1 pass;") match_mode = :any fit_joint_multipass(blank, s.frame; options = JointLoopOptions(max_iter = 5), show_trace = true)
 end
 
 @testset "fit_joint_multipass products" begin
@@ -881,7 +899,7 @@ end
     @test eltype(p.nu) == Float64 && eltype(p.model[1]) == Float64 && eltype(p.nimg) == Int32
     @test eltype(R.catalog.nimg) == Int32
     @test keys(p) == (names..., :grid)
-    @test p.grid == J.oversample(s.frame, JointDetector().detection_oversampling)
+    @test p.grid == J.oversample(s.frame, JointDetectionOptions().detection_oversampling)
     @test all(e -> size(p.model[e]) == size(imgs[e].data), eachindex(imgs))
     @test all(e -> p.residual[e] ≈ imgs[e].data .- p.background[e] .- p.model[e], eachindex(imgs))
     # the model is the returned catalog's
@@ -893,7 +911,7 @@ end
     flat(x) = reduce(vcat, vec.(x))
     @test flat(p.model) ≈ m rtol = 1e-12
     # the maps are joint_maps of data - background and of the residual, with the loop's 1 / rms² weights
-    jd = J.JointDetection(sc, psfs, [im.origin for im in imgs], JointDetector())
+    jd = J.JointDetection(sc, psfs, [im.origin for im in imgs], JointDetectionOptions())
     iv = ifelse.(flat([im.weight for im in imgs]) .> 0, 1 ./ flat(p.rms) .^ 2, 0.0)
     md = J.joint_maps(jd, sc, flat([im.data for im in imgs]) .- flat(p.background), iv)
     mr = J.joint_maps(jd, sc, flat(p.residual), iv)
@@ -906,7 +924,7 @@ end
     @test fit_joint_multipass(imgs, s.frame; options = o1).products == (; grid = p.grid)
     @test fit_joint_multipass(imgs, s.frame; options = o1, products = (:nimg,)).products.nimg == md.nimg
     @test_throws "unknown products coadd_flux" fit_joint_multipass(imgs, s.frame; products = (:coadd_flux, :nu))
-    mf = JointLoopOptions(detector = JointDetector(method = :matched_filter))
+    mf = JointLoopOptions(detection = JointDetectionOptions(method = :matched_filter))
     @test_throws "products :chi2 and :chi2_residual need" fit_joint_multipass(imgs, s.frame; options = mf, products = (:chi2_residual,))
     # :coadd requests every coadd product but :coadd_rms_aperture, which can be named: the coadd of
     # the images with the final background, RMS and model, as `coadd` gives it (which fits its own

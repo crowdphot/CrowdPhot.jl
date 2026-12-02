@@ -3,7 +3,7 @@
 function usage()
     built = sort!(collect(keys(STAGES)))
     return """
-    usage: crowdphot <stage> <config.toml> [--image k | --job j | --cell c] [--rerun-stale | --keep-stale]
+    usage: crowdphot <stage> <config.toml> [--image k | --job j | --cell c | --task i/n] [--rerun-stale | --keep-stale]
            crowdphot check <config.toml>        read a configuration and report every problem in it
            crowdphot backends [<config.toml>]   what this machine offers, and what the configuration's backends resolve to
            crowdphot --version
@@ -12,7 +12,7 @@ function usage()
     """
 end
 
-const UNIT_FLAGS = ("--image" => :image, "--job" => :job, "--cell" => :cell)
+const UNIT_FLAGS = ("--image" => :image, "--job" => :job, "--cell" => :cell, "--task" => :task)
 
 "The parsed command line: the command, its positional arguments, the unit flag, and the stale mode."
 function parse_args(args::Vector{String})
@@ -74,6 +74,7 @@ function dispatch(args::Vector{String})
         return backends(isempty(a.positional) ? nothing : only(a.positional))
     end
     length(a.positional) == 1 || throw(UsageError("$(a.cmd) takes one configuration file"))
+    check_unit_flag(STAGES[a.cmd], a.unit)
     return run_stage(STAGES[a.cmd], load_config(only(a.positional)); a.unit, a.mode)
 end
 

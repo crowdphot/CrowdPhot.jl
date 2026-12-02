@@ -1,7 +1,10 @@
 # [`photometry image`](@id cli_photometry_image)
 
-!!! warning "Design, not yet implemented"
-    The contract of the first stage, being built to. Items marked **Open** are not decided.
+!!! warning "Partly implemented"
+    The contract of the first stage, being built to. So far every image starts from its Roman CRDS ePSF and writes
+    `catalog.parquet`, `psf.fits`, `history.parquet`, and its record, and with a Gaia DR3 reference fits its
+    astrometry (`astrometry.toml`), its PSF refinement's files, and its products (for Roman images); the other starts,
+    the other references, and `columns` are not built yet. Items marked **Open** are not decided.
 
 ```
 crowdphot photometry image <config.toml> [--image k]
@@ -31,6 +34,52 @@ sky, for users who want single-image photometry only. The same outputs are what 
 The fitted pixel positions do not depend on the astrometry: it changes only the map from pixels to the sky, so no
 refit follows it. The file's WCS is never rewritten; the correction is written as data (`astrometry.toml`), and
 applied to the catalog's sky positions and their errors ([below](@ref cli_photometry_image_catalog)).
+
+## What it prints
+
+For each image, the stage reports its loading, then the fit's own table of passes as each pass ends (the same as
+`fit_joint_multipass`'s `show_trace` in Julia), then the writing of its outputs. These messages go to stderr
+([Messages](@ref cli_messages)).
+
+With PSF refinement, each pass's row is followed by a line per PSF group: its stars
+(at most `max_stars`, of which the reserved ones only check the PSF) and the χ²/dof of the fitted and of the reserved
+stars. Each is the median over the stars of their χ² per degree of freedom. The fitted stars' value usually falls as
+refinement proceeds, but it is not independent evidence: those stars constrain the PSF, and the value can stall or
+rise slightly between passes (pass 9 below), since each pass refines a regularized, robust objective on a catalog and a
+background that change. The reserved stars never constrain the PSF, so their χ²/dof measures its goodness-of-fit
+out of sample: if it falls over the passes, it says the refined PSF fits stars it was not fitted to better,
+and when it levels off, the refinement has converged. A value above 1 at
+convergence says the residuals exceed what the pixel errors allow: PSF model error, unmodeled neighbors (common in
+crowded fields), or pixel errors that are too small.
+
+```
+[ Info: photometry image image_b (2 of 18)
+[ Info:   loaded in 15.2 s: F213, 4088 x 4088 px; ePSF roman_wfi_epsf_0412.asdf (CRDS context roman_0093.pmap), 9 nodes
+[ Info:   setup 15.9 s: 1 image, bands F213, frame 4083 x 4250 px
+[ Info:   pass    peaks      new   pruned   catalog   growth  seconds
+[ Info:      1   155793   152893     1270    151623   100.0%     10.0
+[ Info:         PSF F213: 100000 stars (15065 reserved, 107 rejected), χ²/dof fit 3.42, reserved 4.56
+[ Info:      2   109340    56774      539    207858    27.1%      0.5
+[ Info:         PSF F213: 100000 stars (15049 reserved, 108 rejected), χ²/dof fit 2.48, reserved 2.51
+  ...
+[ Info:      8    25361     3644      589    320905     1.1%      0.4
+[ Info:         PSF F213: 100000 stars (14984 reserved, 96 rejected), χ²/dof fit 1.76, reserved 1.79
+[ Info:      9    24747     2918      542    323281     0.9%      0.5
+[ Info:         PSF F213: 100000 stars (14948 reserved, 107 rejected), χ²/dof fit 1.77, reserved 1.75
+[ Info:   converged after 9 passes; the final fit follows
+[ Info:   final fit and statistics 3.0 s: 323157 sources
+[ Info:   astrometry in 8.4 s: 8512 matches, 7831 used, order 2 (auto), rms 105.3 x 75.7 mpx, the map's error 1.2 x 1.0 mpx (y x)
+[ Info:   wrote 323157 sources in 4.3 s
+[ Info: photometry image: 1 finished
+```
+
+With a reference catalog, the astrometric fit's line gives its matches to the reference, the stars it used after
+clipping, the polynomial order and how it was chosen, the rms of the used stars' offsets about the fitted map, and the
+map's own error over the image, each in milli-pixels (y, then x); the record holds the rest of its statistics.
+
+`growth` is the pass's new sources that survived pruning as a fraction of the catalog; from the third pass, the
+passes stop once it is at most `min_growth`. A first run on a machine also compiles CrowdPhot's code for the fit, which
+the loading and setup times include.
 
 ## [Running in parallel](@id cli_photometry_image_parallel)
 
@@ -70,11 +119,21 @@ holds its own images and fit, a few GB for a full Roman detector.
 [GNU parallel](https://www.gnu.org/software/parallel/) runs the tasks, here 4 at a time, each with its own log:
 
 ```bash
-parallel -j 4 'crowdphot -t 4,1 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1' ::: 1 2 3 4
+parallel -j 4 'crowdphot -t 4,1 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1' ::: {1..4}
 ```
 
-`{}` is replaced by each of the values after `:::`, so the four commands are tasks `1/4` to `4/4`. GNU parallel is not
-installed on macOS by default (`brew install parallel`). `xargs`, which every Unix-like system has, does the same:
+`{}` is replaced by each of the values after `:::`, so the four commands are tasks `1/4` to `4/4`. `{1..4}` is the
+shell's own shorthand for `1 2 3 4` (in bash and zsh, not in `sh` or fish), expanded before `parallel` runs. In a
+script, where the number of tasks is a variable, `$(seq $n)` gives the values in any of those shells but fish, and
+writing the number once keeps the list and `--task` in step:
+
+```bash
+n=4
+parallel -j $n "crowdphot -t 4,1 -- photometry image config.toml --task {}/$n > task_{}.log 2>&1" ::: $(seq $n)
+```
+
+The command is in double quotes there, so that the shell replaces `$n` and leaves `{}` to `parallel`. GNU parallel is
+not installed on macOS by default (`brew install parallel`). `xargs`, which every Unix-like system has, does the same:
 
 ```bash
 seq 4 | xargs -P 4 -I{} sh -c 'crowdphot -t 4,1 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1'
@@ -112,8 +171,9 @@ started by the script without it would not receive that signal. Each task then f
 or run out of time, submitting the same script again fits only the images left.
 
 SLURM writes each task's output to a log, by default `slurm-<array number>_<task number>.out` in the folder the job was
-submitted from, or where `--output` says (as in the script above, which also names the logs after the job). These
-logs are SLURM's: each submission writes new ones, and CrowdPhot never reads them, since each image's record keeps its
+submitted from, or where `--output` says (as in the script above, which also names the logs after the job). A log
+holds both what a task writes to stdout and its messages on stderr ([Messages](@ref cli_messages)), unless `--error`
+names a separate log for stderr. These logs are SLURM's: each submission writes new ones, and CrowdPhot never reads them, since each image's record keeps its
 warnings and a failed image's `<image>.failed` file its error, so they can be deleted at any time. SLURM does not create the
 folder `--output` names, so it must exist before the job is submitted. A cluster's own documentation gives
 its partitions, GPU types and limits, which set the values above; `--partition` chooses where the tasks run.
@@ -152,7 +212,7 @@ max_order = 3
 | `[photometry.image.psf]` | Roman: the CRDS ePSF | the PSF the fit starts from ([below](@ref cli_starting_psf)) |
 | `[photometry.image.loop]` | | overrides `[loop]` (`JointLoopOptions`, including its `background` table); its `background_covariance` is off by default, as `JointLoopOptions`' |
 | `[photometry.image.fit]` | | overrides `[fit]` (`JointFitOptions`) |
-| `[photometry.image.detector]` | | overrides `[detector]` (`JointDetector`) |
+| `[photometry.image.detection]` | | overrides `[detection]` (`JointDetectionOptions`) |
 | `[photometry.image.psf_refine]` | off | PSF refinement (`PSFRefineOptions`), configured here only, adding the table turns it on |
 | `[photometry.image.astrometry]` | | the per-image astrometric fit (below); it runs only when the [reference](@ref cli_astrometry_reference) is a catalog |
 
@@ -412,19 +472,22 @@ out. `flux_forced` (each image's own flux, the catalog's here) and `epoch` (the 
 
 ### [The PSF refinement's files](@id cli_photometry_image_refine)
 
-`psf_stars.parquet` holds one row per star of the last refinement step: its `source_id` in the catalog, whether it was
-reserved, rejected, or fitted, its S/N, and its χ² and degrees of freedom. `refine.parquet` holds one row per
+`psf_stars.parquet` holds one row per star of the last refinement step: its `source_id` in the catalog, its PSF
+`group`, whether it was `reserved`, `rejected`, or `fitted`, its `snr`, and its `chi2` and degrees of freedom (`dof`). `refine.parquet` holds one row per
 refinement step (one per pass) and PSF group: the step's star counts, iterations, and the median χ² per degree of
 freedom of the fitting and the reserved stars. `refine_profiles.parquet` holds the step's residual profiles, one row
 per step, group, sample (`"fit"` or `"reserve"`), ring, and S/N bin: the mean residual over the star's flux per pixel,
-in rings 1 native pixel wide about the star (`ring` the radius, 0 at the center), for stars of S/N from `snr_min` to
-`snr_max`. Profiles near 0 at every radius say the refined PSF describes the stars; the reserved stars, which did not
+in rings 1 native pixel wide about the star (`ring` the radius, 0 at the center), for the stars of S/N from `snr_min`
+to `snr_max` (bins of 20 to 50, 50 to 200, and above 200). Profiles near 0 at every radius say the refined PSF describes the stars; the reserved stars, which did not
 constrain it, make this a held-out check.
 
 ### [Products](@id cli_photometry_image_products)
 
-Each requested product is one array on the image's own pixels, in the units of the image as loaded (the record
-states them), written in the image file's format with the image file's own WCS:
+Each requested product is one array on the image's own pixels, in the catalog's flux unit per pixel (nJy for a
+calibrated Roman image; for an image without a calibration, its own data units), so that a source's sum over a
+product's pixels is in the catalog's units, and `residual + model + background` is the image as loaded, converted to
+those units. It is written
+in the image file's format with the image file's own WCS:
 
 - for a FITS image, `<product>.fits`: the array in the primary HDU, whose header holds the image's WCS keywords as
   its file has them;
@@ -432,7 +495,8 @@ states them), written in the image file's format with the image file's own WCS:
   the paths of a Roman L2 file, so that code written for L2 files finds them.
 
 Either file also names the image, the product, its unit, and the `pixel_origin` (in the FITS header, or under
-`roman/meta/crowdphot`). The WCS is the file's own, without
+`roman/meta/crowdphot`). In an ASDF product, `roman/meta/crowdphot` holds those and nothing else: `image` (its name),
+`product`, `pixel_origin`, and `unit`. FITS products come with the generic FITS loader (not built yet). The WCS is the file's own, without
 the astrometric correction, so a product lines up with the image it came from, as a frame locked on image
 coordinates or on the WCS in an image viewer. CrowdPhot writes no corrected WCS: the correction is the data in
 `astrometry.toml`.

@@ -50,8 +50,8 @@ tiles, and its merge is empty.
 
 The frame carries positions (`u`, `v`), each image's map onto it, and the tiles' geometry; the fit itself runs in each
 image's own pixels. Detection and the products (maps and coadds) are on a grid finer than the frame by the joint fit's
-detection oversampling, `[detector].detection_oversampling` (2 by default), or
-`[photometry.joint.detector].detection_oversampling` to override it for this fit. So Roman's frame of 0.11″ gives them 0.055″, the skycells' own pixel.
+detection oversampling, `[detection].detection_oversampling` (2 by default), or
+`[photometry.joint.detection].detection_oversampling` to override it for this fit. So Roman's frame of 0.11″ gives them 0.055″, the skycells' own pixel.
 
 The frame's scale must divide a core (264″) into a whole number of pixels: it is 264″/n for a whole number n (0.11″ is
 n = 2400). A requested `frame_scale` is rounded to the nearest such scale, with a message when that changes it. The
@@ -137,7 +137,7 @@ list (`[images].list`), so a plan does not depend on where the data are mounted.
 
 The plan carries the joint fit's options, so that every tile and cell is fitted with the same ones, and a unit needs
 nothing but the plan. They are configured where they belong, in `photometry joint`'s tables: the fitting options
-(`[loop]`, `[fit]`, `[detector]` and their overrides in `[photometry.joint.loop]`, ...), the products and their
+(`[loop]`, `[fit]`, `[detection]` and their overrides in `[photometry.joint.loop]`, ...), the products and their
 options, and the fit's `precision`. `plan` reads them and writes them into the plan; `photometry joint` takes them from the plan, not from the
 configuration. So changing one of them makes the plan stale, and through it every tile.
 

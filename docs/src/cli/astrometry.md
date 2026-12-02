@@ -1,7 +1,8 @@
 # [Astrometry: references and fit options](@id cli_astrometry)
 
-!!! warning "Design, not yet implemented"
-    Part of the command-line contract, being built to. Items marked **planned** come after the first release.
+!!! warning "Partly implemented"
+    Part of the command-line contract, being built to. The per-image fit of `photometry image` with a Gaia DR3
+    reference is implemented; `register` is not yet. Items marked **planned** come after the first release.
 
 `photometry image` and `register` tie the images to an astrometric reference, and `query` fetches it. All of them read
 the run-wide `[astrometry]` table: its keys are the [options of the fits](@ref cli_astrometry_options), and its
@@ -104,8 +105,9 @@ override single keys (`[photometry.image.astrometry]`, `[register.astrometry]`).
 
 `max_order` defaults differ because each stage's defaults are its function's: `register`'s increments are
 constrained by every star the images share, not only the reference's, and support higher orders. Setting `max_order`
-in `[astrometry]` sets it for both. Without `mag_min`, no star is cut for brightness. The per-image fit has one residual per star, so it cannot tell the
-two floors apart: it fits one floor, when either key is on. Where a key has nothing to fit (`reference_scale` and
+in `[astrometry]` sets it for both. Without `mag_min`, no star is cut for brightness. The per-image fit has one residual per star, so it cannot tell
+which side an error comes from: its floor and its scale correct a general mismatch between the stated errors and the
+scatter, whether Gaia's errors or the image's are too small; it fits one floor, when either floor key is on. Where a key has nothing to fit (`reference_scale` and
 `reference_floor` with `mean` or `image`, `reference_scale` with a catalog without errors), setting it gives a warning, as
 for any key its mode ignores ([Configuration](@ref cli)).
 
