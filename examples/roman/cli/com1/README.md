@@ -2,23 +2,27 @@
 
 This example runs the `crowdphot` command line on 18 Roman WFI exposures of the <redacted> field, all on one detector
 (WFI02): 4 each in F087, F158, and F213, and 6 in F146, dithered by fractions of a pixel. It is built alongside the
-command line, so it runs the stages built so far: `query` and, as it is finished, `photometry image`.
+command line, so it runs the stages built so far: `query` and `photometry image`.
 
 | File | What it is |
 |:--|:--|
 | `images.txt` | the 18 images, as MAST names them |
 | `download.py` | downloads them from MAST into `data/` |
 | `config.toml` | the run's configuration: every stage reads it |
+| `01_photometry_image_residuals.py` | figures of each image's fit: the image, the model, and the residual |
 
 ## Getting the data
 
 The images are Roman L2 files (`_cal.asdf`), about 200 MB each, 3.5 GB in all. `download.py` fetches them with
-astroquery (0.4.11 or later):
+astroquery (0.4.11 or later). The example's Python scripts need four packages, which one command installs:
 
 ```
-pip install "astroquery>=0.4.11"
+pip install "astroquery>=0.4.11" asdf matplotlib numpy
 python download.py
 ```
+
+With [uv](https://docs.astral.sh/uv/), `uv run --with "astroquery>=0.4.11" download.py` runs a script with its packages,
+without installing them first.
 
 Until the data are public, MAST serves them only to an authenticated session: set `MAST_API_TOKEN` to a token from
 <https://auth.mast.stsci.edu/token> first. Files already downloaded are skipped, so running the script again resumes an
@@ -38,6 +42,21 @@ Every output goes under `run/`, one folder per stage (`run/query/`, `run/photome
 skips what it has already finished, so it can be run again after an interruption, and it stops with an error naming
 anything a change to `config.toml` has made out of date.
 
+## Looking at the results
+
+The numbered Python scripts make figures from a stage's outputs, into `figures/`; the number says after which stage to
+run each:
+
+```
+python 01_photometry_image_residuals.py              # after photometry image: the first image's fit
+python 01_photometry_image_residuals.py --image 5    # the fifth image of images.txt (or an image by its name)
+python 01_photometry_image_residuals.py --all        # every image fitted so far
+```
+
+`01_photometry_image_residuals.py` shows each image minus its background, the fitted model, and the residual, in nJy
+per pixel: the whole image (binned) above, a 250 x 250 pixel zoom below (`--center Y X` moves it). The residual's
+structure around stars is what the PSF still misses; its noise is in the figure's title.
+
 ## The configuration
 
 - `[images]`: the image list, the folder `download.py` writes to, and the Roman loader.
@@ -45,10 +64,12 @@ anything a change to `config.toml` has made out of date.
   contexts are those of their processing, whose ePSFs are older.
 - `[astrometry]`: the per-band magnitude above which stars are partly saturated in these exposures, so the
   astrometric fits leave them out; `[astrometry.reference.gaia_dr3]` makes Gaia DR3 the reference.
-- `[loop]`, `[loop.background]`, `[fit]`, and `[detector]`: the fitting options every stage starts from. The values
+- `[loop]`, `[loop.background]`, `[fit]`, and `[detection]`: the fitting options every stage starts from. The values
   written are CrowdPhot's defaults, the ones most worth tuning: the detection threshold, how close a new source may
   be to a known one, the background mesh, and the fit stamp's size. A stage overrides any of them in its own tables
   (`[photometry.image.loop]`, for example).
+- `[photometry.image]`: the per-image arrays written beside each catalog, the residual and the model, which
+  `01_photometry_image_residuals.py` shows.
 - `[photometry.image.psf_refine]`: each image's ePSF is refined during its fit, from the stars in an S/N range, with
   15% of them held out to check the refined ePSF on.
 

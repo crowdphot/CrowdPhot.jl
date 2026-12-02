@@ -48,6 +48,9 @@ method = "dolphot"              # "dolphot": a PSF fit at each pixel; "matched_f
 aperture_rad_fwhm = 1.4         # the detection fit's aperture radius, in FWHM
 model_error = 0.055             # the PSF model's error, as a fraction of the signal, used in the detection χ²
 
+[photometry.image]
+products = ["residual", "model"]   # per-image arrays beside the catalog, for 01_photometry_image_residuals.py
+
 [photometry.image.psf_refine]   # refine each image's ePSF during its fit
 reserve_frac = 0.15             # hold out 15% of the PSF stars to check the refined ePSF on
 snr_min = 20.0                  # the PSF stars: S/N at least this...

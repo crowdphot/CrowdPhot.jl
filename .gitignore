@@ -10,3 +10,4 @@ Manifest.toml
 # The examples' downloaded images (a folder, or a link to one) and run outputs
 /examples/**/data
 /examples/**/run
+/examples/**/figures
