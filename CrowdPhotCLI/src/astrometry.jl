@@ -32,7 +32,7 @@ end
 The astrometry a stage fits, or `nothing` without a reference: `reference` (`GaiaDR3Reference`, the reference's keys
 but its `file`), `catalog` (the reference's file, or `query`'s output folder, `from_query`), and `options`
 (`AstrometryOptions`: `[astrometry]`'s keys, then the stage's `[<stage>.astrometry]` over single keys), with `record`,
-both as the stage records them.  So far the fits take a Gaia DR3 reference only.
+both as the stage records them, and `query`, the command that runs `query` on this configuration (for messages).  So far the fits take a Gaia DR3 reference only.
 """
 function astrometry_settings(cfg::Config, stage_table::AbstractString)
     ref = astrometry_reference(cfg)
@@ -61,14 +61,14 @@ function astrometry_settings(cfg::Config, stage_table::AbstractString)
     from_query = !haskey(rt, "file")
     catalog = from_query ? joinpath(run_dir(cfg), "query", kind) : resolve_path(cfg, setting(rt, "astrometry.reference.gaia_dr3", "file", String))
     record = Dict{String, Any}("astrometry" => options_table(options), "astrometry.reference.gaia_dr3" => options_table(reference))
-    return (; kind, reference, catalog, from_query, options, record)
+    return (; kind, reference, catalog, from_query, options, record, query = command(cfg, "query"))
 end
 
 # The reference catalog's content, an input of every fit that uses it: `query`'s output, by its record's hash, or the
 # reference's own file, by its content hash.
 function reference_input(a)
     if a.from_query
-        finished_record(a.catalog) === nothing && cli_error("the reference catalog is not there: run `crowdphot query` first ($(a.catalog) has no finished output)")
+        finished_record(a.catalog) === nothing && cli_error("the reference catalog is not there: run `$(a.query)` first ($(a.catalog) has no finished output)")
         return Dict{String, Any}("reference $(a.kind)" => input_hash(a.catalog))
     end
     isfile(a.catalog) || cli_error("[astrometry.reference.$(a.kind)].file: the file $(repr(a.catalog)) is not found")

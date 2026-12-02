@@ -1007,7 +1007,15 @@ end
     @test_throws "is planned, not supported yet" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
     # with query's output as the reference, an error before any work until query has run
     write(joinpath(dir, "q.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runq\"") * "[astrometry.reference.gaia_dr3]\n")
-    @test_throws "run `crowdphot query` first" run_stage(stage, load_config(joinpath(dir, "q.toml")))
+    @test_throws "run `crowdphot query " run_stage(stage, load_config(joinpath(dir, "q.toml")))
+    # the command names the configuration as the current folder reaches it
+    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "q.toml")), "query"), dir) == "crowdphot query q.toml"
+    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "q.toml")), "query"), joinpath(dir, "data")) == "crowdphot query ../q.toml"
+    mkdir(joinpath(dir, "a b")); cp(joinpath(dir, "q.toml"), joinpath(dir, "a b", "q.toml"))
+    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "a b", "q.toml")), "query"), dir) == "crowdphot query 'a b/q.toml'"
+    # a configuration that is a link is named as the link (its paths are read from the link's folder)
+    mkdir(joinpath(dir, "linked")); symlink(joinpath(dir, "q.toml"), joinpath(dir, "linked", "q.toml"))
+    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "linked", "q.toml")), "query"), dir) == "crowdphot query linked/q.toml"
     CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 

@@ -34,6 +34,25 @@ function load_config(path::AbstractString)
     return cfg
 end
 
+"""
+    command(cfg, cmd) -> String
+
+The command line that runs `cmd` (`"query"`, say) on this configuration, `crowdphot <cmd> <file>`, for a message that
+tells the user what to run: the file as the current folder reaches it, quoted for a POSIX shell where it needs it, or
+its absolute path when no relative path reaches it (another drive).
+"""
+function command(cfg::Config, cmd::AbstractString)
+    p = try
+        # the folders resolved (pwd's is, and the configuration's may go through a link), the file's name kept: a
+        # configuration that is itself a link reads its paths from the link's folder, so the command must name the link
+        relpath(joinpath(realpath(dirname(cfg.file)), basename(cfg.file)), realpath(pwd()))
+    catch err
+        err isa Union{ArgumentError, Base.IOError} || rethrow()
+        cfg.file
+    end
+    return "crowdphot $cmd " * Base.shell_escape(p)
+end
+
 "`p` from the configuration as an absolute path: relative paths are relative to the configuration's folder."
 resolve_path(cfg::Config, p::AbstractString) = (q = expanduser(p); normpath(isabspath(q) ? q : joinpath(cfg.root, q)))
 

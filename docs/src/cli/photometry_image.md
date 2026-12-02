@@ -119,11 +119,21 @@ holds its own images and fit, a few GB for a full Roman detector.
 [GNU parallel](https://www.gnu.org/software/parallel/) runs the tasks, here 4 at a time, each with its own log:
 
 ```bash
-parallel -j 4 'crowdphot -t 4,1 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1' ::: 1 2 3 4
+parallel -j 4 'crowdphot -t 4,1 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1' ::: {1..4}
 ```
 
-`{}` is replaced by each of the values after `:::`, so the four commands are tasks `1/4` to `4/4`. GNU parallel is not
-installed on macOS by default (`brew install parallel`). `xargs`, which every Unix-like system has, does the same:
+`{}` is replaced by each of the values after `:::`, so the four commands are tasks `1/4` to `4/4`. `{1..4}` is the
+shell's own shorthand for `1 2 3 4` (in bash and zsh, not in `sh` or fish), expanded before `parallel` runs. In a
+script, where the number of tasks is a variable, `$(seq $n)` gives the values in any of those shells but fish, and
+writing the number once keeps the list and `--task` in step:
+
+```bash
+n=4
+parallel -j $n "crowdphot -t 4,1 -- photometry image config.toml --task {}/$n > task_{}.log 2>&1" ::: $(seq $n)
+```
+
+The command is in double quotes there, so that the shell replaces `$n` and leaves `{}` to `parallel`. GNU parallel is
+not installed on macOS by default (`brew install parallel`). `xargs`, which every Unix-like system has, does the same:
 
 ```bash
 seq 4 | xargs -P 4 -I{} sh -c 'crowdphot -t 4,1 -- photometry image config.toml --task {}/4 > task_{}.log 2>&1'
