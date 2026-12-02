@@ -362,6 +362,7 @@ end
                                           wcs = md.meta["wcs"], meta = Dict("product" => "residual", "pixel_origin" => 0))
         back = load_metadata(out)
         @test (back.ny, back.nx) == (3, 4) && back.to_sky(2.0, 2.5) == md.to_sky(2.0, 2.5) && back.meta["crowdphot"]["product"] == "residual"
+        @test back.meta["crowdphot"]["version"] == string(pkgversion(CrowdPhot))         # what made the file
         a = permutedims(ASDF.load(out; extensions = true)["roman"]["data"][])
         @test eltype(a) == Float32 && isequal(a, Float32[1 2 NaN 4; 5 6 7 8; 9 10 11 12])
         # a file without a band or a GWCS: load_metadata reads it, and load_image, which every fit needs them for, does not

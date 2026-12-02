@@ -378,12 +378,12 @@ end
 `data`, a matrix in CrowdPhot's `(y, x)` order, as an ASDF file in a Roman L2 file's layout, so that code written for
 L2 files finds its parts: the array at `roman/data` (Float32, in the file's Python order, as [`load_image`](@ref) reads
 it), the GWCS `wcs` (an L2 file's `meta.wcs`, as [`load_metadata`](@ref) returns it in `meta`) at `roman/meta/wcs`,
-and `meta` at `roman/meta/crowdphot`.
+and `meta` at `roman/meta/crowdphot`, with CrowdPhot's `version` added, which says what made the file.
 """
 function write_image(path::AbstractString, data::AbstractMatrix; wcs = nothing, meta::AbstractDict = Dict{String, Any}())
     a = permutedims(Float32.(data))
     nd = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), "float32", nothing)
-    m = Dict{String, Any}("crowdphot" => meta)
+    m = Dict{String, Any}("crowdphot" => merge(Dict{String, Any}(meta), Dict{String, Any}("version" => string(pkgversion(parentmodule(@__MODULE__))))))
     wcs === nothing || (m["wcs"] = wcs)
     ASDF.save(path, Dict("roman" => Dict("meta" => m, "data" => nd)))
     return path

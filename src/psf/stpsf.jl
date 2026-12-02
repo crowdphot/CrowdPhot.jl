@@ -77,7 +77,8 @@ An `ImagePSF`, the same everywhere on the image, is written as a grid of one nod
 (the image's center, say), still a cube.  The nodes must be `ImagePSF`s of one size, oversampled equally in y and x and
 centered on their central sample, as STPSF's are.  `instrument`, `detector` and `filter` go in `INSTRUME`, `DETECTOR`
 and `FILTER`, as STPSF writes them, and `window` in `WINDOW`: the half-width (native pixels) of the part of each stamp a
-refinement fitted, or 0.  The stamps are written as they are, without renormalizing.
+refinement fitted, or 0.  `ORIGIN = 'CrowdPhot'` and `CRPHTVER`, CrowdPhot's version, say what made the file.  The
+stamps are written as they are, without renormalizing.
 """
 function write_stpsf(path::AbstractString, psf::GriddedPSFModel; border::Integer = 0, window::Real = 0, instrument::AbstractString = "",
                      detector::AbstractString = "", filter::AbstractString = "")
@@ -105,6 +106,7 @@ function write_stpsf(path::AbstractString, psf::GriddedPSFModel; border::Integer
     append!(cards, [("INSTRUME", String(instrument), "Instrument name"), ("DETECTOR", String(detector), "Detector name"),
                     ("FILTER", String(filter), "Filter name"),
                     ("WINDOW", Float64(window), "Half-width (native px) of each stamp's refined part; 0 without refinement"),
+                    ("ORIGIN", "CrowdPhot", "the software that made the file"),
                     ("CRPHTVER", string(pkgversion(parentmodule(@__MODULE__))), "CrowdPhot version")])
     header = FITSIO.FITSHeader(String[c[1] for c in cards], Any[c[2] for c in cards], String[c[3] for c in cards])
     FITSIO.FITS(path, "w") do f

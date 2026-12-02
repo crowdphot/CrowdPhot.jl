@@ -65,7 +65,7 @@ end
             hdr = FITSIO.read_header(h[1])
             @test size(h[1]) == (45, 45, 4) && hdr["OVERSAMP"] == 4 && hdr["NUM_PSFS"] == 4 && hdr["WINDOW"] == 3.0
             @test [hdr["DET_YX$i"] for i in 0:3] == ["(1003.0, 503.0)", "(1003.0, 3503.0)", "(3003.0, 503.0)", "(3003.0, 3503.0)"]
-            @test (hdr["INSTRUME"], hdr["DETECTOR"], hdr["FILTER"]) == ("WFI", "SCA02", "F158") && haskey(hdr, "CRPHTVER")
+            @test (hdr["INSTRUME"], hdr["DETECTOR"], hdr["FILTER"]) == ("WFI", "SCA02", "F158") && haskey(hdr, "CRPHTVER") && hdr["ORIGIN"] == "CrowdPhot"
             # key i is slice i: the (y = 1000, x = 3500) node is slice 2, the 2.8-px one
             @test permutedims(read(h[1])[:, :, 2]) == stamp(2.8)
         end
