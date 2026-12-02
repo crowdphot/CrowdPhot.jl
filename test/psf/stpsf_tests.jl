@@ -1,5 +1,5 @@
 import CrowdPhot
-using CrowdPhot.PSF: ImagePSF, GriddedPSFModel, CircularGaussianPRF, read_stpsf, write_stpsf, is_stpsf, evaluate
+using CrowdPhot.PSF: ImagePSF, GriddedPSFModel, CircularGaussianPRF, read_stpsf, write_stpsf, is_stpsf, read_stdpsf, is_stdpsf, evaluate
 import ConstructionBase
 import FITSIO
 using Test
@@ -89,5 +89,43 @@ end
         @test_throws "the oversampling must be the same in y and x" write_stpsf(joinpath(dir, "x.fits"), ImagePSF(stamp(2.0); oversampling = (4, 2)); position = (1, 1))
         @test_throws "not its central sample" write_stpsf(joinpath(dir, "x.fits"), ImagePSF(stamp(2.0); oversampling = 4, origin = (y = 20.0, x = 23.0)); position = (1, 1))
         @test_throws "an STPSF grid holds ImagePSF nodes" write_stpsf(joinpath(dir, "x.fits"), GriddedPSFModel([CircularGaussianPRF(y = 0.0, x = 0.0, fwhm = 2.0, flux = 1.0, bkg = 0.0)], [1.0], [1.0]))
+    end
+end
+
+# An STDPSF file as Anderson's codes write it: a cube of stamps, x fastest in FITS, on a grid listed in IPSFX01... and
+# JPSFY01... padded with 9999, some keys in mixed case (NXPSFs), no oversampling in the header (it is 4).
+function write_stdpsf_file(path, stamps, xs, ys; keys_case = "NXPSFs")
+    cube = stack(permutedims.(stamps))                     # FITS's axis 1 is the stamp's x
+    names = vcat([keys_case, replace(keys_case, "X" => "Y")], ["IPSFX" * lpad(i, 2, '0') for i in 1:10], ["JPSFY" * lpad(i, 2, '0') for i in 1:10])
+    vals = vcat(Any[length(xs), length(ys)], [i <= length(xs) ? xs[i] : 9999 for i in 1:10], [i <= length(ys) ? ys[i] : 9999 for i in 1:10])
+    FITSIO.FITS(f -> write(f, Float32.(cube); header = FITSIO.FITSHeader(names, vals, fill("", length(names)))), path, "w")
+    return path
+end
+
+@testset "STDPSF files" begin
+    mktempdir() do dir
+        # a 3 x 2 grid (x, y); each node's stamp a Gaussian of its own width, with one marked sample above the center
+        # (stamp row 11 + 3, column 11), so a transposed reading would show
+        xs, ys = [0.0, 500.0, 1000.0], [0.0, 800.0]
+        widths = [1.0 + 0.1k for k in 0:5]
+        stamps = [(S = stamp(w; n = 21); S[14, 11] *= 2; S) for w in widths]      # stamp k: the node (ys[(k - 1) ÷ 3 + 1], xs[(k - 1) % 3 + 1])
+        p = write_stdpsf_file(joinpath(dir, "STDPSF_TEST.fits"), stamps, xs, ys)
+        @test is_stdpsf(p) && !is_stpsf(p) && !is_stdpsf(joinpath(dir, "missing.fits"))
+        m = read_stdpsf(p; normalize = false)
+        @test m.grid_y == [0, 0, 0, 800, 800, 800] && m.grid_x == [0, 500, 1000, 0, 500, 1000]
+        @test all(isapprox(m.psfs[k].data, stamps[k]; rtol = 1e-6) for k in 1:6) && all(n -> n.oversampling == (4, 4), m.psfs)
+        mn = read_stdpsf(p)                                 # normalized: each stamp sums to 4^2
+        @test all(n -> isapprox(sum(n.data), 16; rtol = 1e-6), mn.psfs) && sum(m.psfs[1].data) != 16
+        # several detectors (a repeated position), a missing grid, and stamps that don't fit oversampling 4 are errors
+        @test_throws "do not increase" read_stdpsf(write_stdpsf_file(joinpath(dir, "two.fits"), stamps, xs, [0.0, 0.0]))
+        # the multi-detector layouts photutils knows, even with positions that increase (WFPC2's 6 x 6, say)
+        six = [stamp(1.0; n = 21) for _ in 1:36]
+        @test_throws "the layout of a file holding several detectors" read_stdpsf(write_stdpsf_file(joinpath(dir, "wfpc2.fits"), six, 0.0:100:500, 0.0:100:500))
+        q = joinpath(dir, "even.fits")
+        write_stdpsf_file(q, [s[1:20, 1:20] for s in stamps], xs, ys)
+        @test_throws "not square and a whole number of native pixels" read_stdpsf(q)
+        FITSIO.FITS(f -> write(f, Float32.(stack(permutedims.(stamps))); header = FITSIO.FITSHeader(["NXPSFS", "NYPSFS"], Any[3, 2], ["", ""])), q, "w")
+        @test_throws "no IPSFX01" read_stdpsf(q)
+        @test_throws "6 stamps for a grid of 2 x 2" read_stdpsf(write_stdpsf_file(joinpath(dir, "count.fits"), stamps, xs[1:2], ys))
     end
 end

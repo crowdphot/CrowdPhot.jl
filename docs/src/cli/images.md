@@ -256,9 +256,10 @@ contents:
 |:--|:--|:--|
 | STPSF grid (as STPSF's `psf_grid` writes, and as CrowdPhot writes its own) | FITS: `OVERSAMP` and `DET_YX0` in the primary header | the nodes of the primary HDU's cube, at their `DET_YX` positions, as they are |
 | Roman CRDS ePSF | ASDF: a Roman ePSF reference file | its nodes for the chosen spectral type and defocus ([`photometry image`](@ref cli_photometry_image)) |
+| STDPSF (Anderson's ePSFs, one detector) | FITS: `NXPSFS`, `NYPSFS` and `IPSFX01` in the primary header | the nodes of the primary HDU's cube at the `IPSFX`, `JPSFY` grid (1-based image pixels), oversampling 4, each stamp scaled to sum to 16 ([`read_stdpsf`](@ref CrowdPhot.PSF.read_stdpsf)) |
 
 A file matching no format, or more than one, is an error naming what was found; `[photometry.image.psf].format`
-(`"stpsf"` or `"roman"`) overrides the detection.
+(`"stpsf"`, `"stdpsf"` or `"roman"`) overrides the detection.
 
 **A PSF the same everywhere on the image** is a grid of one node: from STPSF, `psf_grid` with `num_psfs = 1`, which
 puts the node at `psf_location` and writes a cube of one stamp. STPSF's single PSFs (`calc_psf`'s files) are not
@@ -281,14 +282,13 @@ use.
 
 Chromatic PSFs (one per source spectrum, as Roman's CRDS ePSFs hold) are not supported: an image has one PSF.
 
-## [Planned, not in the first release: HST, STDPSF and multi-extension images](@id cli_planned_hst)
+## [Planned, not in the first release: HST, multi-detector STDPSF, and multi-extension images](@id cli_planned_hst)
 
 These add to the loaders above without changing them.
 
 - **Multi-extension images.** HST's `_flc` and `_flt` files hold one image per chip (an ACS/WFC file holds chip 2 in
   `SCI,1` and chip 1 in `SCI,2`), so reading them needs images that name an extension.
-- **STDPSF** (Anderson's ePSFs, for HST and JWST): detected by `NXPSFS`, `NYPSFS` and `IPSFX01` (or `IPSFXA5`), with
-  node positions `IPSFX`, `JPSFY` (1-based). Some files hold several detectors in one grid over one frame covering
-  them all: HST WFPC2 (4), ACS/WFC (2), WFC3/UVIS (2), and JWST NIRCam's short-wavelength channel (8). The loader would
-  take the detector's share of the nodes and shift their positions into its pixels, choosing the detector from the
-  image's header. Still to check: what STDPSF stamps sum to, and so how they are scaled.
+- **STDPSF files of several detectors.** Files of one detector are read (above). Some hold several detectors in one
+  grid over one frame covering them all: HST WFPC2 (4), ACS/WFC (2), WFC3/UVIS (2), and JWST NIRCam's
+  short-wavelength channel (8), some with their grid in `IPSFXA5`-style keys. Reading them would take the detector's
+  share of the nodes and shift their positions into its pixels, choosing the detector from the image's header.

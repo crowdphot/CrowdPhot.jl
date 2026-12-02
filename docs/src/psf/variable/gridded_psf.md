@@ -162,3 +162,30 @@ read_stpsf
 write_stpsf
 is_stpsf
 ```
+
+## STDPSF files
+
+STScI's standard-format ePSFs (STDPSF), made by J. Anderson's codes for HST, JWST, and Roman, are a FITS cube of
+stamps at oversampling 4 on a grid of nodes listed in the header (`NXPSFS` by `NYPSFS`, at the x positions `IPSFX01...`
+and the y positions `JPSFY01...`, 1-based pixels of the image). CrowdPhot reads them as photutils does: the same
+nodes, at the same positions, in the same order. By default each stamp is scaled to sum to 16, as CrowdPhot's ePSFs
+do, so a flux fitted with it is the flux within the stamp, whatever the file's own normalization (Roman's and
+ACS/WFC's files hold unit flux within 5.5 native pixels, ACS/HRC's in about the whole stamp). Files that hold several
+detectors in one grid (HST's ACS/WFC, say) are not read yet.
+
+CrowdPhot interpolates a stamp with Catmull-Rom cubic convolution, as it does every ePSF, while the files' maker
+recommends a bicubic spline. The two agree at the samples. Between them, on noise-free Roman stars rendered with the
+spline and fitted with CrowdPhot, fluxes differed by at most 0.14% and positions by 1.8 mpx rms (4 mpx at most) in
+F062, the most undersampled band, and less in redder bands (0.4 mpx rms in F158, 0.06 mpx in F213): well below the
+measurement errors of all but the brightest stars.
+
+```julia
+using CrowdPhot.PSF
+grid = read_stdpsf("STDPSF_RST_F158_WFI13_5x5_101x101.fits")     # a GriddedPSFModel of 25 ImagePSF nodes
+grid_raw = read_stdpsf("STDPSF_RST_F158_WFI13_5x5_101x101.fits"; normalize = false)   # the stamps as the file has them
+```
+
+```@docs
+read_stdpsf
+is_stdpsf
+```
