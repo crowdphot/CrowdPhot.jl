@@ -826,7 +826,7 @@ end
 
 # A synthetic Roman L2 file (64 x 64, a TAN GWCS, 9 Gaussian stars of σ = 1 px) and a CRDS-format ePSF of the same
 # Gaussian (2 x 2 nodes, oversampling 2), as the Roman loader and `crds_gridded_epsf` read them.
-function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0)
+function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, band = "F146", name = "r01_wfi02_f146_cal")
     nd(a, T) = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), T, nothing)
     stars = [(y, x) for y in (16.3, 32.6, 48.2) for x in (15.7, 31.4, 47.9)]
     sub = ((1:10) .- 5.5) ./ 10       # each pixel integrated by 10 x 10 midpoints
@@ -839,22 +839,24 @@ function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 1
     GWCS.write_asdf(joinpath(dir, "wcs.asdf"), GWCS.parse_fits_wcs(h))
     wcs = ASDF.load(joinpath(dir, "wcs.asdf"); extensions = true)["wcs"]
     meta = OrderedDict("exposure" => OrderedDict("effective_exposure_time" => 100.0, "start_time" => "2026-11-01T00:00:00", "end_time" => "2026-11-01T00:01:40"),
-                       "instrument" => OrderedDict("name" => "WFI", "detector" => "WFI02", "optical_element" => "F146"),
+                       "instrument" => OrderedDict("name" => "WFI", "detector" => "WFI02", "optical_element" => band),
                        "ref_file" => OrderedDict("crds" => OrderedDict("context" => "roman_0001.pmap")), "wcs" => wcs,
                        # the GWCS's own pixel area (sr), so the area map is about 1
                        "photometry" => OrderedDict("conversion_megajanskys" => 0.5, "pixel_area" => deg2rad(3e-5)^2))
     xfast(a) = permutedims(a)          # ASDF holds arrays in Python's order
     mkpath(joinpath(dir, "data"))
-    ASDF.save(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf"),
+    ASDF.save(joinpath(dir, "data", name * ".asdf"),
               OrderedDict("roman" => OrderedDict("meta" => meta, "data" => nd(xfast(data), "float32"), "err" => nd(xfast(Float32.(err)), "float32"),
                                                  "var_poisson" => nd(xfast(Float32.(model)), "float32"), "dq" => nd(zeros(UInt32, nx, ny), "uint32"))))
     p = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 4)
     cube = Float32.(repeat(reshape(p.data, size(p.data)..., 1, 1, 1), 1, 1, 4, 2, 1))     # (x, y, node, spectral type, defocus)
     epsf = joinpath(dir, "roman_wfi_epsf_test.asdf")
     # STPSF's detector pixels: the L2 file's plus 3 (0-based, with the 4-pixel reference border)
-    ASDF.save(epsf, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("pixel_x" => [4.0, nx + 3.0, 4.0, nx + 3.0], "pixel_y" => [4.0, 4.0, ny + 3.0, ny + 3.0],
+    # tagged as CRDS tags its ePSF files, which the format's detection reads
+    tag = "asdf://stsci.edu/datamodels/roman/tags/reference_files/epsf-1.0.0"
+    ASDF.save(epsf, OrderedDict("roman" => ASDF.TaggedMapping(tag, OrderedDict("meta" => OrderedDict("pixel_x" => [4.0, nx + 3.0, 4.0, nx + 3.0], "pixel_y" => [4.0, 4.0, ny + 3.0, ny + 3.0],
                                                                              "oversample" => 2, "spectral_type" => ["A0V", "G2V"], "defocus" => [0]),
-                                                       "psf" => nd(cube, "float32"))))
+                                                       "psf" => nd(cube, "float32")))))
     return stars, epsf
 end
 
@@ -941,6 +943,70 @@ end
     @test ctx("roman_0093.pmap")[2]["crds_context"] == "roman_0093.pmap"
     @test_throws "a date such as \"2026-11-30\" (UTC), or \"latest\", not \"newest\"" ctx("newest")
     @test_throws "or \"latest\", not \"2026-13-01\"" ctx("2026-13-01")
+    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
+end
+
+include(joinpath(@__DIR__, "..", "..", "test", "psf", "stdpsf_file.jl"))      # write_stdpsf_file
+
+# An STDPSF file (oversampling 4) of the Gaussian of σ = 1 px that `synthetic_roman` makes, at 2 x 2 nodes on its
+# 1-based pixels 1 and 64.
+function synthetic_stdpsf(path; σ = 1.0)
+    sub = ((1:10) .- 5.5) ./ 10
+    g(y, x) = sum(exp(-((y + a)^2 + (x + b)^2) / (2σ^2)) for a in sub, b in sub) / (100 * 2π * σ^2)
+    stamp = [g((i - 25) / 4, (j - 25) / 4) for i in 1:49, j in 1:49]
+    return write_stdpsf_file(path, fill(stamp, 4), [1.0, 64.0], [1.0, 64.0])
+end
+
+@testset "photometry image: a PSF file" begin
+    dir = mktempdir()
+    stars, epsf = synthetic_roman(dir)
+    synthetic_roman(dir; band = "F158", name = "r02_wfi02_f158_cal")
+    mkpath(joinpath(dir, "psfs"))
+    stdpsf = synthetic_stdpsf(joinpath(dir, "psfs", "F146_WFI02.fits"))
+    stpsf = joinpath(dir, "psfs", "grid.fits")
+    CrowdPhot.PSF.write_stpsf(stpsf, CrowdPhot.Roman.crds_gridded_epsf(epsf); border = 4)
+    # each format detected from the content; an L2 image is not an ePSF; a FITS image of no format is an error
+    @test CrowdPhotCLI.psf_file_format(stdpsf) == "stdpsf" && CrowdPhotCLI.psf_file_format(stpsf) == "stpsf" && CrowdPhotCLI.psf_file_format(epsf) == "roman"
+    FITSIO.FITS(f -> write(f, zeros(Float32, 5, 5)), joinpath(dir, "psfs", "plain.fits"), "w")
+    @test_throws "is in no known format" CrowdPhotCLI.psf_file_format(joinpath(dir, "psfs", "plain.fits"))
+    asked = []
+    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] => reftypes); Dict("epsf" => epsf))
+    stage = CrowdPhotCLI.STAGES["photometry image"]
+    function conf(name, psf; images = "r01_wfi02_f146_cal.asdf\n", run = "run")
+        write(joinpath(dir, "images.txt"), images)
+        write(joinpath(dir, name), replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"") * "[loop]\nmax_iter = 2\n[photometry.image.psf]\n" * psf)
+        return load_config(joinpath(dir, name))
+    end
+    # a path with the image's band and detector: the STDPSF file, CRDS not asked
+    code, text = capture(() -> run_stage(stage, conf("file.toml", "file = \"psfs/{band}_{detector}.fits\"\n")))
+    @test code == 0 || (println(text); false)
+    @test occursin("PSF F146_WFI02.fits (stdpsf), 4 nodes", text) && isempty(asked)
+    out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
+    cat, _ = read_catalog(joinpath(out, "catalog.parquet"))
+    @test length(cat.x) == length(stars) && all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test rec["psf_start"] == Dict("kind" => "file", "file" => stdpsf, "format" => "stdpsf") && !haskey(rec, "crds")
+    @test haskey(rec["inputs"], "psf file $stdpsf") && !haskey(rec["options"]["photometry.image.psf"], "file")
+    # the file's content is an input: changed, the image is stale, and the message names the file
+    FITSIO.FITS(stdpsf, "r+") do f
+        FITSIO.write_key(f[1], "COMMENT", "changed")
+    end
+    @test_throws "input psf file $stdpsf: changed" run_stage(stage, conf("file.toml", "file = \"psfs/{band}_{detector}.fits\"\n"))
+    # a table by band: an image whose band the table lacks starts from its CRDS ePSF, with a line saying so
+    both = "r01_wfi02_f146_cal.asdf\nr02_wfi02_f158_cal.asdf\n"
+    code, text = capture(() -> run_stage(stage, conf("table.toml", "file = {F146 = \"psfs/grid.fits\"}\n"; images = both, run = "run_table")))
+    @test code == 0 || (println(text); false)
+    @test occursin("PSF grid.fits (stpsf)", text) && occursin("band F158 is not in [photometry.image.psf].file: starting from its CRDS ePSF", text)
+    @test asked == ["F158" => ["epsf"]]
+    r2 = TOML.parsefile(joinpath(dir, "run_table", "photometry", "image", "r02_wfi02_f158_cal", "record.toml"))
+    @test r2["psf_start"]["kind"] == "crds" && !any(startswith("psf file"), keys(r2["inputs"]))
+    # before any work: a band no image is in, a missing file, a placeholder of no meaning, and a format of none
+    @test_throws "no image of the run is in band F062 (the run's bands: F146, F158)" run_stage(stage, conf("bad.toml", "file = {F062 = \"psfs/grid.fits\"}\n"; images = both))
+    @test_throws "1 PSF file is not found:\n  image r01_wfi02_f146_cal: $(joinpath(dir, "psfs", "r01_wfi02_f146_cal.fits"))" run_stage(stage, conf("bad.toml", "file = \"psfs/{name}.fits\"\n"))
+    @test_throws "has {filter}; a path may contain only {name}, {band} and {detector}" run_stage(stage, conf("bad.toml", "file = \"psfs/{filter}.fits\"\n"))
+    @test_throws "is in no known format" run_stage(stage, conf("bad.toml", "file = \"psfs/plain.fits\"\n"))
+    @test_throws "format must be one of \"stpsf\", \"stdpsf\", \"roman\", not \"fits\"" run_stage(stage, conf("bad.toml", "file = \"psfs/grid.fits\"\nformat = \"fits\"\n"))
+    @test !isdir(joinpath(dir, "run", "photometry", "image", "r02_wfi02_f158_cal"))
     CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 

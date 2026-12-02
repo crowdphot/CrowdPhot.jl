@@ -255,7 +255,7 @@ contents:
 | Format | Detected by | Read as |
 |:--|:--|:--|
 | STPSF grid (as STPSF's `psf_grid` writes, and as CrowdPhot writes its own) | FITS: `OVERSAMP` and `DET_YX0` in the primary header | the nodes of the primary HDU's cube, at their `DET_YX` positions, as they are |
-| Roman CRDS ePSF | ASDF: a Roman ePSF reference file | its nodes for the chosen spectral type and defocus ([`photometry image`](@ref cli_photometry_image)) |
+| Roman CRDS ePSF | ASDF: the `roman` tag of an ePSF reference file (`…/reference_files/epsf-…`) | its nodes for the chosen spectral type and defocus ([`photometry image`](@ref cli_photometry_image)) |
 | STDPSF (Anderson's ePSFs, one detector) | FITS: `NXPSFS`, `NYPSFS` and `IPSFX01` in the primary header | the nodes of the primary HDU's cube at the `IPSFX`, `JPSFY` grid (1-based image pixels), oversampling 4, each stamp scaled to sum to 16 ([`read_stdpsf`](@ref CrowdPhot.PSF.read_stdpsf)) |
 
 A file matching no format, or more than one, is an error naming what was found; `[photometry.image.psf].format`

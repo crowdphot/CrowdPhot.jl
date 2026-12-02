@@ -94,13 +94,7 @@ end
 
 # An STDPSF file as Anderson's codes write it: a cube of stamps, x fastest in FITS, on a grid listed in IPSFX01... and
 # JPSFY01... padded with 9999, some keys in mixed case (NXPSFs), no oversampling in the header (it is 4).
-function write_stdpsf_file(path, stamps, xs, ys; keys_case = "NXPSFs")
-    cube = stack(permutedims.(stamps))                     # FITS's axis 1 is the stamp's x
-    names = vcat([keys_case, replace(keys_case, "X" => "Y")], ["IPSFX" * lpad(i, 2, '0') for i in 1:10], ["JPSFY" * lpad(i, 2, '0') for i in 1:10])
-    vals = vcat(Any[length(xs), length(ys)], [i <= length(xs) ? xs[i] : 9999 for i in 1:10], [i <= length(ys) ? ys[i] : 9999 for i in 1:10])
-    FITSIO.FITS(f -> write(f, Float32.(cube); header = FITSIO.FITSHeader(names, vals, fill("", length(names)))), path, "w")
-    return path
-end
+include("stdpsf_file.jl")
 
 @testset "STDPSF files" begin
     mktempdir() do dir

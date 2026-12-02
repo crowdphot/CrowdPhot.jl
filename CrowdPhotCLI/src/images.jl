@@ -142,11 +142,13 @@ end
 
 The CRDS context of a Roman image's references (`r.crds_context`, the resolved `[images.roman].crds_context`, or the
 file's own, from its metadata `meta`), and the local paths of its references of `reftypes`, by type, with its area map
-when `r.area` is `"crds"`; files not yet in the CRDS cache are downloaded.
+when `r.area` is `"crds"`; files not yet in the CRDS cache are downloaded.  With no reference to fetch, CRDS is not
+asked and the context is `nothing`.
 """
 function roman_references(r, meta, reftypes)
-    context = r.crds_context == "file" ? string(meta["ref_file"]["crds"]["context"]) : r.crds_context
     types = r.area == "crds" ? union(reftypes, ["area"]) : collect(reftypes)
+    isempty(types) && return nothing, Dict{String, String}()
+    context = r.crds_context == "file" ? string(meta["ref_file"]["crds"]["context"]) : r.crds_context
     return context, CRDS_REFERENCES[](flatten_header(meta; prefix = "ROMAN.META"); context, reftypes = types)
 end
 
@@ -154,3 +156,35 @@ end
 load_roman_image(r, path, refs) =
     CrowdPhot.load_image(path; loader = :roman, roman = (; dq_flags = Tuple(Symbol.(r.dq_flags)), r.bad_pixels, ramp_weights = Symbol(r.ramp_weights),
                                                          area = r.area == "crds" ? refs["area"] : :wcs, r.scale_err))
+
+# ---- PSF files (docs/src/cli/images.md, "PSF files") ----
+
+const PSF_FORMATS = ("stpsf", "stdpsf", "roman")
+
+"""
+    psf_file_format(path) -> String
+
+The format of the PSF file `path`, detected from its content: `"stpsf"` (an STPSF grid), `"stdpsf"` (an STDPSF file),
+or `"roman"` (a Roman CRDS ePSF).  A file matching no format, or more than one, is an error naming what was found.
+"""
+function psf_file_format(path::AbstractString)
+    found = [f for (f, test) in zip(PSF_FORMATS, (CrowdPhot.PSF.is_stpsf, CrowdPhot.PSF.is_stdpsf, CrowdPhot.Roman.is_crds_epsf)) if test(path)]
+    length(found) == 1 && return only(found)
+    isempty(found) && cli_error("the PSF file $(repr(path)) is in no known format (an STPSF grid, an STDPSF file, or a Roman CRDS ePSF); " *
+                                "[photometry.image.psf].format names the format of a file whose detection fails")
+    cli_error("the PSF file $(repr(path)) matches several formats ($(join(found, ", "))); [photometry.image.psf].format chooses one")
+end
+
+"""
+    read_psf_file(path, format, p; border) -> GriddedPSFModel
+
+The PSF file `path` in `format` (`psf_file_format`'s).  `border` is the reference-pixel border of an STPSF grid's
+detector pixels (4 for Roman); a Roman CRDS ePSF takes the choices `p` (`spectral_type`, `defocus`, `ipc`,
+`pixel_integration`), as the CRDS start does.
+"""
+function read_psf_file(path::AbstractString, format::AbstractString, p; border::Integer)
+    format == "stpsf" && return CrowdPhot.PSF.read_stpsf(path; border)
+    format == "stdpsf" && return CrowdPhot.PSF.read_stdpsf(path)
+    return CrowdPhot.Roman.crds_gridded_epsf(path; p.defocus, p.spectral_type, psf_subtype = p.ipc ? "psf" : "psf_noipc",
+                                             pixel_integration = Symbol(p.pixel_integration))
+end

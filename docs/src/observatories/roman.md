@@ -130,6 +130,8 @@ using CrowdPhot: Roman
 model = Roman.crds_gridded_epsf("roman_wfi_epsf_0182.asdf")
 ```
 
+[`is_crds_epsf`](@ref) tells such a file apart from other ASDF files (an L2 image, say) by its `roman` node's tag.
+
 The model's nodes are placed in an L2 image's pixels (1-based, as CrowdPhot numbers them). The file gives them as
 STPSF's detector positions, 0-based pixels of the full 4096 × 4096 detector with its 4-pixel reference border, so
 `crds_gridded_epsf` subtracts 3: the file's 4.0, 2047.5 and 4091.0 are L2 pixels 1, 2044.5 and 4088.
@@ -247,5 +249,6 @@ dq_mask_value
 parse_dq_mask
 bad_pixel_mask
 crds_gridded_epsf
+is_crds_epsf
 band_limit
 ```

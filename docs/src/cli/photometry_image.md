@@ -1,10 +1,10 @@
 # [`photometry image`](@id cli_photometry_image)
 
 !!! warning "Partly implemented"
-    The contract of the first stage, being built to. So far every image starts from its Roman CRDS ePSF and writes
+    The contract of the first stage, being built to. So far every image starts from its Roman CRDS ePSF or a PSF file and writes
     `catalog.parquet`, `psf.fits`, `history.parquet`, and its record, and with a Gaia DR3 reference fits its
     astrometry (`astrometry.toml`), its PSF refinement's files, and its products (for Roman images); the other starts,
-    the other references, and `columns` are not built yet. Items marked **Open** are not decided.
+    the generic FITS loader's images, the other references, and `columns` are not built yet. Items marked **Open** are not decided.
 
 ```
 crowdphot photometry image <config.toml> [--image k]
@@ -234,15 +234,21 @@ with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
 | `ipc` | `true` | Roman, CRDS ePSF: with interpixel capacitance (`psf`), or without (`psf_noipc`) |
 | `pixel_integration` | `"exact"` | Roman, an older CRDS file whose stamps are optical PSFs: the pixel response integrated `"exact"`ly, or as `"box"`, which reproduces romancal |
 
-Set at most one of `file` and `model`. With neither, a Roman image starts from its CRDS ePSF (the keys marked Roman
-choose which), and a generic image is an error. A PSF from a file is used as the file gives it.
+Set at most one of `file` and `model`. With neither, an image starts from its loader's default: a Roman image from its
+CRDS ePSF (the keys marked Roman choose which), while a generic image has none, so it is an error. A PSF from a file is
+used as the file gives it.
+
+**A table by band** need not name every band: an image whose band it lacks starts from its loader's default, and the
+stage says so for each such image. A key that names none of the run's bands is an error, so a misspelled band is not
+silently replaced by the default.
 
 **A PSF file per image.** A path in `file` may contain `{name}`, replaced by each image's name, and `{band}`, by its
 band; for Roman images, also `{detector}`, by its detector (`WFI02`, say). So
 `file = "other_run/photometry/image/{name}/psf.fits"` starts each image from the ePSF another run refined for it,
 and `file = "psfs/{band}_{detector}.fits"` gives each Roman detector and band its own file. Every image's file must
-exist; one missing is an error naming it, before any image is fitted. Each file's content hash is in the image's
-record, so changing a file makes that image's output stale.
+exist; one missing is an error naming it, and so is a file in no known format, before any image is fitted. Each
+file's content hash is among the image's inputs in its record, so changing a file, or the file `file` names for an
+image, makes that image's output stale, and no other image's.
 
 **An analytic start** (`model`) suits data without a published PSF, such as ground-based images. `profile` is one of
 CrowdPhot's analytic PSF types, by its Julia name: `CircularGaussianPSF`, `GaussianPSF`, `CircularMoffatPSF`,

@@ -1,5 +1,5 @@
 import CrowdPhot
-using CrowdPhot.Roman: crds_gridded_epsf, load_image, load_metadata, load_l2, load_area, DQ_FLAGS, dq_mask_value,
+using CrowdPhot.Roman: crds_gridded_epsf, is_crds_epsf, load_image, load_metadata, load_l2, load_area, DQ_FLAGS, dq_mask_value,
     parse_dq_mask, bad_pixel_mask, jansky_per_flux_unit, uniform_delta
 using CrowdPhot.PSF: GriddedPSFModel, ImagePSF, pixel_response_kernel
 using ASDF
@@ -25,14 +25,15 @@ function _write_synthetic_epsf(dir, data::Array{Float32, 5}; pixel_x, pixel_y,
                                spectral_type = ["A0V", "G2V"], defocus = [0], oversample = 2, name = "synthetic_epsf.asdf")
     lbh = ASDF.LazyBlockHeaders()
     nd = ASDF.NDArray(lbh, nothing, data, reverse(collect(size(data))), "float32", nothing)
-    tree = OrderedDict("roman" => OrderedDict(
+    # tagged as CRDS tags its ePSF files
+    tree = OrderedDict("roman" => ASDF.TaggedMapping("asdf://stsci.edu/datamodels/roman/tags/reference_files/epsf-1.0.0", OrderedDict(
         "meta" => OrderedDict(
             "pixel_x" => pixel_x, "pixel_y" => pixel_y,
             "oversample" => oversample, "spectral_type" => spectral_type,
             "defocus" => defocus,
         ),
         "psf" => nd,
-    ))
+    )))
     path = joinpath(dir, name)
     ASDF.save(path, tree)
     return path
@@ -99,6 +100,12 @@ end
             bad_path = joinpath(dir, "bad.asdf")
             ASDF.save(bad_path, bad_tree)
             @test_throws "does not contain a top-level \"roman\" key" crds_gridded_epsf(bad_path)
+
+            # detected by the `roman` node's tag: not an untagged tree, a file of no `roman` node, or a missing file
+            @test is_crds_epsf(path)
+            untagged = joinpath(dir, "untagged.asdf")
+            ASDF.save(untagged, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("oversample" => 2))))
+            @test !is_crds_epsf(untagged) && !is_crds_epsf(bad_path) && !is_crds_epsf(joinpath(dir, "missing.asdf"))
         end
     end
 
