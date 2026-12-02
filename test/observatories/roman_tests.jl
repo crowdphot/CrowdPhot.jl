@@ -350,6 +350,13 @@ end
         @test (md.ny, md.nx) == size(l2.data) && md.band == l2.band && md.detector == l2.detector && md.start_time == l2.start_time
         @test md.to_sky(2.0, 2.5) == l2.to_sky(2.0, 2.5) && l2.band == "F146"
         @test md.pixel_origin == l2.pixel_origin == 0                # a GWCS's
+        # write_image: an array in the L2 layout, with the file's GWCS, that the loader's metadata reads back
+        out = CrowdPhot.Roman.write_image(joinpath(dir, "residual.asdf"), [1.0 2.0 NaN 4.0; 5.0 6.0 7.0 8.0; 9.0 10.0 11.0 12.0];
+                                          wcs = md.meta["wcs"], meta = Dict("product" => "residual", "pixel_origin" => 0))
+        back = load_metadata(out)
+        @test (back.ny, back.nx) == (3, 4) && back.to_sky(2.0, 2.5) == md.to_sky(2.0, 2.5) && back.meta["crowdphot"]["product"] == "residual"
+        a = permutedims(ASDF.load(out; extensions = true)["roman"]["data"][])
+        @test eltype(a) == Float32 && isequal(a, Float32[1 2 NaN 4; 5 6 7 8; 9 10 11 12])
         # a file without a band or a GWCS: load_metadata reads it, and load_image, which every fit needs them for, does not
         for (key, what) in (("instrument", "has no band (meta.instrument.optical_element)"), ("wcs", "has no GWCS (meta.wcs)"))
             q = joinpath(dir, "l2_no_$key.asdf")

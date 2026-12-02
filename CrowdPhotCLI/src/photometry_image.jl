@@ -1,12 +1,15 @@
 # The `photometry image` stage (docs/src/cli/photometry_image.md): each image fitted alone, from its starting PSF,
 # with PSF refinement when configured; its catalog in the file's pixels and on the sky, its fitted ePSF, and the
-# history of its passes.  So far every image starts from its Roman CRDS ePSF; the other starts, the astrometric fit,
-# `products` and `columns` are not built yet.
+# history of its passes, with a reference its astrometric correction, with refinement the refinement's files, and the
+# products asked for.  So far every image starts from its Roman CRDS ePSF; the other starts and `columns` are not built
+# yet.
 
 const IMAGE_STAGE_KEYS = ("products", "columns", "backend", "precision", "psf", "loop", "fit", "detection", "psf_refine", "astrometry")
 const PSF_START_KEYS = ("spectral_type", "defocus", "ipc", "pixel_integration")
 const PSF_LATER_KEYS = ("file", "format", "model", "broaden", "oversampling", "size", "nodes", "bootstrap", "check_constant")
 const IMAGE_CATALOG_VERSION = 1
+# The per-image arrays `products` may name (docs: "Products"), each one of fit_joint_multipass's products
+const IMAGE_PRODUCTS = ("residual", "model", "background", "rms")
 
 # `[photometry.image.psf]`: so far the Roman CRDS ePSF's choices; the other starts are errors until they are built.
 function psf_start_settings(cfg::Config)
@@ -34,18 +37,21 @@ the fitting options with `[photometry.image.psf_refine]`, and with a reference t
 function image_stage_settings(cfg::Config)
     t = subtable(cfg, "photometry.image")
     check_keys(t, "photometry.image", IMAGE_STAGE_KEYS)
-    for k in ("products", "columns")
-        t !== nothing && haskey(t, k) && cli_error("[photometry.image].$k: not supported yet")
-    end
+    t !== nothing && haskey(t, "columns") && cli_error("[photometry.image].columns: not supported yet")
+    products = setting(t, "photometry.image", "products", Vector{String}; default = String[])
+    bad = setdiff(products, IMAGE_PRODUCTS)
+    isempty(bad) || cli_error("[photometry.image].products: unknown $(join(repr.(bad), ", ")); valid: $(join(repr.(IMAGE_PRODUCTS), ", "))")
+    products = sort!(unique(products))
     loader = images_settings(cfg).loader
     roman, roman_rec = roman_loader_settings(cfg)
     psf, psf_rec = psf_start_settings(cfg)
     options, record = fitting_options(cfg, "photometry.image"; psf_refine = true)
     record["images.roman"] = roman_rec
     record["photometry.image.psf"] = psf_rec
+    record["photometry.image"] = Dict{String, Any}("products" => products)
     astrometry = astrometry_settings(cfg, "photometry.image")
     astrometry === nothing || merge!(record, astrometry.record)
-    return (; images = read_images(cfg), loader, roman, psf, options, astrometry), record
+    return (; images = read_images(cfg), loader, roman, psf, options, astrometry, products), record
 end
 
 # The reference catalog is checked here, before any work: every image needs it (`check` lists no units, so it does not
@@ -100,11 +106,33 @@ function image_catalog(cat, m, to_sky, band, origin, zeropoint)
     return cols
 end
 
-# One row per pass: the history's numbers and names (the refinement's per-group tables are left out).
+# Rows of NamedTuples as columns: the fields every row has as a number or a name (the history's passes, say, without
+# the refinement's nested tables).
 function history_columns(history)
     scalar(v) = v isa Union{Number, Symbol, AbstractString}
     names = [k for k in keys(first(history)) if all(h -> haskey(h, k) && scalar(h[k]), history)]
     return [string(k) => [(v = h[k]; v isa Symbol ? string(v) : v) for h in history] for k in names]
+end
+
+# The PSF refinement's files (docs: "The PSF refinement's files"): the last step's stars by their catalog source_id
+# (psf_stars.parquet); one row per pass and PSF group of each step's statistics (refine.parquet); and each step's
+# residual profiles, one row per pass, group, sample, ring, and S/N bin (refine_profiles.parquet).
+function write_refine_files(dir, R)
+    ps = R.psf_stars
+    ps === nothing || write_catalog(joinpath(dir, "psf_stars.parquet"),
+                                    Pair{String, AbstractVector}["source_id" => R.catalog.source_id[ps.row], "group" => ps.group, "reserved" => ps.reserve,
+                                     "rejected" => ps.rejected, "fitted" => ps.fit, "snr" => ps.snr, "chi2" => ps.chi2, "dof" => ps.dof])
+    steps = [merge((; pass = h.pass, group = g, iterations = sum(r.iters; init = 0)), r) for h in R.history
+             for (g, r) in enumerate(something(get(h, :refine, nothing), ()))]
+    isempty(steps) && return
+    write_catalog(joinpath(dir, "refine.parquet"), history_columns(steps))
+    edges = CrowdPhot.Joint.RF_SNR_EDGES          # the profiles' S/N bins
+    pr = (; pass = Int[], group = Int[], sample = String[], ring = Int[], snr_min = Float64[], snr_max = Float64[], residual = Float64[])
+    for r in steps, (sample, P) in (("fit", r.prof_fit), ("reserve", r.prof_reserve)), j in axes(P, 2), i in axes(P, 1)
+        push!(pr.pass, r.pass); push!(pr.group, r.group); push!(pr.sample, sample); push!(pr.ring, i - 1)
+        push!(pr.snr_min, edges[j]); push!(pr.snr_max, edges[j + 1]); push!(pr.residual, P[i, j])
+    end
+    write_catalog(joinpath(dir, "refine_profiles.parquet"), [string(k) => v for (k, v) in pairs(pr)])
 end
 
 function image_stage_run(ctx, u, dir)
@@ -127,7 +155,8 @@ function image_stage_run(ctx, u, dir)
     o = s.options
     @info "  loaded in $(round(t_load; digits = 1)) s: $(img.band), $(size(img.data, 1)) x $(size(img.data, 2)) px; ePSF $(basename(refs["epsf"])) " *
           "(CRDS context $context), $(length(psf.psfs)) nodes"
-    R = CrowdPhot.Joint.fit_joint_multipass([ji], frame; backend = dev.backend, T = precision_type(ctx), options = o, show_trace = true)
+    R = CrowdPhot.Joint.fit_joint_multipass([ji], frame; backend = dev.backend, T = precision_type(ctx), options = o, show_trace = true,
+                                            products = Tuple(Symbol.(s.products)))
     origin = img.pixel_origin
     # the astrometric correction, from the catalog's stars in the image's pixels; the catalog's sky positions take it
     a = s.astrometry
@@ -159,6 +188,15 @@ function image_stage_run(ctx, u, dir)
                               "format_version" => string(IMAGE_CATALOG_VERSION)))
     write_catalog(joinpath(dir, "history.parquet"), history_columns(R.history))
     refined = o.psf_refine !== nothing
+    refined && write_refine_files(dir, R)
+    # each product on the image's own pixels, in its file's format with its file's WCS (an L2 file's layout for Roman), in
+    # the catalog's flux unit per pixel: the fit's products are in the image's data units, and flux_scale is data units
+    # per flux_unit (each product is linear in the data)
+    for name in s.products
+        meta = Dict{String, Any}("image" => im.name, "product" => name, "pixel_origin" => origin, "unit" => "$(img.flux_unit) per pixel")
+        CrowdPhot.Roman.write_image(joinpath(dir, "$name.asdf"), only(getproperty(R.products, Symbol(name))) ./ img.flux_scale;
+                                    wcs = img.meta["wcs"], meta)
+    end
     write_stpsf(joinpath(dir, "psf.fits"), refined ? only(R.psfs) : psf; border = CrowdPhot.Roman.REFERENCE_BORDER,
                 window = refined ? something(o.psf_refine.window, o.fit.fit_rad) : 0, instrument = "WFI", detector = something(img.detector, ""),
                 filter = img.band)
@@ -177,5 +215,5 @@ function image_stage_run(ctx, u, dir)
         (arec === nothing ? () : ("astrometry" => arec,))...)
 end
 
-register_stage!(Stage(name = "photometry image", table = "photometry.image", unit = :image, parallel = true, fits = true,
+register_stage!(Stage(name = "photometry image", table = "photometry.image", unit = :image, parallel = true, tasks = true, fits = true,
                       settings = image_stage_settings, units = image_units, inputs = image_stage_inputs, run = image_stage_run))

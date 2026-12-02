@@ -285,7 +285,7 @@ end
     # ... unless the stale mode says otherwise: kept with a warning, or an error; either way this one is discarded
     other() = (t = temp_dir(out); mkdir(t); write(joinpath(t, "a"), "c"); write_record(t, Dict{String, Any}("stage" => "other")); t)
     t = other()
-    @test (@test_logs (:warn, r"kept the output another unit finished") install!(t, out; current = rec -> false, on_stale = :keep)) == false
+    @test (@test_logs (:info, r"kept the output another unit finished meanwhile with other settings, as --keep-stale asks") install!(t, out; current = rec -> false, on_stale = :keep)) == false
     @test !ispath(t) && finished_record(out)["stage"] == "test5"
     t = other()
     @test_throws "finished by another unit, with other settings" install!(t, out; current = rec -> false, on_stale = :fail)
@@ -415,7 +415,7 @@ end
 # A stage for the tests alone, exercising the driver: one unit per image, claimed, fitted (a backend and precision),
 # writing a catalog and a text file.
 const RUNS = Ref(0)
-register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = :image, parallel = true, fits = true,
+register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = :image, parallel = true, tasks = true, fits = true,
     settings = function (cfg)
         t = subtable(cfg, "placeholder")
         check_keys(t, "placeholder", ("backend", "precision", "value", "exclude", "loop", "fit", "detection"))
@@ -437,6 +437,43 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
         return Dict{String, Any}("pixel_origin" => 0)
     end))
 
+@testset "--task" begin
+    names = ["r0$(k)_cal.asdf" for k in 1:5]
+    dir, file = scratch_run(BASE * "[placeholder]\nvalue = 2\n"; images = names)
+    runp(args...) = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file, args...]))
+    done() = sort!([n for n in readdir(joinpath(dir, "run", "placeholder")) if finished_record(joinpath(dir, "run", "placeholder", n)) !== nothing])
+    # task i of n takes the units i, i + n, ...: every nth from the ith
+    code, text = runp("--task", "2/2")
+    @test code == 0 && done() == ["r02_cal", "r04_cal"] && occursin("task 2 of 2, 2 of its units", text)
+    code, text = runp("--task=1/2")
+    @test code == 0 && done() == ["r01_cal", "r02_cal", "r03_cal", "r04_cal", "r05_cal"]
+    code, text = runp("--task", "1/2")
+    @test code == 0 && occursin("0 finished, 3 already finished", text) && occursin("3 already finished, skipped: r01_cal, r03_cal, r05_cal", text)
+    # a unit found finished when this process reaches it (another process finished it meanwhile): skipped, and said so
+    cfg = load_config(file); stage = CrowdPhotCLI.STAGES["placeholder image"]
+    settings, options = stage.settings(cfg)
+    ctx = CrowdPhotCLI.Context(cfg, stage, CrowdPhotCLI.run_dir(cfg), settings, merge(Dict{String, Any}(options), Dict{String, Any}("precision" => "float32")),
+                               "cpu", "float32", nothing)
+    r, text = capture(() -> CrowdPhotCLI.run_unit(ctx, first(stage.units(ctx)), CrowdPhotCLI.RecordingLogger(current_logger())))
+    @test r === :skipped && occursin("placeholder image r01_cal: finished meanwhile by another process, skipped", text)
+    # many units: the first five by name, and how many more
+    @test CrowdPhotCLI._names([Unit("u$k", "") for k in 1:12]) == "u1, u2, u3, u4, u5, and 7 more"
+    # a task beyond the units has none
+    code, text = runp("--task", "7/7")
+    @test code == 0 && occursin("0 of its units", text)
+    for (bad, why) in (("3/2", "i must be from 1 to n"), ("0/2", "i must be from 1 to n"), ("2", "takes i/n"), ("a/b", "takes i/n"))
+        code, text = runp("--task", bad)
+        @test code == 2 && occursin(why, text)
+    end
+    code, text = runp("--task", "1/2", "--image", "1")
+    @test code == 2 && occursin("one unit flag at most", text)
+    # a stage that is one unit takes no --task
+    @test_throws "query takes no --task: it is one unit" run_stage(CrowdPhotCLI.STAGES["query"], load_config(file); unit = (:task, "1/2"))
+    # a usage error even before a missing configuration
+    code, text = capture(() -> CrowdPhotCLI.main(["query", joinpath(dir, "missing.toml"), "--task", "1/2"]))
+    @test code == 2 && occursin("query takes no --task", text)
+end
+
 @testset "a stage, end to end" begin
     dir, file = scratch_run(BASE * "[placeholder]\nvalue = 2\n")
     runp(args...) = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file, args...]))
@@ -456,7 +493,7 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
 
     # finished units are skipped
     code, text = runp()
-    @test code == 0 && RUNS[] == 2 && occursin("0 finished, 2 already finished", text)
+    @test code == 0 && RUNS[] == 2 && occursin("0 finished, 2 already finished", text) && occursin("2 already finished, skipped: r01_cal, r02_cal", text)
 
     # a changed option: stale, an error before any work, naming each unit and what changed
     write(file, BASE * "[placeholder]\nvalue = 3\n[loop]\nmax_iter = 4\n")
@@ -464,7 +501,8 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
     @test code == 1 && RUNS[] == 2 && occursin("2 finished units are stale", text) && occursin("[placeholder].value: 2 → 3", text) &&
           occursin("[loop].max_iter: 10 → 4", text) && occursin("placeholder image r02_cal:", text)
     code, text = runp("--keep-stale")
-    @test code == 0 && RUNS[] == 2 && occursin("kept stale: placeholder image r01_cal", text)
+    @test code == 0 && RUNS[] == 2 && occursin("2 stale units kept, as --keep-stale asks: r01_cal, r02_cal; changed: [loop].max_iter: 10 → 4; [placeholder].value: 2 → 3", text) &&
+          !occursin("Warning", text)
     # a changed input is stale too; the backend isn't (it says where a unit ran, not what it made)
     write(joinpath(dir, "data", "r01_cal.asdf"), "reprocessed pixels")
     write(file, replace(BASE, "backend = \"cpu\"" => "backend = [\"cpu\"]") * "[placeholder]\nvalue = 2\n")
@@ -833,7 +871,7 @@ end
     # the fit's table of passes through the logger, between the stage's own lines
     @test occursin("(1 of 1)", text) && occursin(r"pass +peaks +new", text) && occursin("PSF F146:", text) && occursin(r"wrote \d+ sources", text)
     out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
-    @test sort(readdir(out)) == ["catalog.parquet", "history.parquet", "psf.fits", "record.toml"]
+    @test sort(readdir(out)) == ["catalog.parquet", "history.parquet", "psf.fits", "psf_stars.parquet", "record.toml", "refine.parquet", "refine_profiles.parquet"]
     # CRDS was asked with the file's metadata and its own context
     a = only(asked)
     @test a.context == "roman_0001.pmap" && a.reftypes == ["epsf"] && a.header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] == "F146"
@@ -847,6 +885,16 @@ end
     to_sky = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf")).to_sky
     @test all(isapprox(collect(to_sky(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
     @test all(isapprox(cat.ra_err[k], 3e-5 * cat.x_err[k]; rtol = 1e-3) && isapprox(cat.dec_err[k], 3e-5 * cat.y_err[k]; rtol = 1e-3) for k in eachindex(cat.x))
+    # the refinement's files: the last step's stars by source_id, a row per pass (one PSF group), and the profiles
+    ps, _ = read_catalog(joinpath(out, "psf_stars.parquet"))
+    @test 0 < length(ps.source_id) <= length(stars) && all(in(cat.source_id), ps.source_id) && count(ps.reserved) > 0 && !any(ps.reserved .& ps.fitted)
+    @test eltype(ps.source_id) == eltype(cat.source_id) && eltype(ps.reserved) == Bool && eltype(ps.dof) <: Integer
+    rf, _ = read_catalog(joinpath(out, "refine.parquet"))
+    hist, _ = read_catalog(joinpath(out, "history.parquet"))
+    @test rf.pass == hist.pass && all(==(1), rf.group) && all(>(0), rf.nsel) && all(isfinite, rf.chi2_reserve) && all(>(0), rf.iterations)
+    pr, _ = read_catalog(joinpath(out, "refine_profiles.parquet"))
+    @test Set(pr.sample) == Set(["fit", "reserve"]) && minimum(pr.ring) == 0 && Set(pr.snr_min) == Set([20.0, 50.0, 200.0])
+    @test length(pr.pass) == length(rf.pass) * 2 * (maximum(pr.ring) + 1) * 3
     # the refined ePSF, at the starting nodes (L2 pixels 1 and 64), its window fit_rad
     psf = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"); border = 4)
     @test sort(unique(psf.grid_y)) == [1.0, 64.0] && sort(unique(psf.grid_x)) == [1.0, 64.0]
@@ -854,6 +902,29 @@ end
     rec = TOML.parsefile(joinpath(out, "record.toml"))
     @test rec["psf_start"]["file"] == basename(epsf) && rec["crds"]["context"] == "roman_0001.pmap" && rec["image"]["pixel_origin"] == 0
     @test rec["options"]["images.roman"]["dq_flags"] == ["DO_NOT_USE", "NO_LIN_CORR", "HOT"] && haskey(rec["inputs"], "image r01_wfi02_f146_cal")
+    # products: each on the image's pixels, in the L2 layout with the file's GWCS; asking for one makes the image stale
+    write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
+                                            "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\"]\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "products.toml"))))
+    @test code == 0 || (println(text); false)
+    pout = joinpath(dir, "runp", "photometry", "image", "r01_wfi02_f146_cal")
+    @test isfile(joinpath(pout, "residual.asdf")) && isfile(joinpath(pout, "model.asdf")) && !isfile(joinpath(pout, "rms.asdf"))
+    md = CrowdPhot.load_metadata(joinpath(pout, "model.asdf"); loader = :roman)
+    fmd = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf"))
+    @test (md.ny, md.nx) == (64, 64) && md.to_sky(10.0, 20.0) == fmd.to_sky(10.0, 20.0)
+    @test md.meta["crowdphot"]["product"] == "model" && md.meta["crowdphot"]["pixel_origin"] == 0 && md.meta["crowdphot"]["unit"] == "nJy per pixel"
+    model = permutedims(ASDF.load(joinpath(pout, "model.asdf"); extensions = true)["roman"]["data"][])
+    # in the catalog's units: a source's sum over the model is its fitted flux (an isolated star, its stamp holding the light)
+    pcat, _ = read_catalog(joinpath(pout, "catalog.parquet"))
+    k = argmax(pcat.flux_F146); y, x = round(Int, pcat.y[k]) + 1, round(Int, pcat.x[k]) + 1
+    @test isapprox(sum(model[y - 6:y + 6, x - 6:x + 6]), pcat.flux_F146[k]; rtol = 0.02)
+    @test all(maximum(model[round(Int, y) - 1:round(Int, y) + 1, round(Int, x) - 1:round(Int, x) + 1]) > 10 for (y, x) in stars)   # the stars are in the model
+    @test TOML.parsefile(joinpath(pout, "record.toml"))["options"]["photometry.image"]["products"] == ["model", "residual"]
+    write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
+                                            "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\", \"rms\"]\n")
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "products.toml")))
+    write(joinpath(dir, "bad.toml"), BASE * "[photometry.image]\nproducts = [\"resid\"]\n")
+    @test_throws "unknown \"resid\"; valid: \"residual\", \"model\", \"background\", \"rms\"" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
     # finished, then stale when the starting PSF's choice changes
     code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
     @test code == 0 && occursin("1 already finished", text)

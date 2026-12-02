@@ -3,8 +3,8 @@
 !!! warning "Partly implemented"
     The contract of the first stage, being built to. So far every image starts from its Roman CRDS ePSF and writes
     `catalog.parquet`, `psf.fits`, `history.parquet`, and its record, and with a Gaia DR3 reference fits its
-    astrometry (`astrometry.toml`); the other starts, the other references, `products`, `columns`, `--task`, and the
-    PSF refinement's files are not built yet. Items marked **Open** are not decided.
+    astrometry (`astrometry.toml`), its PSF refinement's files, and its products (for Roman images); the other starts,
+    the other references, and `columns` are not built yet. Items marked **Open** are not decided.
 
 ```
 crowdphot photometry image <config.toml> [--image k]
@@ -462,19 +462,22 @@ out. `flux_forced` (each image's own flux, the catalog's here) and `epoch` (the 
 
 ### [The PSF refinement's files](@id cli_photometry_image_refine)
 
-`psf_stars.parquet` holds one row per star of the last refinement step: its `source_id` in the catalog, whether it was
-reserved, rejected, or fitted, its S/N, and its χ² and degrees of freedom. `refine.parquet` holds one row per
+`psf_stars.parquet` holds one row per star of the last refinement step: its `source_id` in the catalog, its PSF
+`group`, whether it was `reserved`, `rejected`, or `fitted`, its `snr`, and its `chi2` and degrees of freedom (`dof`). `refine.parquet` holds one row per
 refinement step (one per pass) and PSF group: the step's star counts, iterations, and the median χ² per degree of
 freedom of the fitting and the reserved stars. `refine_profiles.parquet` holds the step's residual profiles, one row
 per step, group, sample (`"fit"` or `"reserve"`), ring, and S/N bin: the mean residual over the star's flux per pixel,
-in rings 1 native pixel wide about the star (`ring` the radius, 0 at the center), for stars of S/N from `snr_min` to
-`snr_max`. Profiles near 0 at every radius say the refined PSF describes the stars; the reserved stars, which did not
+in rings 1 native pixel wide about the star (`ring` the radius, 0 at the center), for the stars of S/N from `snr_min`
+to `snr_max` (bins of 20 to 50, 50 to 200, and above 200). Profiles near 0 at every radius say the refined PSF describes the stars; the reserved stars, which did not
 constrain it, make this a held-out check.
 
 ### [Products](@id cli_photometry_image_products)
 
-Each requested product is one array on the image's own pixels, in the units of the image as loaded (the record
-states them), written in the image file's format with the image file's own WCS:
+Each requested product is one array on the image's own pixels, in the catalog's flux unit per pixel (nJy for a
+calibrated Roman image; for an image without a calibration, its own data units), so that a source's sum over a
+product's pixels is in the catalog's units, and `residual + model + background` is the image as loaded, converted to
+those units. It is written
+in the image file's format with the image file's own WCS:
 
 - for a FITS image, `<product>.fits`: the array in the primary HDU, whose header holds the image's WCS keywords as
   its file has them;
@@ -482,7 +485,8 @@ states them), written in the image file's format with the image file's own WCS:
   the paths of a Roman L2 file, so that code written for L2 files finds them.
 
 Either file also names the image, the product, its unit, and the `pixel_origin` (in the FITS header, or under
-`roman/meta/crowdphot`). The WCS is the file's own, without
+`roman/meta/crowdphot`). In an ASDF product, `roman/meta/crowdphot` holds those and nothing else: `image` (its name),
+`product`, `pixel_origin`, and `unit`. FITS products come with the generic FITS loader (not built yet). The WCS is the file's own, without
 the astrometric correction, so a product lines up with the image it came from, as a frame locked on image
 coordinates or on the WCS in an image viewer. CrowdPhot writes no corrected WCS: the correction is the data in
 `astrometry.toml`.

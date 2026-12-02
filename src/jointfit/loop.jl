@@ -514,8 +514,9 @@ given catalog, not a continuation of the run that made it.
 counts `:nimg` and `:coadd_nimg` in `Int32`), at the final catalog (the background and RMS are
 the terminal pass's, the ones the final fit used); `products.grid` is always the detection grid
 (`TanGrid`):
-- per image, one matrix per image in `images` order on its pixel grid (a window's own, for a window): `:background`, `:rms`
-  (the measured background RMS), `:model`, `:residual` (data - background - model; `NaN` where the fit a weight of 0);
+- per image, one matrix per image in `images` order on its pixel grid (a window's own, for a window), in the image's
+  data units (divide by its `flux_scale` for its band's flux units): `:background`, `:rms` (the measured background
+  RMS), `:model`, `:residual` (data - background - model; `NaN` where the fit a weight of 0);
 - detection maps, one matrix on `products.grid`: `:nu` (the calibrated joint significance),
   `:snm` (`ν / √(χ²_red + 0.25)`, the statistic peaks are found on), `:chi2` (`χ²_red`), each
   computed on data - background, the same three with suffix `_residual` computed on the final

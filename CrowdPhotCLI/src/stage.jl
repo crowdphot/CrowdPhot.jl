@@ -19,7 +19,8 @@ A stage, as its command runs it.
 - `name`: the command (`"photometry image"`); `table`: its configuration table (`"photometry.image"`), which is
   also its folder in the run (`photometry/image/`); `unit`: the flag that picks one unit (`:image`, `:job`,
   `:cell`), or `:run` for a stage that is one unit.
-- `parallel`: its units claim their outputs, as several processes run them at once.
+- `parallel`: its units claim their outputs, as several processes run them at once; `tasks`: `--task i/n` divides
+  its units between `n` processes (docs: "Invocation").
 - `fits`: it resolves a backend and has a precision, which is one of its options; `backend_is_option`: the backends
   listed are an option too, so that changing them makes a unit stale (`plan`, whose tiling they set).
 - `settings(cfg) -> (settings, options)`: what its units use, checked, and its options as recorded (a table of tables:
@@ -35,6 +36,7 @@ Base.@kwdef struct Stage
     table::String
     unit::Symbol = :run
     parallel::Bool = false
+    tasks::Bool = false
     fits::Bool = false
     backend_is_option::Bool = false
     settings::Function
@@ -87,6 +89,32 @@ function _select(units::Vector{Unit}, value::AbstractString, flag::Symbol)
     return units[k]
 end
 
+# A unit flag the stage doesn't take is a mistake in the command line: a usage error, reported before the
+# configuration is read (`main` checks it first too).
+function check_unit_flag(stage::Stage, unit)
+    unit === nothing && return nothing
+    flag, value = unit
+    if flag === :task
+        stage.tasks || throw(UsageError("$(stage.name) takes no --task" * (stage.unit === :run ? ": it is one unit" : "; it takes --$(stage.unit)")))
+        _task(value)
+    else
+        flag === stage.unit || throw(UsageError("$(stage.name) takes " * (stage.unit === :run ? "no unit flag" : "--$(stage.unit)") * ", not --$flag"))
+    end
+    return nothing
+end
+
+# Units by name for a message: all of up to 10, else the first 5 and how many more.
+_names(units) = length(units) <= 10 ? join((u.name for u in units), ", ") : join((u.name for u in units[1:5]), ", ") * ", and $(length(units) - 5) more"
+
+# `--task i/n`: task `i` of `n`, from 1.
+function _task(value::AbstractString)
+    m = match(r"^(\d+)/(\d+)$", value)
+    m === nothing && throw(UsageError("--task takes i/n, task i of n tasks (2/8, say), not $(repr(value))"))
+    i, n = parse(Int, m[1]), parse(Int, m[2])
+    1 <= i <= n || throw(UsageError("--task $value: i must be from 1 to n"))
+    return i, n
+end
+
 _iso(t::Dates.DateTime) = Dates.format(t, "yyyy-mm-ddTHH:MM:SS.sss") * "Z"
 
 function _record(ctx::Context, u::Unit, inputs, started, seconds, warnings)
@@ -110,6 +138,7 @@ a warning (`:keep`).
 """
 function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :default, claim_interval::Real = CLAIM_INTERVAL)
     mode in (:default, :rerun, :keep) || throw(ArgumentError("mode must be :default, :rerun or :keep"))
+    check_unit_flag(stage, unit)
     stage.parallel && check_interactive()
     rd = run_dir(cfg)
     setup = RecordingLogger(current_logger())       # warnings before any unit starts belong to every unit's record
@@ -129,13 +158,18 @@ function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :de
     units = stage.units(ctx)
     if unit !== nothing
         flag, value = unit
-        flag === stage.unit || throw(UsageError("$(stage.name) takes " * (stage.unit === :run ? "no unit flag" : "--$(stage.unit)") * ", not --$flag"))
-        units = [_select(units, value, flag)]
+        if flag === :task
+            i, n = _task(value)
+            units = units[i:n:end]
+            @info "$(stage.name): task $i of $n, $(length(units)) of its units"
+        else
+            units = [_select(units, value, flag)]
+        end
     end
     # tell finished, stale and missing apart before any work
     todo = Unit[]
     stale = Tuple{Unit, Vector{String}}[]
-    nfresh = 0
+    fresh = Unit[]
     # a crash during a replacement: put the finished output back first, so it is classified like any other
     _recover_all!(stage, units, claim_interval)
     for u in units
@@ -145,7 +179,7 @@ function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :de
             continue
         end
         changes = unit_changes(rec, ctx.options, stage.inputs(ctx, u))
-        isempty(changes) ? (nfresh += 1) : push!(stale, (u, changes))
+        isempty(changes) ? push!(fresh, u) : push!(stale, (u, changes))
     end
     describe((u, ch)) = "$(stage.name) $(u.name): " * join(ch, "; ")
     if !isempty(stale)
@@ -154,9 +188,12 @@ function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :de
         if mode === :rerun
             append!(todo, first.(stale))
         else
-            foreach(s -> @warn("kept stale: " * describe(s)), stale)
+            # asked for, so information, once: the units, and what changed (one edit usually changes them all alike)
+            @info "$(stage.name): $(length(stale)) stale unit$(length(stale) > 1 ? "s" : "") kept, as --keep-stale asks: $(_names(first.(stale))); " *
+                  "changed: $(join(unique(Iterators.flatten(last.(stale))), "; "))"
         end
     end
+    isempty(fresh) || @info "$(stage.name): $(length(fresh)) already finished, skipped: $(_names(fresh))"
     counts = Dict(:finished => 0, :failed => 0, :elsewhere => 0, :skipped => 0)
     deferred = Tuple{Unit, ClaimSeen}[]
     for u in todo
@@ -180,7 +217,7 @@ function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :de
         end
     end
     parts = ["$(counts[:finished]) finished"]
-    nfresh + counts[:skipped] > 0 && push!(parts, "$(nfresh + counts[:skipped]) already finished")
+    length(fresh) + counts[:skipped] > 0 && push!(parts, "$(length(fresh) + counts[:skipped]) already finished")
     (mode === :keep && !isempty(stale)) && push!(parts, "$(length(stale)) stale kept")
     counts[:elsewhere] > 0 && push!(parts, "$(counts[:elsewhere]) running elsewhere")
     counts[:failed] > 0 && push!(parts, "$(counts[:failed]) failed")
@@ -297,9 +334,10 @@ function run_unit(ctx::Context, u::Unit, setup::RecordingLogger; mode::Symbol = 
         claim === nothing || (recover_swap!(u.output); clear_attempts!(u.output))
         if (rec = finished_record(u.output)) !== nothing
             changes = unit_changes(rec, ctx.options, stage.inputs(ctx, u))
-            isempty(changes) && return :skipped
+            isempty(changes) && (@info("$(stage.name) $(u.name): finished meanwhile by another process, skipped"); return :skipped)
             describe = "$(stage.name) $(u.name): " * join(changes, "; ")
-            mode === :keep && (@warn("kept stale: " * describe); return :skipped)
+            mode === :keep && (@info("$(stage.name) $(u.name): finished meanwhile by another process, with other settings; kept, as --keep-stale asks: " *
+                                     join(changes, "; ")); return :skipped)
             mode === :default && (@error("finished meanwhile by another unit, with other settings (--rerun-stale to redo, --keep-stale to keep): " * describe); return :failed)
         end
         _ensure_device!(ctx, setup)
@@ -318,6 +356,7 @@ function run_unit(ctx::Context, u::Unit, setup::RecordingLogger; mode::Symbol = 
         installed = install!(tmp, u.output; current, on_stale)
         # a stage without claims cleared no earlier failure when it started: its finished output now has none
         installed && rm(failed_file(u.output); force = true)
+        installed || @info "$(stage.name) $(u.name): finished meanwhile by another process; this run's output is discarded"
         return installed ? :finished : :skipped
     catch err
         bt = catch_backtrace()

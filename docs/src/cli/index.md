@@ -2,8 +2,9 @@
 
 !!! warning "Design, partly implemented"
     This section is the contract the command-line interface is being built to. The rules on this page, the
-    commands `check` and `backends`, and the stage [`query`](@ref cli_query) are implemented; the other stages are not
-    yet. Items marked **Open** are not decided.
+    commands `check` and `backends`, and the stage [`query`](@ref cli_query) are implemented, and
+    [`photometry image`](@ref cli_photometry_image) in part; the other stages are not yet. Items marked **Open** are
+    not decided.
 
 CrowdPhot runs as a sequence of *stages*, each of which can be run from the command line. A stage reads its inputs
 from disk and writes everything the next stage needs, so a run can be driven from any language: a shell script,
@@ -378,7 +379,7 @@ What happens to stale units:
 |:--|:--|:--|
 | default | an error naming each stale unit and what changed (`[loop].max_iter: 20 → 30`), before any work | not run |
 | `--rerun-stale` | redone; the old output is replaced only once the new one is finished | run |
-| `--keep-stale` | kept as they are, with a warning naming each and what changed | run |
+| `--keep-stale` | kept as they are, with one line naming them and what changed | run |
 
 `--keep-stale` serves a run that is mostly done when a few units need different settings: the finished units keep
 their results, and only the units without outputs run with the current configuration. Each unit's record still
@@ -389,7 +390,7 @@ old output in place.
 
 The same rule applies to an output another unit finished while this one waited for its claim or computed (with
 other settings, say): a current one is kept and this unit's copy discarded; a stale one is replaced with
-`--rerun-stale`, kept with a warning with `--keep-stale`, and otherwise this unit fails: naming what changed when it
+`--rerun-stale`, kept with a line naming what changed with `--keep-stale`, and otherwise this unit fails: naming what changed when it
 found the output on taking its claim, and naming the output, with other settings, when the output appeared while it
 computed.
 

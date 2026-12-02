@@ -33,7 +33,7 @@ include("optics.jl")
 
 # The loader API every loader module provides, called qualified (`Roman.load_image`), so not exported.
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :recognizes, :load_image, :load_metadata, :band_limit, :REFERENCE_BORDER, :DEFAULT_DQ_FLAGS))
+    eval(Expr(:public, :recognizes, :load_image, :load_metadata, :write_image, :band_limit, :REFERENCE_BORDER, :DEFAULT_DQ_FLAGS))
 end
 
 end # module Roman

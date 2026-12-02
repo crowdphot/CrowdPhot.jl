@@ -198,7 +198,7 @@ Move the finished unit in `tmp` into place at `output`, returning whether it was
 output already at `output` is replaced only now that the new one is finished.  A finished one there decides: if
 `current(its record)`, it is as good as this one, which is discarded (as where two units ran at once); if not (made
 with other options or inputs), `on_stale` says what to do, as the stale modes do: `:replace` it (`--rerun-stale`),
-`:keep` it with a warning (`--keep-stale`), or `:fail` (the default: a stale output is replaced only when asked).
+`:keep` it, saying so (`--keep-stale`), or `:fail` (the default: a stale output is replaced only when asked).
 """
 function install!(tmp::AbstractString, output::AbstractString; current::Function = rec -> true, on_stale::Symbol = :replace)
     output = _strip(output)
@@ -209,7 +209,7 @@ function install!(tmp::AbstractString, output::AbstractString; current::Function
         (rec === nothing || on_stale === :replace && !current(rec)) && return nothing
         current(rec) && return discard()
         discard()
-        on_stale === :keep && (@warn("kept the output another unit finished meanwhile with other settings: $output"); return false)
+        on_stale === :keep && (@info("kept the output another unit finished meanwhile with other settings, as --keep-stale asks: $output"); return false)
         cli_error("$output was finished by another unit, with other settings, while this one ran: rerun with --rerun-stale to replace it, or --keep-stale to keep it")
     end
     if ispath(output)

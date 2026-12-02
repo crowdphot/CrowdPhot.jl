@@ -371,3 +371,20 @@ function load_area(fname::AbstractString)
     afr = _roman_tree(_load_asdf(fname), fname)
     return (; data = Matrix{Float32}(permutedims(afr["data"][])), meta = afr["meta"])
 end
+
+"""
+    write_image(path, data; wcs = nothing, meta = Dict()) -> path
+
+`data`, a matrix in CrowdPhot's `(y, x)` order, as an ASDF file in a Roman L2 file's layout, so that code written for
+L2 files finds its parts: the array at `roman/data` (Float32, in the file's Python order, as [`load_image`](@ref) reads
+it), the GWCS `wcs` (an L2 file's `meta.wcs`, as [`load_metadata`](@ref) returns it in `meta`) at `roman/meta/wcs`,
+and `meta` at `roman/meta/crowdphot`.
+"""
+function write_image(path::AbstractString, data::AbstractMatrix; wcs = nothing, meta::AbstractDict = Dict{String, Any}())
+    a = permutedims(Float32.(data))
+    nd = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), "float32", nothing)
+    m = Dict{String, Any}("crowdphot" => meta)
+    wcs === nothing || (m["wcs"] = wcs)
+    ASDF.save(path, Dict("roman" => Dict("meta" => m, "data" => nd)))
+    return path
+end
