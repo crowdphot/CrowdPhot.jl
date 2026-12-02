@@ -1,7 +1,8 @@
 # [Images and loaders](@id cli_images)
 
-!!! warning "Design, not yet implemented"
-    Part of the command-line contract, being built to. Items marked **Open** are not decided.
+!!! warning "Partly implemented"
+    Part of the command-line contract, being built to: the loaders and PSF files described here are implemented, the
+    planned additions at the end are not. Items marked **Open** are not decided.
 
 Every stage that reads pixels (`photometry image`, `photometry joint`) reads the run's images through the same
 loaders with the same options, so they see the same data, weights and masks. The images and their loaders are
@@ -50,7 +51,7 @@ same loader share its options.
 A stage that needs only where the images are on the sky (`query`, and `plan`) reads each image's *footprint*: its
 size and its WCS, without its pixels. Of the loaders' options, only the generic FITS loader's `science` decides it (the
 HDU whose header holds the WCS). The footprints are implemented, for both loaders
-([`query`'s footprints](@ref cli_query_footprints)), and so is the Roman loader; the generic FITS loader's pixels are not yet.
+([`query`'s footprints](@ref cli_query_footprints)), and so are both loaders' pixels ([`photometry image`](@ref cli_photometry_image)).
 
 ## [Epochs](@id cli_images_epoch)
 
@@ -103,6 +104,11 @@ own data units and magnitudes are instrumental (see [Units](@ref cli)). Its opti
 table, the same for every image it reads, so those images' headers must hold the same information under the same
 keywords. Images whose headers differ (from different instruments, for example) need homogenizing first, by copying their
 values into common keywords.
+
+The keywords are looked up in the science HDU's header. When that HDU is an extension whose header has `INHERIT = T`
+(the FITS convention by which an extension inherits the primary header's keywords, as HST's and JWST's files declare),
+a keyword it lacks is also looked up in the primary header, where such files keep the band and the times. The WCS is
+always the science HDU's own.
 
 FITS files may be compressed: tile-compressed (`.fits.fz`), or gzip-compressed with a name ending in `.fits.gz`,
 `.fit.gz` or `.fts.gz`. CFITSIO decompresses a gzip file whole on opening it, even to read only its header, so for
@@ -187,6 +193,13 @@ A pixel is masked when its data or error is not finite (an integer image's `BLAN
 them), when it is at or above the level of `saturate_key`, or when
 `bad_pixels` marks it. A masked pixel gets zero weight, which removes it from the fit, the detection and the background estimate alike,
 and its data value is set to 0 so it stays finite.
+
+Data-quality arrays that are not simple boolean masks (e.g., WFC3/IR's `DQ`) cannot be used as masks in CrowdPhot
+without special handling, as by default CrowdPhot would mask every nonzero pixel. Such data-quality arrays need a
+boolean mask derived from the chosen bits first, written as a file `bad_pixels` names.
+
+A mask or error map from a file, not an HDU of the image's file, is one of the image's inputs: its content hash is in
+the record of each stage that loads the image, so changing the file makes those images' results stale.
 
 ## [Loaders in Julia](@id cli_images_julia)
 

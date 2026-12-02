@@ -55,7 +55,10 @@ The metadata of a FITS image, without reading its pixels:
   `DATE-AVG`, else `DATE-OBS` plus half of `EXPTIME`.  `NaN` when the header lacks them;
 - `observer`: `nothing` (the image says nothing of where it was taken; the astrometric fit takes Earth's center);
 - `meta`: the science HDU's header, as a `Dict` of keyword to value (the image's header for a tile-compressed HDU, as
-  astropy gives it, not its compression table's).
+  astropy gives it, not its compression table's).  An extension whose header has `INHERIT = T` (the FITS convention
+  by which an extension inherits the primary header's keywords, as HST's and JWST's files declare) also holds the
+  primary header's keywords it lacks, but for the structural, checksum and WCS cards: its band, times, gain and other
+  keywords may then be in either header.  The WCS is the science HDU's own.
 
 A time keyword the caller named whose value cannot be read is `NaN` here and an error in [`load_image`](@ref), which
 reads the same metadata by the same code; one of the standard keywords that cannot be read (a `DATE-OBS` without a
@@ -66,7 +69,7 @@ function load_metadata(path::AbstractString; science::Union{Nothing, Integer, Ab
                        time_key::_KeyName = nothing, start_time_key::_KeyName = nothing, exposure_time_key::_KeyName = nothing,
                        saturate_key = nothing, zeropoint = 0, bad_pixels = nothing, errors = nothing, background = (;))
     FITSIO.FITS(path) do f
-        return _metadata(_science_hdu(f, science, path), path; band_key, time_key, start_time_key, exposure_time_key, strict = false)
+        return _metadata(f, _science_hdu(f, science, path), path; band_key, time_key, start_time_key, exposure_time_key, strict = false)
     end
 end
 
@@ -115,7 +118,7 @@ function load_image(path::AbstractString; science::Union{Nothing, Integer, Abstr
     bkg = _background_settings(background)       # checks them, as JointLoopOptions does
     FITSIO.FITS(path) do f
         hdu = _science_hdu(f, science, path)
-        md = _metadata(hdu, path; band_key, time_key, start_time_key, exposure_time_key, strict = true)
+        md = _metadata(f, hdu, path; band_key, time_key, start_time_key, exposure_time_key, strict = true)
         band_key !== nothing && md.band === nothing && throw(ArgumentError("$path has no band: its header has no $band_key (band_key)"))
         md.to_sky === nothing && throw(ArgumentError("$path has no WCS in its science HDU's header, which every fit needs"))
         hdr = md.meta
@@ -157,21 +160,36 @@ function load_image(path::AbstractString; science::Union{Nothing, Integer, Abstr
         out = .!usable.(bad, data, err, weight)
         weight[out] .= 0
         data[out] .= 0              # an unusable pixel carries no information, and its value stays finite
-        flux_unit = haskey(hdr, "BUNIT") ? strip(String(string(hdr["BUNIT"]))) : "data"
+        flux_unit = haskey(hdr, "BUNIT") ? String(strip(string(hdr["BUNIT"]))) : "data"
         return merge(md, (; data, weight, err, flux_unit = isempty(flux_unit) ? "data" : flux_unit, mag_system = "instrumental",
                           zeropoint = Float64(zeropoint), flux_scale = 1.0, saturation, gain))
     end
 end
 
-# The image's metadata from its open science HDU, without its pixels: the one parser `load_metadata` and `load_image`
-# share.  `strict`: a time whose value cannot be read is an error, not NaN.
-function _metadata(hdu, path; band_key, time_key, start_time_key, exposure_time_key, strict)
+# The image's metadata from its open science HDU of the open file `f`, without its pixels: the one parser
+# `load_metadata` and `load_image` share.  `strict`: a time whose value cannot be read is an error, not NaN.
+function _metadata(f, hdu, path; band_key, time_key, start_time_key, exposure_time_key, strict)
     nx, ny = size(hdu)                  # FITS axis 1 is the column
-    hdr = _header_dict(FITSIO.read_header(hdu))
-    to_sky = (haskey(hdr, "CTYPE1") || haskey(hdr, "CTYPE2")) ? sky_map(GWCS.parse_fits_wcs(hdu), path) : nothing
-    band = band_key === nothing || !haskey(hdr, band_key) ? nothing : strip(String(string(hdr[band_key])))
+    own = _header_dict(FITSIO.read_header(hdu))
+    to_sky = (haskey(own, "CTYPE1") || haskey(own, "CTYPE2")) ? sky_map(GWCS.parse_fits_wcs(hdu), path) : nothing
+    hdr = hdu.ext > 1 && get(own, "INHERIT", false) === true ? _inherit(own, _header_dict(FITSIO.read_header(f[1]))) : own
+    band = band_key === nothing || !haskey(hdr, band_key) ? nothing : String(strip(string(hdr[band_key])))
     epoch = _epoch(hdr, path; time_key, start_time_key, exposure_time_key, strict)
     return (; name = image_name(path), ny, nx, pixel_origin = 1, to_sky, band, epoch, observer = nothing, meta = hdr)
+end
+
+# The cards of a primary header an extension does not inherit (FITS's INHERIT convention): its structure, and checksums
+# that are the primary HDU's own.
+const _NOT_INHERITED = r"^(SIMPLE|BITPIX|NAXIS\d*|EXTEND|XTENSION|PCOUNT|GCOUNT|EXTNAME|EXTVER|EXTLEVEL|INHERIT|CHECKSUM|DATASUM|BSCALE|BZERO|BLANK)$"
+
+# An extension's header `own` with the keywords of the primary header `primary` it lacks, but its WCS's: the WCS is
+# the extension's own, as `to_sky` reads it, and a product written with this header must have the same.
+function _inherit(own, primary)
+    d = copy(own)
+    for (k, v) in primary
+        occursin(_NOT_INHERITED, k) || occursin(_WCS_KEY, k) || haskey(d, k) || (d[k] = v)
+    end
+    return d
 end
 
 # A tile-compressed HDU's structural cards, renamed to the image's, as astropy builds an image header from the table's.
@@ -342,8 +360,40 @@ function _find_hdu(f, name::AbstractString)
     return nothing
 end
 
+"""
+    has_hdu(path, name) -> Bool
+    has_hdu(path, n::Integer) -> Bool
+
+Whether the FITS file `path` has an HDU named `name` (its `EXTNAME`, ignoring case), as [`load_image`](@ref) asks of
+`bad_pixels` and `errors.map` before taking them for a file's path; or an HDU numbered `n` (from 1).
+"""
+has_hdu(path::AbstractString, name::AbstractString) = FITSIO.FITS(f -> _find_hdu(f, name) !== nothing, path)
+has_hdu(path::AbstractString, n::Integer) = FITSIO.FITS(f -> 1 <= n <= length(f), path)
+
+# A FITS WCS's keywords (WCS Papers I to III, and SIP), with an alternate description's letter: those a product copies
+# from its image's header.
+const _WCS_KEY = r"^(WCSAXES|WCSNAME|RADESYS|RADECSYS|EQUINOX|LONPOLE|LATPOLE|(CTYPE|CUNIT|CRPIX|CRVAL|CDELT|CROTA)\d+|(CD|PC|PV|PS)\d+_\d+)[A-Z]?$|^(A|B|AP|BP)_(ORDER|DMAX|\d+_\d+)$"
+
+"""
+    write_image(path, data; header, meta = Dict()) -> path
+
+An array on an image's pixels (CrowdPhot's `(y, x)` order) as a FITS file: `data` in the primary HDU (as `Float32`),
+whose header holds the WCS keywords of `header` (the image's header, as [`load_metadata`](@ref)'s `meta` gives it),
+so that the array lines up with the image it came from, the cards of `meta` (keyword => value), and what made the file:
+`ORIGIN = 'CrowdPhot'` and `CRPHTVER`, CrowdPhot's version, as [`CrowdPhot.PSF.write_stpsf`](@ref) writes it.
+"""
+function write_image(path::AbstractString, data::AbstractMatrix; header::AbstractDict, meta::AbstractDict = Dict{String, Any}())
+    wcs = sort!([k for k in keys(header) if occursin(_WCS_KEY, k)])
+    m = collect(pairs(meta))
+    names = vcat(wcs, String.(first.(m)), ["ORIGIN", "CRPHTVER"])
+    vals = Any[[header[k] for k in wcs]; last.(m); "CrowdPhot"; string(pkgversion(parentmodule(@__MODULE__)))]
+    comments = vcat(fill("", length(wcs) + length(m)), ["the software that made the file", "CrowdPhot version"])
+    FITSIO.FITS(f -> write(f, permutedims(Float32.(data)); header = FITSIO.FITSHeader(names, vals, comments)), path, "w")
+    return path
+end
+
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :recognizes, :load_metadata, :load_image))
+    eval(Expr(:public, :recognizes, :load_metadata, :load_image, :has_hdu, :write_image))
 end
 
 end # module GenericFITS

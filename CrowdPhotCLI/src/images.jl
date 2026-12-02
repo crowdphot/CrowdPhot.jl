@@ -152,6 +152,105 @@ function roman_references(r, meta, reftypes)
     return context, CRDS_REFERENCES[](flatten_header(meta; prefix = "ROMAN.META"); context, reftypes = types)
 end
 
+# A plane of a generic image (`bad_pixels`, `errors.map`): an HDU's number, or a name, which is an HDU of the image's file
+# when it has one of that name and otherwise a file's path, resolved against the configuration's folder (`path`).
+plane_setting(cfg, t, tn, key; required = false) =
+    (v = setting(t, tn, key, Union{String, Int}; required); v isa String ? (; spec = v, path = resolve_path(cfg, v)) : v)
+
+# How `[images.generic_fits.errors]` makes the errors: each source's keys (docs/src/cli/images.md, "Errors").
+const ERROR_SOURCE_KEYS = Dict("map" => ("map", "type"), "measured" => ("gain_key", "poisson"), "detector" => ("gain_key", "read_noise_key"))
+
+# `[images.generic_fits.errors]`, as the loader's `errors` (its `map` a `plane_setting`) and as recorded; `nothing`
+# without the table, which only a generic image needs.  A key the source does not use warns and is dropped.
+function generic_errors_settings(cfg::Config, t)
+    tn = "images.generic_fits.errors"
+    (t === nothing || !haskey(t, "errors")) && return nothing, nothing
+    e = t["errors"]
+    e isa AbstractDict || cli_error("[$tn] must be a table")
+    check_keys(e, tn, ("source", "map", "type", "gain_key", "read_noise_key", "poisson"))
+    src = setting(e, tn, "source", String; required = true)
+    haskey(ERROR_SOURCE_KEYS, src) || cli_error("[$tn].source must be \"map\", \"measured\" or \"detector\", not $(repr(src))")
+    for k in sort!(setdiff(collect(keys(e)), ("source", ERROR_SOURCE_KEYS[src]...)))
+        @warn "$(keyname(tn, k)) has no effect with source = $(repr(src))"
+    end
+    rec = Dict{String, Any}("source" => src)
+    if src == "map"
+        type = setting(e, tn, "type", String; required = true)
+        type in ("rms", "variance", "inverse_variance") || cli_error("[$tn].type must be \"rms\", \"variance\" or \"inverse_variance\", not $(repr(type))")
+        map = plane_setting(cfg, e, tn, "map"; required = true)
+        rec["map"] = map isa Int ? map : map.spec
+        rec["type"] = type
+        return (; source = :map, map, type = Symbol(type)), rec
+    end
+    poisson = src == "detector" || setting(e, tn, "poisson", Bool; default = true)
+    gain_key = setting(e, tn, "gain_key", Union{String, Vector{String}}; required = poisson)
+    if !poisson && gain_key !== nothing
+        @warn "[$tn].gain_key has no effect with poisson = false"
+        gain_key = nothing
+    end
+    src == "measured" && (rec["poisson"] = poisson)
+    gain_key === nothing || (rec["gain_key"] = gain_key)
+    if src == "measured"
+        return (; source = :measured, gain_key, poisson), rec
+    end
+    rec["read_noise_key"] = setting(e, tn, "read_noise_key", String; required = true)
+    return (; source = :detector, gain_key, read_noise_key = rec["read_noise_key"]), rec
+end
+
+"""
+    generic_loader_settings(cfg) -> (settings, record)
+
+`[images.generic_fits]`, as the generic FITS loader's keywords (`bad_pixels` and `errors.map` as `plane_setting`s,
+resolved for each image by `image_plane`) and as recorded.  The computed errors use the run-wide `[loop.background]`
+(`background`, recorded with the errors), not a stage's, so every stage that loads an image makes the same errors.
+"""
+function generic_loader_settings(cfg::Config)
+    tn = "images.generic_fits"
+    t = subtable(cfg, tn)
+    check_keys(t, tn, GENERIC_LOADER_KEYS)
+    check_conflicts(t, tn, (("time_key", "start_time_key"), ("time_key", "exposure_time_key")))
+    key(k; default = nothing) = setting(t, tn, k, String; default)
+    errors, errors_rec = generic_errors_settings(cfg, t)
+    s = (; _footprint_settings(cfg).science, band_key = key("band_key"; default = "FILTER"), time_key = key("time_key"),
+         start_time_key = key("start_time_key"), exposure_time_key = key("exposure_time_key"), saturate_key = key("saturate_key"),
+         zeropoint = setting(t, tn, "zeropoint", Float64; default = 0.0), bad_pixels = plane_setting(cfg, t, tn, "bad_pixels"))
+    rec = Dict{String, Any}(string(k) => (v isa NamedTuple ? v.spec : v) for (k, v) in pairs(s) if v !== nothing)
+    background = (;)
+    if errors !== nothing
+        if errors.source !== :map
+            # the run-wide [loop.background] alone (the stage's reading of the options has checked it)
+            o = _read_options(JointLoopOptions, Dict{String, Any}("background" => something(subtable(cfg, "loop.background"), Dict{String, Any}())), "loop")
+            background = o.background
+            errors_rec["background"] = options_table(o)["background"]
+        end
+        rec["errors"] = errors_rec
+    end
+    return merge(s, (; errors, background)), rec
+end
+
+# The keywords of the image `im`'s metadata (`GenericFITS.load_metadata`), from the settings `g`.
+generic_metadata_options(g) = (; g.science, g.band_key, g.time_key, g.start_time_key, g.exposure_time_key)
+
+"""
+    image_plane(v, im, md) -> (; value, file) or nothing
+
+A `plane_setting` (`bad_pixels`, `errors.map`) for the image `im` (`md` its metadata), as the loader takes it: an
+HDU's number or name as it is, when the image's file has that HDU (`file` false), and otherwise the file's path, with
+`{name}` and `{band}` replaced (`file` true).
+"""
+function image_plane(v, im, md)
+    v === nothing && return nothing
+    v isa Int && (CrowdPhot.GenericFITS.has_hdu(im.path, v) ? (return (; value = v, file = false)) :
+                  cli_error("image $(im.name): HDU $v of [images.generic_fits] is not in its file $(repr(im.path))"))
+    CrowdPhot.GenericFITS.has_hdu(im.path, v.spec) && return (; value = v.spec, file = false)
+    occursin("{band}", v.path) && md.band === nothing && cli_error("image $(im.name): $(repr(v.spec)) contains {band}, and the image has no band")
+    return (; value = replace(v.path, "{name}" => im.name, "{band}" => something(md.band, "")), file = true)
+end
+
+"The generic image at `path`, loaded with the options `g` (`generic_loader_settings`) and its own mask and errors `r` (`resolve_images!`)."
+load_generic_image(g, path, r) =
+    CrowdPhot.GenericFITS.load_image(path; generic_metadata_options(g)..., g.saturate_key, g.zeropoint, r.bad_pixels, r.errors, g.background)
+
 "The Roman image at `path`, loaded with the options `r` (`roman_loader_settings`) and, with `r.area` `\"crds\"`, the area map of `refs`."
 load_roman_image(r, path, refs) =
     CrowdPhot.load_image(path; loader = :roman, roman = (; dq_flags = Tuple(Symbol.(r.dq_flags)), r.bad_pixels, ramp_weights = Symbol(r.ramp_weights),

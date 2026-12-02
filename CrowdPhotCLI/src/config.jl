@@ -107,6 +107,7 @@ _kind(::Type{Int}) = "an integer"
 _kind(::Type{Float64}) = "a number"
 _kind(::Type{Vector{String}}) = "an array of strings"
 _kind(::Type{Union{String, Vector{String}}}) = "a string or an array of strings"
+_kind(::Type{Union{String, Int}}) = "an HDU's name or number (from 1), or a file's path"
 
 _as(::Type{String}, v) = v isa String ? v : nothing
 _as(::Type{Bool}, v) = v isa Bool ? v : nothing
@@ -114,6 +115,7 @@ _as(::Type{Int}, v) = v isa Integer && !(v isa Bool) ? Int(v) : nothing
 _as(::Type{Float64}, v) = v isa Real && !(v isa Bool) ? Float64(v) : nothing
 _as(::Type{Vector{String}}, v) = v isa AbstractVector && all(x -> x isa String, v) ? String.(v) : nothing
 _as(::Type{Union{String, Vector{String}}}, v) = v isa String ? v : _as(Vector{String}, v)
+_as(::Type{Union{String, Int}}, v) = v isa String ? v : v isa Integer && !(v isa Bool) && v >= 1 ? Int(v) : nothing
 
 """
     setting(t, table, key, T; default = nothing, required = false)

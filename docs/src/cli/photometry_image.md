@@ -1,10 +1,10 @@
 # [`photometry image`](@id cli_photometry_image)
 
 !!! warning "Partly implemented"
-    The contract of the first stage, being built to. So far every image starts from its Roman CRDS ePSF or a PSF file and writes
+    The contract of the first stage, being built to. So far a Roman image starts from its CRDS ePSF or a PSF file, a generic FITS image from a PSF file, and each writes
     `catalog.parquet`, `psf.fits`, `history.parquet`, and its record, and with a Gaia DR3 reference fits its
-    astrometry (`astrometry.toml`), its PSF refinement's files, and its products (for Roman images); the other starts,
-    the generic FITS loader's images, the other references, and `columns` are not built yet. Items marked **Open** are not decided.
+    astrometry (`astrometry.toml`), its PSF refinement's files, and its products; the other starts, the other
+    references, and `columns` are not built yet. Items marked **Open** are not decided.
 
 ```
 crowdphot photometry image <config.toml> [--image k]
@@ -406,7 +406,7 @@ they read STPSF's own:
   cube of one node, not a 2-D image, which some readers misread.
 - Its header holds `OVERSAMP`, `NUM_PSFS`, and per node `DET_YX<i>`, the node's `(y, x)` position in 0-based detector
   pixels, STPSF's convention whatever the image's `pixel_origin`; and `INSTRUME`, `DETECTOR` and `FILTER` as STPSF
-  writes them, with CrowdPhot's version.
+  writes them, with `ORIGIN = 'CrowdPhot'` and CrowdPhot's version (`CRPHTVER`).
 - `WINDOW` is the half-width (native pixels) of the part of each stamp the refinement fitted; outside it, the stamp
   is the PSF the fit started from. Without refinement, `WINDOW` is 0.
 - Each stamp sums to the oversampling factor squared, as STPSF grids do.
@@ -500,9 +500,11 @@ in the image file's format with the image file's own WCS:
 - for an ASDF image (Roman), `<product>.asdf`: the array at `roman/data` and the image's GWCS at `roman/meta/wcs`,
   the paths of a Roman L2 file, so that code written for L2 files finds them.
 
-Either file also names the image, the product, its unit, and the `pixel_origin` (in the FITS header, or under
+Either file also names the image, the product, its unit, the `pixel_origin`, and the CrowdPhot version that made it (in the FITS header, or under
 `roman/meta/crowdphot`). In an ASDF product, `roman/meta/crowdphot` holds those and nothing else: `image` (its name),
-`product`, `pixel_origin`, and `unit`. FITS products come with the generic FITS loader (not built yet). The WCS is the file's own, without
+`product`, `pixel_origin`, `unit`, and `version` (CrowdPhot's, which made the file). In a FITS product they are the
+cards `IMAGE`, `PRODUCT`, `PIXORIG`, `BUNIT`, and `CRPHTVER`, with `ORIGIN = 'CrowdPhot'`, beside the image's WCS keywords
+(the FITS WCS standard's and SIP's). The WCS is the file's own, without
 the astrometric correction, so a product lines up with the image it came from, as a frame locked on image
 coordinates or on the WCS in an image viewer. CrowdPhot writes no corrected WCS: the correction is the data in
 `astrometry.toml`.

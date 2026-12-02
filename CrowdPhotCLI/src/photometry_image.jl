@@ -58,10 +58,10 @@ end
 """
     image_stage_settings(cfg) -> (settings, options)
 
-The `photometry image` stage's settings: the run's images and loader, the Roman loader's options, the starting PSF,
-the fitting options with `[photometry.image.psf_refine]`, and with a reference the astrometric fit's
-(`astrometry_settings`).  Its recorded options are the fitting options' tables, `images.roman`,
-`photometry.image.psf`, and the astrometry's, defaults included.
+The `photometry image` stage's settings: the run's images and loader, the options of the loaders it may use, the
+starting PSF, the fitting options with `[photometry.image.psf_refine]`, and with a reference the astrometric fit's
+(`astrometry_settings`).  Its recorded options are the fitting options' tables, those of the loaders it may use
+(`images.roman`, `images.generic_fits`), `photometry.image.psf`, and the astrometry's, defaults included.
 """
 function image_stage_settings(cfg::Config)
     t = subtable(cfg, "photometry.image")
@@ -72,18 +72,20 @@ function image_stage_settings(cfg::Config)
     isempty(bad) || cli_error("[photometry.image].products: unknown $(join(repr.(bad), ", ")); valid: $(join(repr.(IMAGE_PRODUCTS), ", "))")
     products = sort!(unique(products))
     loader = images_settings(cfg).loader
-    roman, roman_rec = roman_loader_settings(cfg)
     psf, psf_rec = psf_start_settings(cfg)
     options, record = fitting_options(cfg, "photometry.image"; psf_refine = true)
-    record["images.roman"] = roman_rec
+    # the options of each loader the run may use: with "auto", both
+    roman = generic = nothing
+    loader == "generic_fits" || ((roman, record["images.roman"]) = roman_loader_settings(cfg))
+    loader == "roman" || ((generic, record["images.generic_fits"]) = generic_loader_settings(cfg))
     record["photometry.image.psf"] = psf_rec
     record["photometry.image"] = Dict{String, Any}("products" => products)
     astrometry = astrometry_settings(cfg, "photometry.image")
     astrometry === nothing || merge!(record, astrometry.record)
-    # each image's PSF file and its format, and the metadata read for them, filled by `image_units` (`resolve_psf_files!`)
+    # each image's loader, PSF file and planes (`resolve_images!`), and the metadata read for them, filled by `image_units`
     # and kept for the image's run, so that a process reads each only once
-    psf_files = Dict{String, Union{Nothing, @NamedTuple{path::String, format::String}}}()
-    return (; images = read_images(cfg), loader, roman, psf, psf_files, metadata = Dict{String, Any}(), options, astrometry, products), record
+    return (; images = read_images(cfg), loader, roman, generic, psf, resolved = Dict{String, Any}(), metadata = Dict{String, Any}(), options,
+            astrometry, products), record
 end
 
 # `{name}`, `{band}` and `{detector}` in the path `p`, the image `im`'s (`md` its metadata, `nothing` when `p` has neither
@@ -91,43 +93,82 @@ end
 function fill_psf_path(p, im, md)
     q = replace(p, "{name}" => im.name)
     md === nothing && return q
-    occursin("{detector}", q) && md.detector === nothing &&
+    detector = get(md, :detector, nothing)
+    occursin("{detector}", q) && detector === nothing &&
         cli_error("image $(im.name): [photometry.image.psf].file contains {detector}, and the image has no detector")
-    return replace(q, "{band}" => md.band, "{detector}" => something(md.detector, ""))
+    return replace(q, "{band}" => md.band, "{detector}" => something(detector, ""))
 end
 
 """
-    resolve_psf_files!(out, metadata, p, images, loader) -> out
+    resolve_images!(s) -> Dict
 
-Each image's PSF file from `[photometry.image.psf].file` (`p.file`) and its format, `(; path, format)` by image name,
-`nothing` for an image that starts from its default, its band not in a table by band; the metadata read for them goes
-in `metadata`, by image name.  Checked before any image is fitted: every file exists and is in a known format (or
-`p.format` names one), and every band of a table is one of the run's.  Filled once; `out` already filled is returned
-as it is.
+Each image's facts the stage needs before it runs, by image name, from the stage's settings `s`: `loader`; `psf`, its
+PSF file and format `(; path, format)`, or `nothing` for an image that starts from its loader's default; for a generic
+image, `bad_pixels` and `errors` as its loader takes them; and `files`, the files beyond the image's own it reads
+(label => path).  The metadata read for them goes in `s.metadata`.  Filled once, into `s.resolved`.
+
+Checked here, before any image is fitted: every image's file exists; every PSF file and every generic image's mask and
+error map exists, and each PSF file is in a known format (or `format` names one); every band of a `file` table is one
+of the run's; and a generic image has a band, a WCS, its errors' table, a starting PSF (it has no default), and with
+an astrometric reference an epoch.  A Roman image's metadata is read only when its PSF file's path needs it; a
+generic image's always.
 """
-function resolve_psf_files!(out, metadata, p, images, loader)
-    (p.file === nothing || !isempty(out)) && return out
-    f = p.file
-    needs_meta = f isa AbstractDict || occursin(r"\{(band|detector)\}", f)
+function resolve_images!(s)
+    out = s.resolved
+    isempty(out) || return out
+    f, g = s.psf.file, s.generic
+    roman_meta = f isa AbstractDict || (f isa String && occursin(r"\{(band|detector)\}", f))
     bands, absent, formats = Set{String}(), String[], Dict{String, String}()
-    for im in images
+    for im in s.images
         isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
-        l = loader == "auto" ? string(CrowdPhot.image_loader(im.path)) : loader
-        # shortcut: only Roman images are fitted until the generic FITS loader's are (milestone 4b), which reads their metadata here
-        l == "roman" || (out[im.name] = nothing; continue)
-        md = needs_meta ? get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), metadata, im.name) : nothing
-        md === nothing || push!(bands, md.band)
+        loader = s.loader == "auto" ? string(CrowdPhot.image_loader(im.path)) : s.loader
+        generic = loader == "generic_fits"
+        md = if generic
+            get!(() -> CrowdPhot.GenericFITS.load_metadata(im.path; generic_metadata_options(g)...), s.metadata, im.name)
+        else
+            roman_meta ? get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name) : nothing
+        end
+        if generic
+            what = "image $(im.name) (a FITS image read by [images.generic_fits])"
+            g.band_key === nothing || md.band !== nothing || cli_error("$what: its header has no $(g.band_key) (band_key), the image's band")
+            md.to_sky === nothing && cli_error("$what: its science HDU's header has no WCS, which every fit needs")
+            g.errors === nothing && cli_error("$what: [images.generic_fits.errors] is required, how its per-pixel errors are made")
+            s.astrometry !== nothing && isnan(md.epoch) &&
+                cli_error("$what: its header gives no time for the epoch the astrometric reference is moved to (the time keys of [images.generic_fits])")
+        end
+        md === nothing || md.band === nothing || push!(bands, md.band)
         q = f isa AbstractDict ? get(f, md.band, nothing) : f
-        q === nothing && (out[im.name] = nothing; continue)
-        path = fill_psf_path(q, im, md)
-        isfile(path) || (push!(absent, "image $(im.name): $path"); continue)
-        out[im.name] = (; path, format = p.format === nothing ? get!(() -> psf_file_format(path), formats, path) : p.format)
+        generic && q === nothing &&
+            cli_error("image $(im.name) is a FITS image, which has no default starting PSF: [photometry.image.psf].file must give one" *
+                      (f isa AbstractDict ? " (its band $(md.band) is not in the table)" : ""))
+        psf, files = nothing, Pair{String, String}[]
+        if q !== nothing
+            path = fill_psf_path(q, im, md)
+            if isfile(path)
+                psf = (; path, format = s.psf.format === nothing ? get!(() -> psf_file_format(path), formats, path) : s.psf.format)
+                push!(files, "psf" => path)
+            else
+                push!(absent, "image $(im.name): $path (its PSF)")
+            end
+        end
+        r = (; loader, psf, files)
+        if generic
+            bp = image_plane(g.bad_pixels, im, md)
+            em = g.errors.source === :map ? image_plane(g.errors.map, im, md) : nothing
+            for (label, x) in (("bad_pixels", bp), ("errors.map", em))
+                (x === nothing || !x.file) && continue
+                isfile(x.value) ? push!(files, label => x.value) : push!(absent, "image $(im.name): $(x.value) ($label)")
+            end
+            r = merge(r, (; bad_pixels = bp === nothing ? nothing : bp.value,
+                          errors = em === nothing ? g.errors : merge(g.errors, (; map = em.value))))
+        end
+        out[im.name] = r
     end
     if f isa AbstractDict
         extra = sort!(collect(setdiff(keys(f), bands)))
         isempty(extra) || cli_error("[photometry.image.psf].file: no image of the run is in band $(join(extra, ", ")) (the run's bands: $(join(sort!(collect(bands)), ", ")))")
     end
-    isempty(absent) || cli_error("[photometry.image.psf].file: $(length(absent)) PSF file$(length(absent) > 1 ? "s are" : " is") not found:\n  " * join(absent, "\n  "))
+    isempty(absent) || cli_error("$(length(absent)) file$(length(absent) > 1 ? "s are" : " is") not found:\n  " * join(absent, "\n  "))
     return out
 end
 
@@ -136,17 +177,18 @@ end
 function image_units(ctx)
     s = ctx.settings
     s.astrometry === nothing || reference_input(s.astrometry)
-    resolve_psf_files!(s.psf_files, s.metadata, s.psf, s.images, s.loader)
+    resolve_images!(s)
     return [Unit(im.name, joinpath(stage_dir(ctx.run_dir, ctx.stage), im.name), i) for (i, im) in enumerate(ctx.settings.images)]
 end
 
-# An image's output depends on its file's content (through the run's image index), its PSF file's, the reference
-# catalog's, and the stage's options; the CRDS files are fixed by the file (its own context) or by the context the
-# options name.
+# An image's output depends on its file's content (through the run's image index), the other files it reads (its PSF
+# file, a generic image's mask and error map), the reference catalog's, and the stage's options; the CRDS files are
+# fixed by the file (its own context) or by the context the options name.
 function image_stage_inputs(ctx, u)
     inputs = image_inputs(Dict(u.name => image_hash(ctx.run_dir, ctx.settings.images[u.index])))
-    pf = get(ctx.settings.psf_files, u.name, nothing)
-    pf === nothing || (inputs["psf file $(pf.path)"] = file_hash(pf.path))
+    for (label, path) in resolve_images!(ctx.settings)[u.name].files
+        inputs["$label file $path"] = file_hash(path)
+    end
     a = ctx.settings.astrometry
     return a === nothing ? inputs : merge(inputs, reference_input(a))
 end
@@ -221,19 +263,26 @@ function image_stage_run(ctx, u, dir)
     s = ctx.settings
     im = s.images[u.index]
     isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
-    loader = s.loader == "auto" ? string(CrowdPhot.image_loader(im.path)) : s.loader
-    loader == "roman" || cli_error("image $(im.name): only Roman images can be fitted so far; this is a $loader image, which needs a starting PSF from [photometry.image.psf].file or model, not supported yet")
-    r, p = s.roman, s.psf
+    rs = resolve_images!(s)[im.name]
+    loader, pf, r, p = rs.loader, rs.psf, s.roman, s.psf
+    roman = loader == "roman"
     @info "photometry image $(im.name) ($(u.index) of $(length(s.images)))"
-    pf = get(s.psf_files, im.name, nothing)
     t_load = @elapsed begin
-        md = get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name)
-        p.file === nothing || pf !== nothing || @info "  band $(md.band) is not in [photometry.image.psf].file: starting from its CRDS ePSF"
-        context, refs = roman_references(r, md.meta, pf === nothing ? ["epsf"] : String[])
-        path, format = pf === nothing ? (refs["epsf"], "roman") : (pf.path, pf.format)
-        psf = read_psf_file(path, format, p; border = CrowdPhot.Roman.REFERENCE_BORDER)
-        img = load_roman_image(r, im.path, refs)
+        if roman
+            md = get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name)
+            p.file === nothing || pf !== nothing || @info "  band $(md.band) is not in [photometry.image.psf].file: starting from its CRDS ePSF"
+            context, refs = roman_references(r, md.meta, pf === nothing ? ["epsf"] : String[])
+            path, format = pf === nothing ? (refs["epsf"], "roman") : (pf.path, pf.format)
+            img = load_roman_image(r, im.path, refs)
+        else
+            # a generic image always has its PSF file (`resolve_images!`)
+            context, refs, path, format = nothing, Dict{String, String}(), pf.path, pf.format
+            img = load_generic_image(s.generic, im.path, rs)
+        end
+        # an STPSF grid's detector pixels include Roman's reference border
+        psf = read_psf_file(path, format, p; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0)
     end
+    detector = get(img, :detector, nothing)
     ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
     frame = CrowdPhot.Joint.TanGrid([ji])
     dev = device!(ctx)
@@ -252,7 +301,7 @@ function image_stage_run(ctx, u, dir)
             stars = merge(image_positions(R.catalog, only(R.maps); origin),
                           NamedTuple{(Symbol(:flux_, b), Symbol(:flux_err_, b), Symbol(:mag_, b))}((f, e, _mags(f, img.zeropoint))))
             gaia = reference_catalog(a, img)
-            A = fit_image_astrometry(stars, gaia, img; a.options, a.reference, pixel_origin = origin, observer_fallback = loader == "roman" ? :l2 : :earth)
+            A = fit_image_astrometry(stars, gaia, img; a.options, a.reference, pixel_origin = origin, observer_fallback = roman ? :l2 : :earth)
         end
         arec = astrometry_record(A.report)
         if A.map !== nothing
@@ -274,17 +323,24 @@ function image_stage_run(ctx, u, dir)
     write_catalog(joinpath(dir, "history.parquet"), history_columns(R.history))
     refined = o.psf_refine !== nothing
     refined && write_refine_files(dir, R)
-    # each product on the image's own pixels, in its file's format with its file's WCS (an L2 file's layout for Roman), in
-    # the catalog's flux unit per pixel: the fit's products are in the image's data units, and flux_scale is data units
-    # per flux_unit (each product is linear in the data)
+    # each product on the image's own pixels, in its file's format with its file's WCS (an L2 file's layout for Roman, a
+    # FITS image's WCS keywords for a FITS image), in the catalog's flux unit per pixel: the fit's products are in the
+    # image's data units, and flux_scale is data units per flux_unit (each product is linear in the data)
+    unit = "$(img.flux_unit) per pixel"
     for name in s.products
-        meta = Dict{String, Any}("image" => im.name, "product" => name, "pixel_origin" => origin, "unit" => "$(img.flux_unit) per pixel")
-        CrowdPhot.Roman.write_image(joinpath(dir, "$name.asdf"), only(getproperty(R.products, Symbol(name))) ./ img.flux_scale;
-                                    wcs = img.meta["wcs"], meta)
+        a = only(getproperty(R.products, Symbol(name))) ./ img.flux_scale
+        if roman
+            meta = Dict{String, Any}("image" => im.name, "product" => name, "pixel_origin" => origin, "unit" => unit)
+            CrowdPhot.Roman.write_image(joinpath(dir, "$name.asdf"), a; wcs = img.meta["wcs"], meta)
+        else
+            meta = Dict{String, Any}("IMAGE" => im.name, "PRODUCT" => name, "PIXORIG" => origin, "BUNIT" => unit)
+            CrowdPhot.GenericFITS.write_image(joinpath(dir, "$name.fits"), a; header = img.meta, meta)
+        end
     end
-    write_stpsf(joinpath(dir, "psf.fits"), refined ? only(R.psfs) : psf; border = CrowdPhot.Roman.REFERENCE_BORDER,
-                window = refined ? something(o.psf_refine.window, o.fit.fit_rad) : 0, instrument = "WFI", detector = something(img.detector, ""),
-                filter = img.band)
+    card(k) = string(something(get(img.meta, k, nothing), ""))
+    write_stpsf(joinpath(dir, "psf.fits"), refined ? only(R.psfs) : psf; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0,
+                window = refined ? something(o.psf_refine.window, o.fit.fit_rad) : 0, instrument = roman ? "WFI" : card("INSTRUME"),
+                detector = something(detector, roman ? "" : card("DETECTOR")), filter = img.band)
     @info "  wrote $(length(R.catalog)) sources in $(round(time() - t_write; digits = 1)) s"
     # the CRDS references, when any was used
     crds = context === nothing ? nothing : Dict{String, Any}("context" => context, "context_requested" => r.crds_context_requested,
@@ -294,9 +350,9 @@ function image_stage_run(ctx, u, dir)
     format == "roman" && merge!(start, Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
                                                                   "pixel_integration" => p.pixel_integration))
     return Dict{String, Any}(
-        "image" => Dict{String, Any}("name" => im.name, "loader" => loader, "band" => img.band, "detector" => something(img.detector, ""),
+        "image" => Dict{String, Any}("name" => im.name, "loader" => loader, "band" => img.band, "detector" => something(detector, ""),
                                      "epoch" => img.epoch, "pixel_origin" => origin, "size" => [size(img.data)...], "flux_unit" => img.flux_unit,
-                                     "mag_system" => img.mag_system, "zeropoint" => img.zeropoint, "jy_per_unit" => something(img.jy_per_unit, NaN)),
+                                     "mag_system" => img.mag_system, "zeropoint" => img.zeropoint, "jy_per_unit" => something(get(img, :jy_per_unit, nothing), NaN)),
         "psf_start" => start,
         (crds === nothing ? () : ("crds" => crds,))...,
         "fit" => Dict{String, Any}("converged" => R.converged, "sources" => length(R.catalog), "passes" => length(R.history),

@@ -915,6 +915,7 @@ end
     fmd = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf"))
     @test (md.ny, md.nx) == (64, 64) && md.to_sky(10.0, 20.0) == fmd.to_sky(10.0, 20.0)
     @test md.meta["crowdphot"]["product"] == "model" && md.meta["crowdphot"]["pixel_origin"] == 0 && md.meta["crowdphot"]["unit"] == "nJy per pixel"
+    @test md.meta["crowdphot"]["version"] == string(pkgversion(CrowdPhot))
     model = permutedims(ASDF.load(joinpath(pout, "model.asdf"); extensions = true)["roman"]["data"][])
     # in the catalog's units: a source's sum over the model is its fitted flux (an isolated star, its stamp holding the light)
     pcat, _ = read_catalog(joinpath(pout, "catalog.parquet"))
@@ -1002,11 +1003,109 @@ end
     @test r2["psf_start"]["kind"] == "crds" && !any(startswith("psf file"), keys(r2["inputs"]))
     # before any work: a band no image is in, a missing file, a placeholder of no meaning, and a format of none
     @test_throws "no image of the run is in band F062 (the run's bands: F146, F158)" run_stage(stage, conf("bad.toml", "file = {F062 = \"psfs/grid.fits\"}\n"; images = both))
-    @test_throws "1 PSF file is not found:\n  image r01_wfi02_f146_cal: $(joinpath(dir, "psfs", "r01_wfi02_f146_cal.fits"))" run_stage(stage, conf("bad.toml", "file = \"psfs/{name}.fits\"\n"))
+    @test_throws "1 file is not found:\n  image r01_wfi02_f146_cal: $(joinpath(dir, "psfs", "r01_wfi02_f146_cal.fits")) (its PSF)" run_stage(stage, conf("bad.toml", "file = \"psfs/{name}.fits\"\n"))
     @test_throws "has {filter}; a path may contain only {name}, {band} and {detector}" run_stage(stage, conf("bad.toml", "file = \"psfs/{filter}.fits\"\n"))
     @test_throws "is in no known format" run_stage(stage, conf("bad.toml", "file = \"psfs/plain.fits\"\n"))
     @test_throws "format must be one of \"stpsf\", \"stdpsf\", \"roman\", not \"fits\"" run_stage(stage, conf("bad.toml", "file = \"psfs/grid.fits\"\nformat = \"fits\"\n"))
     @test !isdir(joinpath(dir, "run", "photometry", "image", "r02_wfi02_f158_cal"))
+    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
+end
+
+# A synthetic FITS image laid out as HST's: 64 x 64, 9 Gaussian stars of σ = 1 px (as `synthetic_roman`'s), its band,
+# times, instrument and detector in the primary header, the science HDU (SCI) with a TAN WCS, BUNIT and INHERIT = T, and
+# its errors in ERR.
+function synthetic_fits(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, name = "f01_flt")
+    stars = [(y, x) for y in (16.3, 32.6, 48.2) for x in (15.7, 31.4, 47.9)]
+    sub = ((1:10) .- 5.5) ./ 10
+    g(y, x) = sum(exp(-((y + a)^2 + (x + b)^2) / (2σ^2)) for a in sub, b in sub) / (100 * 2π * σ^2)
+    model = [sum(flux * g(i - y, j - x) for (y, x) in stars) for i in 1:ny, j in 1:nx]
+    err = sqrt.(bkg .+ model)
+    data = Float32.(bkg .+ model .+ err .* randn(Random.Xoshiro(2), ny, nx))
+    hdr(d) = FITSIO.FITSHeader(collect(keys(d)), collect(values(d)), fill("", length(d)))
+    sci = Dict{String, Any}("CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN", "CRPIX1" => 32.5, "CRPIX2" => 32.5, "CRVAL1" => 268.5, "CRVAL2" => -28.6,
+                            "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5, "BUNIT" => "ELECTRONS/S", "INHERIT" => true)
+    mkpath(joinpath(dir, "data"))
+    path = joinpath(dir, "data", name * ".fits")
+    FITSIO.FITS(path, "w") do f
+        write(f, zeros(Float32, 1); header = hdr(Dict{String, Any}("FILTER" => "F160W", "EXPSTART" => 60000.25, "EXPTIME" => 100.0,
+                                                                     "INSTRUME" => "TESTCAM", "DETECTOR" => "D1")))
+        write(f, permutedims(data); header = hdr(sci), name = "SCI")
+        write(f, permutedims(Float32.(err)); name = "ERR")
+    end
+    return stars, path
+end
+
+@testset "photometry image: generic FITS images" begin
+    dir = mktempdir()
+    stars, fits = synthetic_fits(dir)
+    _, epsf = synthetic_roman(dir)
+    mkpath(joinpath(dir, "psfs"))
+    stdpsf = synthetic_stdpsf(joinpath(dir, "psfs", "F160W.fits"))
+    stpsf = joinpath(dir, "psfs", "grid.fits")
+    CrowdPhot.PSF.write_stpsf(stpsf, CrowdPhot.Roman.crds_gridded_epsf(epsf))      # its nodes at the image's 1-based pixels 1 and 64
+    asked = []
+    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, reftypes); Dict("epsf" => epsf))
+    stage = CrowdPhotCLI.STAGES["photometry image"]
+    generic = "[images.generic_fits]\nscience = \"SCI\"\nstart_time_key = \"EXPSTART\"\nexposure_time_key = \"EXPTIME\"\n" *
+              "[images.generic_fits.errors]\nsource = \"map\"\nmap = \"ERR\"\ntype = \"rms\"\n"
+    function conf(name, extra; images = "f01_flt.fits\n", run = "run", loader = "auto")
+        write(joinpath(dir, "images.txt"), images)
+        base = replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"", "data_dir = \"data\"" => "data_dir = \"data\"\nloader = \"$loader\"")
+        write(joinpath(dir, name), base * "[loop]\nmax_iter = 2\n" * extra)
+        return load_config(joinpath(dir, name))
+    end
+    # a FITS image from an STDPSF file, its band and times inherited from the primary header, its errors from ERR
+    psf = "[photometry.image]\nproducts = [\"residual\", \"model\"]\n[photometry.image.psf]\nfile = \"psfs/{band}.fits\"\n"
+    code, text = capture(() -> run_stage(stage, conf("fits.toml", generic * psf; loader = "generic_fits")))
+    @test code == 0 || (println(text); false)
+    @test occursin("F160W, 64 x 64 px; PSF F160W.fits (stdpsf), 4 nodes", text) && isempty(asked)
+    out = joinpath(dir, "run", "photometry", "image", "f01_flt")
+    cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+    # positions in the FITS WCS's 1-based pixels; magnitudes instrumental, in the image's units
+    @test meta["pixel_origin"] == "1" && meta["flux_unit"] == "ELECTRONS/S" && meta["mag_system"] == "instrumental"
+    @test length(cat.x) == length(stars) && all(any(abs(cat.y[k] - y) < 0.05 && abs(cat.x[k] - x) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
+    @test isapprox(abs(parse(Float64, meta["epoch"]) - (60000.25 + 50 / 86400)) * 86400, 0; atol = 1)        # EXPSTART plus half of EXPTIME (UTC)
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test rec["psf_start"] == Dict("kind" => "file", "file" => stdpsf, "format" => "stdpsf") && !haskey(rec, "crds")
+    @test rec["image"]["loader"] == "generic_fits" && rec["image"]["pixel_origin"] == 1 && isnan(rec["image"]["jy_per_unit"])
+    @test rec["options"]["images.generic_fits"]["errors"] == Dict("source" => "map", "map" => "ERR", "type" => "rms") && !haskey(rec["options"], "images.roman")
+    # the products: FITS, with the image's WCS, in the catalog's units per pixel; psf.fits at the image's own pixels
+    md = CrowdPhot.GenericFITS.load_metadata(fits; science = "SCI")
+    for p in ("residual", "model")
+        pm = CrowdPhot.GenericFITS.load_metadata(joinpath(out, "$p.fits"))
+        @test (pm.ny, pm.nx) == (64, 64) && pm.to_sky(10.0, 20.0) == md.to_sky(10.0, 20.0)
+        @test pm.meta["PRODUCT"] == p && pm.meta["BUNIT"] == "ELECTRONS/S per pixel" && pm.meta["PIXORIG"] == 1 && pm.meta["IMAGE"] == "f01_flt"
+        @test pm.meta["ORIGIN"] == "CrowdPhot" && pm.meta["CRPHTVER"] == string(pkgversion(CrowdPhot))
+    end
+    g = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"))
+    @test sort(unique(g.grid_y)) == [1.0, 64.0] && FITSIO.FITS(f -> FITSIO.read_header(f[1])["INSTRUME"], joinpath(out, "psf.fits")) == "TESTCAM"
+    # a mixed run: each file to its loader; the Roman image's band is not in the table, so it starts from CRDS
+    both = "f01_flt.fits\nr01_wfi02_f146_cal.asdf\n"
+    code, text = capture(() -> run_stage(stage, conf("mixed.toml", generic * "[photometry.image.psf]\nfile = {F160W = \"psfs/grid.fits\"}\n"; images = both, run = "run_mixed")))
+    @test code == 0 || (println(text); false)
+    @test occursin("PSF grid.fits (stpsf)", text) && occursin("band F146 is not in [photometry.image.psf].file: starting from its CRDS ePSF", text) && asked == [["epsf"]]
+    rm_ = TOML.parsefile(joinpath(dir, "run_mixed", "photometry", "image", "f01_flt", "record.toml"))
+    @test haskey(rm_["options"], "images.roman") && haskey(rm_["options"], "images.generic_fits")
+    # a mask file is an input: edited, the image is stale
+    FITSIO.FITS(f -> write(f, zeros(Int16, 64, 64)), joinpath(dir, "mask_f01_flt.fits"), "w")
+    masked = replace(generic, "[images.generic_fits.errors]" => "bad_pixels = \"mask_{name}.fits\"\n[images.generic_fits.errors]")
+    code, text = capture(() -> run_stage(stage, conf("mask.toml", masked * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"; run = "run_mask")))
+    @test code == 0 || (println(text); false)
+    FITSIO.FITS(f -> write(f, ones(Int16, 64, 64)), joinpath(dir, "mask_f01_flt.fits"), "w")
+    @test_throws "input bad_pixels file $(joinpath(dir, "mask_f01_flt.fits")): changed" run_stage(stage, conf("mask.toml", masked * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"; run = "run_mask"))
+    # before any work: a FITS image has no default PSF; its errors' table is required; a missing mask; a source of none
+    @test_throws "image f01_flt is a FITS image, which has no default starting PSF: [photometry.image.psf].file must give one" run_stage(stage, conf("bad.toml", generic))
+    @test_throws "(its band F160W is not in the table)" run_stage(stage, conf("bad.toml", generic * "[photometry.image.psf]\nfile = {F146 = \"psfs/grid.fits\"}\n"; images = both))
+    noerr = "[images.generic_fits]\nscience = \"SCI\"\n[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"
+    @test_throws "[images.generic_fits.errors] is required" run_stage(stage, conf("bad.toml", noerr))
+    @test_throws "1 file is not found:\n  image f01_flt: $(joinpath(dir, "nomask.fits")) (bad_pixels)" run_stage(stage, conf("bad.toml",
+        replace(generic, "[images.generic_fits.errors]" => "bad_pixels = \"nomask.fits\"\n[images.generic_fits.errors]") * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"))
+    @test_throws "HDU 9 of [images.generic_fits] is not in its file" run_stage(stage, conf("bad.toml", replace(generic, "map = \"ERR\"" => "map = 9") * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"))
+    # computed errors use the run-wide [loop.background], recorded with them
+    measured = replace(generic, "source = \"map\"\nmap = \"ERR\"\ntype = \"rms\"" => "source = \"measured\"\npoisson = false")
+    s, rec = CrowdPhotCLI.generic_loader_settings(conf("bkg.toml", measured * "[loop.background]\nbkg_box_size = 16\n[photometry.image.loop.background]\nbkg_box_size = 32\n"))
+    @test s.background.bkg_box_size == (16, 16) && rec["errors"]["background"]["bkg_box_size"] == [16, 16] && rec["errors"]["poisson"] == false
+    @test_throws "source must be \"map\", \"measured\" or \"detector\", not \"guess\"" run_stage(stage, conf("bad.toml", replace(generic, "source = \"map\"" => "source = \"guess\"")))
     CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 
