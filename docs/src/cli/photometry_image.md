@@ -305,10 +305,10 @@ calls [`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf) on the image, then r
 refinement, from the ePSF it returns. The bootstrap:
 1. runs one detection pass of the joint fitter with the starting PSF and no refinement, whose catalog gives each
    source's S/N and its quality and shape statistics;
-2. chooses the PSF stars: S/N above 100, a cutout of the stamp's size inside the image with every pixel within the
-   stamp usable, and isolated (no source within the stamp's half-width plus 1.5 px brighter than a thirtieth of the
-   star; fainter neighbors are allowed, so thousands of bright stars still pass on a confusion-limited Roman
-   detector); then not outliers from the stellar locus in sharpness (low), the reduced χ² `chisq` (high, in log), or
+2. chooses the PSF stars: S/N above 100, a cutout of the stamp's size inside the image with at most a quarter of
+   the pixels within the stamp masked (a detector's bad-pixel mask leaves few stamps entirely clean), and isolated
+   (no source within the stamp's half-width plus 1.5 px brighter than a thirtieth of the star; fainter neighbors are
+   allowed, so thousands of bright stars still pass on a confusion-limited Roman detector); then not outliers from the stellar locus in sharpness (low), the reduced χ² `chisq` (high, in log), or
    `compactness_core` (low), each 3 robust sigma from the running median of the 25 candidates nearest in magnitude.
    The statistics are measured against the start, so the locus trends with magnitude; on a sparse Roman detector these
    cuts removed the galaxies and fragments of bright stars among the candidates;

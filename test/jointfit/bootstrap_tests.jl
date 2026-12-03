@@ -46,8 +46,13 @@ catalog(; u, v, flux, snr = fill(500.0, length(u)), sharpness = ones(length(u)),
     for bad in (NaN, Inf, 0.0)                                          # invalid data, an infinite weight, a zero weight
         imgs = [JointImage(copy(im.data), copy(im.weight), im.psf, im.to_sky; band = :A, origin = im.origin)]
         bad === NaN ? (imgs[1].data[30 + R, 30] = NaN) : (imgs[1].weight[30 + R, 30] = bad)
-        @test !(1 in J.psf_star_candidates(c, imgs, maps, :A; R, Rp).chosen)
+        @test !(1 in J.psf_star_candidates(c, imgs, maps, :A; R, Rp, max_masked = 0).chosen)
+        @test 1 in J.psf_star_candidates(c, imgs, maps, :A; R, Rp).chosen        # the default, 0.25, keeps it
+        # max_masked: one bad pixel of the box's (2R + 1)² = 289 is within 1%, not within 0.1%
+        @test 1 in J.psf_star_candidates(c, imgs, maps, :A; R, Rp, max_masked = 0.01).chosen
+        @test !(1 in J.psf_star_candidates(c, imgs, maps, :A; R, Rp, max_masked = 0.001).chosen)
     end
+    @test_throws "max_masked must be in [0, 1)" J.psf_star_candidates(c, F.imgs, maps, :A; R, Rp, max_masked = 1)
     # isolation: a neighbor within R + 1.5 px brighter than 1/30 of the star removes it; a fainter one does not
     for (fn, removed) in ((1e5 / 10, true), (1e5 / 100, false))
         q = uv(30.0 + R, 30.0); cc = catalog(; u = vcat(u, q[1]), v = vcat(v, q[2]), flux = vcat(fill(1e5, n), fn))
