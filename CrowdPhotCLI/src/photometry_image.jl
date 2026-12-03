@@ -534,7 +534,9 @@ function image_stage_run(ctx, u, dir)
                                "flux_err_$(img.band)" => img.flux_unit, "mag_$(img.band)" => "mag", "mag_err_$(img.band)" => "mag"),
                   meta = Dict("band" => img.band, "flux_unit" => img.flux_unit, "mag_system" => img.mag_system, "zeropoint" => string(img.zeropoint),
                               "pixel_origin" => string(origin), "epoch" => string(img.epoch), "sky_map" => sky_map, "image" => im.name,
-                              "format_version" => string(IMAGE_CATALOG_VERSION)))
+                              "format_version" => string(IMAGE_CATALOG_VERSION),
+                              # a Vega zeropoint's source: the observatory's own AB-Vega offset (none of CrowdPhot's)
+                              (haskey(refs, "abvegaoffset") ? ("zeropoint_source" => "the AB-Vega offset of $(basename(refs["abvegaoffset"])), CRDS context $context",) : ())...))
     write_catalog(joinpath(dir, "history.parquet"), history_columns(R.history))
     refined = o.psf_refine !== nothing
     refined && write_refine_files(dir, R)
@@ -564,7 +566,7 @@ function image_stage_run(ctx, u, dir)
     @info "  wrote $(length(R.catalog)) sources in $(round(time() - t_write; digits = 1)) s"
     # the CRDS references, when any was used
     crds = context === nothing ? nothing : Dict{String, Any}("context" => context, "context_requested" => r.crds_context_requested,
-                                                             (k => basename(refs[k]) for k in ("epsf", "area") if haskey(refs, k))...)
+                                                             (k => basename(refs[k]) for k in ("epsf", "area", "abvegaoffset") if haskey(refs, k))...)
     start = model !== nothing ? Dict{String, Any}("kind" => "model", "profile" => model.profile) :
             Dict{String, Any}("kind" => pf === nothing ? "crds" : "file", "file" => pf === nothing ? basename(path) : path)
     pf === nothing || model !== nothing || (start["format"] = format)

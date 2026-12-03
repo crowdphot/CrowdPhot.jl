@@ -59,3 +59,21 @@ function _flux_step_complete(meta)
     c = get(meta, "cal_step", nothing)
     return c isa AbstractDict && haskey(c, "flux") && String(string(c["flux"])) == "COMPLETE"
 end
+
+"""
+    abvega_offset(path, filter) -> Float64
+
+The AB-Vega magnitude offset of Roman's WFI `filter` (`"F158"`) from the CRDS `abvegaoffset` reference file at `path`:
+the AB magnitude of Vega in the band, so that a Vega magnitude is the AB magnitude less it, `m_Vega = m_AB - offset`.
+The offsets are the observatory's (each file's `meta.description` says how they were made: by STScI with synphot, from
+the WFI effective areas and its default Vega spectrum); CrowdPhot uses no Vega spectrum of its own.  A filter the file
+has no offset for (the grism, the prism, the dark) is an error.
+"""
+function abvega_offset(path::AbstractString, filter)
+    afr = _roman_tree(_load_asdf(path), path)
+    haskey(afr, "data") || throw(ArgumentError("$path has no roman.data: not an abvegaoffset reference file"))
+    entry = get(afr["data"], String(filter), nothing)
+    v = entry isa AbstractDict ? get(entry, "abvega_offset", nothing) : nothing
+    v isa Real || throw(ArgumentError("$path gives no AB-Vega offset for $(repr(String(filter)))"))
+    return Float64(v)
+end

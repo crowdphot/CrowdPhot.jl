@@ -944,6 +944,27 @@ end
     @test_throws "[photometry.image.psf].nodes is now in [photometry.image.psf.bootstrap]" run_stage(stage, load_config(joinpath(dir, "later.toml")))
     write(joinpath(dir, "dq.toml"), BASE * "[images.roman]\ndq_flags = [\"DO_NOT_USE\", \"SATURATD\"]\n")
     @test_throws "unknown flag \"SATURATD\"" run_stage(stage, load_config(joinpath(dir, "dq.toml")))
+    # Vega magnitudes with Roman's own AB-Vega offsets, fetched from CRDS beside the ePSF; ST is not published
+    abv = joinpath(dir, "abvegaoffset.asdf")
+    ASDF.save(abv, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("reftype" => "ABVEGAOFFSET"),
+                                                      "data" => OrderedDict("F146" => OrderedDict("abvega_offset" => 1.03271)))))
+    asked = []
+    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, reftypes); Dict("epsf" => epsf, "abvegaoffset" => abv))
+    write(joinpath(dir, "vega.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"run_vega\"") * "[loop]\nmax_iter = 2\n[images.roman]\nmag_system = \"vega\"\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "vega.toml"))))
+    @test code == 0 || (println(text); false)
+    vout = joinpath(dir, "run_vega", "photometry", "image", "r01_wfi02_f146_cal")
+    vcat_, vmeta = read_catalog(joinpath(vout, "catalog.parquet"))
+    @test only(asked) == ["epsf", "abvegaoffset"] && vmeta["mag_system"] == "Vega" && parse(Float64, vmeta["zeropoint"]) ≈ 31.4 - 1.03271
+    @test vmeta["zeropoint_source"] == "the AB-Vega offset of abvegaoffset.asdf, CRDS context roman_0001.pmap"
+    @test all(isapprox(m, 31.4 - 1.03271 - 2.5 * log10(f); atol = 1e-9) for (m, f) in zip(vcat_.mag_F146, vcat_.flux_F146) if f > 0)
+    vrec = TOML.parsefile(joinpath(vout, "record.toml"))
+    @test vrec["crds"]["abvegaoffset"] == "abvegaoffset.asdf" && vrec["options"]["images.roman"]["mag_system"] == "vega"
+    for (v, msg) in (("st", "Roman publishes no conversion to ST magnitudes"), ("vegamag", "mag_system must be \"ab\" or \"vega\""))
+        write(joinpath(dir, "msys.toml"), BASE * "[images.roman]\nmag_system = \"$v\"\n")
+        @test_throws msg CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "msys.toml")))
+    end
+    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> Dict("epsf" => epsf)
     # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
     # is asked (resolving a date or "latest" is CRDSClient's)
     ctx(c) = (write(joinpath(dir, "ctx.toml"), BASE * "[images.roman]\ncrds_context = \"$c\"\n"); CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "ctx.toml"))))

@@ -496,6 +496,19 @@ end
         @test (l2m.flux_unit, l2m.mag_system, l2m.zeropoint) == ("nJy", "AB", 31.4) && l2m.flux_scale ≈ 1 / (l2m.jy_per_unit * 1e9)
         l2u = load_image(pathm; area = nothing)
         @test (l2u.flux_unit, l2u.mag_system, l2u.zeropoint, l2u.flux_scale) == ("DN/s", "instrumental", 0.0, 1.0)
+        # Vega magnitudes, with the observatory's AB-Vega offset from a CRDS abvegaoffset file (as CRDS lays it out:
+        # roman.data, a filter's entry {abvega_offset}, null for the dispersers); ST is not published, so not offered
+        abv = joinpath(dir, "abvegaoffset.asdf")
+        ASDF.save(abv, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("reftype" => "ABVEGAOFFSET"),
+                                                          "data" => OrderedDict("F146" => OrderedDict("abvega_offset" => 1.03271),
+                                                                                "GRISM" => OrderedDict("abvega_offset" => nothing)))))
+        @test CrowdPhot.Roman.abvega_offset(abv, :F146) == 1.03271
+        @test_throws "gives no AB-Vega offset for \"GRISM\"" CrowdPhot.Roman.abvega_offset(abv, "GRISM")
+        l2v = load_image(pathm; area = area_path, mag_system = :vega, abvegaoffset = abv)
+        @test (l2v.flux_unit, l2v.mag_system) == ("nJy", "Vega") && l2v.zeropoint ≈ 31.4 - 1.03271 && l2v.flux_scale == l2m.flux_scale
+        @test_throws "Roman publishes no conversion to ST magnitudes" load_image(pathm; mag_system = :st)
+        @test_throws "mag_system = :vega needs Roman's AB-Vega offsets" load_image(pathm; mag_system = :vega)
+        @test_throws "mag_system = :vega needs calibrated data" load_image(pathm; area = nothing, mag_system = :vega, abvegaoffset = abv)
         @test l2m.name == "l2_meta" && isnan(l2m.epoch) && l2m.observer === nothing      # no end time, no ephemeris
         # the epoch, halfway between start and end (UTC), and Roman's position from the ephemeris, carried to the epoch
         t0, t1 = "2026-09-29T19:58:33.129", "2026-09-29T19:59:42.703"

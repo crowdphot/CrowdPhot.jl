@@ -84,7 +84,7 @@ end
 
 # ---- the loaders' options ----
 
-const ROMAN_LOADER_KEYS = ("dq_flags", "bad_pixels", "ramp_weights", "area", "scale_err", "crds_context")
+const ROMAN_LOADER_KEYS = ("dq_flags", "bad_pixels", "ramp_weights", "area", "scale_err", "crds_context", "mag_system")
 const GENERIC_LOADER_KEYS = ("science", "band_key", "time_key", "start_time_key", "exposure_time_key", "saturate_key", "zeropoint", "bad_pixels",
                              "errors")
 
@@ -115,10 +115,14 @@ function roman_loader_settings(cfg::Config)
     ramp in ("optimal", "uniform") || cli_error("[images.roman].ramp_weights must be \"optimal\" or \"uniform\", not $(repr(ramp))")
     area = setting(t, tn, "area", String; default = "wcs")
     area in ("wcs", "crds") || cli_error("[images.roman].area must be \"wcs\" or \"crds\", not $(repr(area))")
+    # the magnitudes' system: AB, or Vega with the observatory's own offsets (CRDS abvegaoffset); Roman publishes no ST conversion
+    mag_system = setting(t, tn, "mag_system", String; default = "ab")
+    mag_system == "st" && cli_error("[images.roman].mag_system = \"st\": Roman publishes no conversion to ST magnitudes (they need each filter's pivot wavelength), and CrowdPhot converts only with the observatory's own; \"ab\" or \"vega\"")
+    mag_system in ("ab", "vega") || cli_error("[images.roman].mag_system must be \"ab\" or \"vega\", not $(repr(mag_system))")
     requested = setting(t, tn, "crds_context", String; default = "file")
     context = requested == "file" || endswith(requested, ".pmap") ? requested : _resolve_context(requested)
     s = (; dq_flags = dq, bad_pixels = setting(t, tn, "bad_pixels", Bool; default = false), ramp_weights = ramp, area,
-         scale_err = setting(t, tn, "scale_err", Bool; default = true), crds_context = context)
+         scale_err = setting(t, tn, "scale_err", Bool; default = true), crds_context = context, mag_system)
     # recorded as the context resolved, so that a date and the context it names are the same options
     return merge(s, (; crds_context_requested = requested)), Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
 end
@@ -142,14 +146,22 @@ end
 
 The CRDS context of a Roman image's references (`r.crds_context`, the resolved `[images.roman].crds_context`, or the
 file's own, from its metadata `meta`), and the local paths of its references of `reftypes`, by type, with its area map
-when `r.area` is `"crds"`; files not yet in the CRDS cache are downloaded.  With no reference to fetch, CRDS is not
-asked and the context is `nothing`.
+when `r.area` is `"crds"`, and its AB-Vega offsets when `r.mag_system` is `"vega"`; files not yet in the CRDS cache are
+downloaded.  With no reference to fetch, CRDS is not asked and the context is `nothing`.  A context without one of
+them (an older one, from before the abvegaoffset type) is an error naming it.
 """
 function roman_references(r, meta, reftypes)
-    types = r.area == "crds" ? union(reftypes, ["area"]) : collect(reftypes)
+    types = collect(reftypes)
+    r.area == "crds" && union!(types, ["area"])
+    r.mag_system == "vega" && union!(types, ["abvegaoffset"])
     isempty(types) && return nothing, Dict{String, String}()
     context = r.crds_context == "file" ? string(meta["ref_file"]["crds"]["context"]) : r.crds_context
-    return context, CRDS_REFERENCES[](flatten_header(meta; prefix = "ROMAN.META"); context, reftypes = types)
+    try
+        return context, CRDS_REFERENCES[](flatten_header(meta; prefix = "ROMAN.META"); context, reftypes = types)
+    catch err
+        err isa CRDSLookupError || rethrow()
+        cli_error("CRDS context $context: $(sprint(showerror, err)); a later context ([images.roman].crds_context) may have it")
+    end
 end
 
 # A plane of a generic image (`bad_pixels`, `errors.map`): an HDU's number, or a name, which is an HDU of the image's file
@@ -254,7 +266,8 @@ load_generic_image(g, path, r) =
 "The Roman image at `path`, loaded with the options `r` (`roman_loader_settings`) and, with `r.area` `\"crds\"`, the area map of `refs`."
 load_roman_image(r, path, refs) =
     CrowdPhot.load_image(path; loader = :roman, roman = (; dq_flags = Tuple(Symbol.(r.dq_flags)), r.bad_pixels, ramp_weights = Symbol(r.ramp_weights),
-                                                         area = r.area == "crds" ? refs["area"] : :wcs, r.scale_err))
+                                                         area = r.area == "crds" ? refs["area"] : :wcs, r.scale_err, mag_system = Symbol(r.mag_system),
+                                                         abvegaoffset = get(refs, "abvegaoffset", nothing)))
 
 # ---- PSF files (docs/src/cli/images.md, "PSF files") ----
 

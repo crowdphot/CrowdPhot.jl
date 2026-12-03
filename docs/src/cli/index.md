@@ -430,9 +430,18 @@ on the plan's frame (`u`, `v`) and on the sky.
 Each image's loader sets its units, and every record states them in three fields: `flux_unit`, `mag_system`
 and `zeropoint`. Magnitudes are ``m = \mathrm{zeropoint} - 2.5 \log_{10} f``.
 
-- **Roman** (the Roman loader): from the photometric calibration given in the files we derive AB magnitudes and fluxes in nJy 
-  (`flux_unit = "nJy"`, `mag_system = "AB"`, `zeropoint = 31.4`, since
-  ``2.5 \log_{10}(3631 \times 10^9) = 31.4``).
+- **Roman** (the Roman loader): from the photometric calibration given in the files we derive fluxes in nJy
+  (`flux_unit = "nJy"`) and, by default, AB magnitudes (`mag_system = "AB"`, `zeropoint = 31.4`, since
+  ``2.5 \log_{10}(3631 \times 10^9) = 31.4``). With `[images.roman].mag_system = "vega"`, magnitudes are Vega
+  (`mag_system = "Vega"`, `zeropoint` 31.4 less the band's AB-Vega offset), with the offset read from the CRDS
+  `abvegaoffset` reference file, which the catalog names (`zeropoint_source`).
+
+**Magnitude systems.** Fluxes are the physical quantity; magnitudes are a convenience in the system asked for.
+CrowdPhot converts between systems only with an observatory's own published conversion, recorded with the result.
+It chooses no reference spectrum itself, since a "Vega" mag differs by several millimagnitudes depending ln the Vega
+spectrum used (CALSPEC's has had many versions). There are also non-standard "Vega" definitions, like how JWST's "Vega"
+zeropoints are tied to Sirius. A system the observatory publishes no conversion for is not offered: Roman publishes no
+conversion to ST magnitudes, which need each filter's pivot wavelength.
 - **Other data** (the generic FITS loader): fluxes are in the images' own data units, such as counts/s
   (`flux_unit` the file's `BUNIT` if it has one, else `"data"`), and magnitudes are instrumental
   (`mag_system = "instrumental"`), with `zeropoint` from the configuration, 0 by default.

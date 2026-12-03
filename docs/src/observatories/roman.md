@@ -244,6 +244,7 @@ load_area
 load_metadata
 recognizes
 jansky_per_flux_unit
+abvega_offset
 DQ_FLAGS
 dq_mask_value
 parse_dq_mask
