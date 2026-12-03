@@ -121,8 +121,9 @@ end
         sigma = "nothing"
         [photometry.image.fit]
         fit_rad = 5
-        [photometry.image.psf_refine]
+        [photometry.image.psf.refine]
         window = 3
+        band_prior = true
         """)
     cfg = load_config(file)
     o, rec = fitting_options(cfg, "photometry.image"; psf_refine = true)
@@ -131,21 +132,24 @@ end
     @test o.background.bkg_box_size == (30, 30) && o.background.sigma === nothing && o.background.bkg_estimator isa CrowdPhotCLI.CrowdPhot.Background.MMMBackground
     @test o.band_weights == Dict(:F158 => 1.0)
     @test o.psf_refine.window == 3
-    @test sort!(collect(keys(rec))) == ["detection", "fit", "loop", "photometry.image.psf_refine"]
-    @test rec["loop"]["max_iter"] == 20 && !haskey(rec["loop"], "fit") && rec["fit"]["fit_rad"] == 5 && rec["photometry.image.psf_refine"]["window"] == 3
+    @test sort!(collect(keys(rec))) == ["detection", "fit", "loop", "photometry.image.psf.refine"]
+    @test rec["loop"]["max_iter"] == 20 && !haskey(rec["loop"], "fit") && rec["fit"]["fit_rad"] == 5 && rec["photometry.image.psf.refine"]["window"] == 3
+    @test rec["photometry.image.psf.refine"]["band_prior"] == true && o.psf_refine.band_limit === nothing     # the stage applies the cutoff per image
     # the run-wide options alone; without psf_refine the stage's table isn't read
     o2, rec2 = fitting_options(cfg, "")
-    @test o2.fit.fit_rad == 4 && o2.min_growth == JointLoopOptions().min_growth && o2.psf_refine === nothing && !haskey(rec2, "photometry.image.psf_refine")
+    @test o2.fit.fit_rad == 4 && o2.min_growth == JointLoopOptions().min_growth && o2.psf_refine === nothing && !haskey(rec2, "photometry.image.psf.refine")
 
     for (toml, msg) in (("[loop]\nmax_iters = 3\n", "unknown key [loop].max_iters; valid: accept"),
                         ("[photometry.image.fit]\nfit_rad = \"big\"\n", "option [photometry.image.fit].fit_rad: \"big\" is not a Int"),
                         ("[loop]\nfit = {fit_rad = 3}\n", "[loop].fit: set these options in [fit]"),
-                        ("[loop]\npsf_refine = {window = 3}\n", "[loop].psf_refine: set these options in the stage's psf_refine table"),
+                        ("[loop]\npsf_refine = {window = 3}\n", "[loop].psf_refine: set these options in the stage's [<stage>.psf.refine] table"),
+                        ("[photometry.image.psf_refine]\nwindow = 3\n", "[photometry.image.psf_refine] is now [photometry.image.psf.refine]"),
+                        ("[photometry.image.psf.refine]\nband_limit = 0.5\n", "[photometry.image.psf.refine].band_limit: the PSF's cutoff is [photometry.image.psf].band_limit"),
                         ("[detection]\nmethod = \"psf\"\n", "[detection]: method must be :dolphot or :matched_filter"),
                         ("[loop.background]\nbkg_box_size = \"x\"\n", "option [loop].background.bkg_box_size"),
-                        ("[photometry.image.psf_refine]\nwindw = 3\n", "unknown key [photometry.image.psf_refine].windw"),
+                        ("[photometry.image.psf.refine]\nwindw = 3\n", "unknown key [photometry.image.psf.refine].windw"),
                         ("[loop]\naccept = \"typo\"\n", "the fitting options of [photometry.image]: accept must be :nu or :snm"),
-                        ("[photometry.image.psf_refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment, :derivative, :phase_sums or :equal_split"))
+                        ("[photometry.image.psf.refine]\ngauge = \"typo\"\n", "the fitting options of [photometry.image]: psf_refine gauge must be :moment, :derivative, :phase_sums or :equal_split"))
         _, f = scratch_run(BASE * toml)
         @test_throws msg fitting_options(load_config(f), "photometry.image"; psf_refine = true)
     end
@@ -864,7 +868,7 @@ end
     dir = mktempdir()
     stars, epsf = synthetic_roman(dir)
     write(joinpath(dir, "images.txt"), "r01_wfi02_f146_cal.asdf\n")
-    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf_refine]\nreserve_frac = 0.2\n")
+    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf.refine]\nreserve_frac = 0.2\n")
     asked = []
     CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, (; header, context, reftypes)); Dict("epsf" => epsf))
     stage = CrowdPhotCLI.STAGES["photometry image"]
@@ -931,11 +935,13 @@ end
     # finished, then stale when the starting PSF's choice changes
     code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
     @test code == 0 && occursin("1 already finished", text)
-    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf_refine]\nreserve_frac = 0.2\n[photometry.image.psf]\nspectral_type = \"A0V\"\n")
+    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf.refine]\nreserve_frac = 0.2\n[photometry.image.psf]\nspectral_type = \"A0V\"\n")
     @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
-    # the starts not built yet, and a misspelled DQ flag, are errors before any work
-    write(joinpath(dir, "later.toml"), BASE * "[photometry.image.psf]\nmodel = {profile = \"CircularGaussianPSF\", fwhm = 2.0}\n")
-    @test_throws "[photometry.image.psf].model: not supported yet" run_stage(stage, load_config(joinpath(dir, "later.toml")))
+    # the keys that moved, and a misspelled DQ flag, are errors before any work
+    write(joinpath(dir, "later.toml"), BASE * "[photometry.image.psf]\nbootstrap = \"empirical\"\n")
+    @test_throws "the bootstrap is now the table [photometry.image.psf.bootstrap], whose presence turns it on" run_stage(stage, load_config(joinpath(dir, "later.toml")))
+    write(joinpath(dir, "later.toml"), BASE * "[photometry.image.psf]\nnodes = [2, 2]\n")
+    @test_throws "[photometry.image.psf].nodes is now in [photometry.image.psf.bootstrap]" run_stage(stage, load_config(joinpath(dir, "later.toml")))
     write(joinpath(dir, "dq.toml"), BASE * "[images.roman]\ndq_flags = [\"DO_NOT_USE\", \"SATURATD\"]\n")
     @test_throws "unknown flag \"SATURATD\"" run_stage(stage, load_config(joinpath(dir, "dq.toml")))
     # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
@@ -1094,8 +1100,8 @@ end
     FITSIO.FITS(f -> write(f, ones(Int16, 64, 64)), joinpath(dir, "mask_f01_flt.fits"), "w")
     @test_throws "input bad_pixels file $(joinpath(dir, "mask_f01_flt.fits")): changed" run_stage(stage, conf("mask.toml", masked * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"; run = "run_mask"))
     # before any work: a FITS image has no default PSF; its errors' table is required; a missing mask; a source of none
-    @test_throws "image f01_flt is a FITS image, which has no default starting PSF: [photometry.image.psf].file must give one" run_stage(stage, conf("bad.toml", generic))
-    @test_throws "(its band F160W is not in the table)" run_stage(stage, conf("bad.toml", generic * "[photometry.image.psf]\nfile = {F146 = \"psfs/grid.fits\"}\n"; images = both))
+    @test_throws "image f01_flt is a FITS image, which has no default starting PSF: [photometry.image.psf].file or model must give one" run_stage(stage, conf("bad.toml", generic))
+    @test_throws "(its band F160W is not in the file table)" run_stage(stage, conf("bad.toml", generic * "[photometry.image.psf]\nfile = {F146 = \"psfs/grid.fits\"}\n"; images = both))
     noerr = "[images.generic_fits]\nscience = \"SCI\"\n[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"
     @test_throws "[images.generic_fits.errors] is required" run_stage(stage, conf("bad.toml", noerr))
     @test_throws "1 file is not found:\n  image f01_flt: $(joinpath(dir, "nomask.fits")) (bad_pixels)" run_stage(stage, conf("bad.toml",
@@ -1106,6 +1112,69 @@ end
     s, rec = CrowdPhotCLI.generic_loader_settings(conf("bkg.toml", measured * "[loop.background]\nbkg_box_size = 16\n[photometry.image.loop.background]\nbkg_box_size = 32\n"))
     @test s.background.bkg_box_size == (16, 16) && rec["errors"]["background"]["bkg_box_size"] == [16, 16] && rec["errors"]["poisson"] == false
     @test_throws "source must be \"map\", \"measured\" or \"detector\", not \"guess\"" run_stage(stage, conf("bad.toml", replace(generic, "source = \"map\"" => "source = \"guess\"")))
+    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
+end
+
+@testset "photometry image: model, broaden and bootstrap" begin
+    dir = mktempdir()
+    # bright stars, for the bootstrap's PSF stars (S/N above its snr_min, 100)
+    stars, epsf = synthetic_roman(dir; flux = 2.0e5)
+    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> Dict("epsf" => epsf)
+    stage = CrowdPhotCLI.STAGES["photometry image"]
+    function conf(name, extra; run = "run")
+        write(joinpath(dir, "images.txt"), "r01_wfi02_f146_cal.asdf\n")
+        write(joinpath(dir, name), replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"") * "[loop]\nmax_iter = 2\n" * extra)
+        return load_config(joinpath(dir, name))
+    end
+    out(run) = joinpath(dir, run, "photometry", "image", "r01_wfi02_f146_cal")
+    # every star found where it is (an analytic start, not refined, may leave a residual at these bright stars' cores
+    # that is detected as a source of its own)
+    found(cat) = all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
+    # an analytic start, tabulated: the stars found, and psf.fits a grid of one node at the image's center
+    model = "[photometry.image.psf]\nmodel = {profile = \"CircularGaussianPSF\", fwhm = 2.355, oversampling = 2, size = 4}\n"
+    code, text = capture(() -> run_stage(stage, conf("model.toml", model; run = "run_model")))
+    @test code == 0 || (println(text); false)
+    @test occursin("model CircularGaussianPSF (tabulated at oversampling 2 over 4.0 FWHM), 1 node", text)
+    @test found(first(read_catalog(joinpath(out("run_model"), "catalog.parquet"))))
+    g = CrowdPhot.PSF.read_stpsf(joinpath(out("run_model"), "psf.fits"); border = 4)
+    @test g.grid_y == [32.5] && g.grid_x == [32.5]
+    rec = TOML.parsefile(joinpath(out("run_model"), "record.toml"))
+    @test rec["psf_start"] == Dict("kind" => "model", "profile" => "CircularGaussianPSF") && !haskey(rec, "crds")
+    @test rec["options"]["photometry.image.psf"]["model"] == Dict("profile" => "CircularGaussianPSF", "fwhm" => 2.355, "oversampling" => 2, "size" => 4.0)
+    # broaden by band: the image's σ is an input, so a change of its band's σ makes it stale
+    code, text = capture(() -> run_stage(stage, conf("broaden.toml", model * "broaden = {F146 = 0.3}\n"; run = "run_broaden")))
+    @test code == 0 || (println(text); false)
+    @test occursin("broadened by σ = 0.3 x 0.3 px (y x)", text)
+    rb = TOML.parsefile(joinpath(out("run_broaden"), "record.toml"))
+    @test rb["inputs"]["psf broaden"] == "σy 0.3, σx 0.3" && rb["psf_start"]["broaden"] == [0.3, 0.3] && !haskey(rb["options"]["photometry.image.psf"], "broaden")
+    @test_throws "input psf broaden: changed" run_stage(stage, conf("broaden.toml", model * "broaden = {F146 = [0.4, 0.3]}\n"; run = "run_broaden"))
+    # the bootstrap from the model, its PSF stars capped by snr_max; its report in the record
+    boot = model * "[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nsteps = 2\nsnr_max = 1e6\nprior_width = 0.2\n" *
+           "[photometry.image.psf.refine]\nreserve_frac = 0.2\n"
+    code, text = capture(() -> run_stage(stage, conf("boot.toml", boot; run = "run_boot")))
+    @test code == 0 || (println(text); false)
+    @test occursin(r"bootstrap in [0-9.]+ s: \d+ PSF stars", text)
+    @test found(first(read_catalog(joinpath(out("run_boot"), "catalog.parquet"))))
+    rboot = TOML.parsefile(joinpath(out("run_boot"), "record.toml"))
+    @test rboot["bootstrap"]["stars"]["chosen"] >= 2 && rboot["bootstrap"]["oversampling"] == 2 && rboot["bootstrap"]["refine_steps"] >= 1
+    # the bootstrap's constant ePSF, refined in the fit, written at the image's center
+    @test CrowdPhot.PSF.read_stpsf(joinpath(out("run_boot"), "psf.fits"); border = 4).grid_y == [32.5]
+    @test rboot["options"]["photometry.image.psf"]["bootstrap"] == Dict("oversampling" => 2, "size" => 3, "steps" => 2, "snr_max" => 1.0e6, "prior_width" => 0.2)
+    # before any work: the configuration's errors
+    for (extra, msg) in (("[photometry.image.psf]\nmodel = {profile = \"Gauss\", fwhm = 2.0}\n", "[photometry.image.psf.model].profile must be one of"),
+                         ("[photometry.image.psf]\nmodel = {profile = \"CircularMoffatPSF\", fwhm = 2.0}\n", "[photometry.image.psf.model].beta is required"),
+                         ("[photometry.image.psf.bootstrap]\nsize = 3\n", "[photometry.image.psf.bootstrap].oversampling is required"),
+                         ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\ngauge = \"moment\"\n", "[photometry.image.psf.bootstrap].gauge: the bootstrap sets it itself"),
+                         ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\ncheck_constant = true\n", "it needs nodes with more than one node"),
+                         ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nsnr_min = 500\nsnr_max = 200\n", "snr_max must be above snr_min"),
+                         ("[photometry.image.psf]\nbroaden = {F062 = 0.2}\n", "[photometry.image.psf].broaden: no image of the run is in band F062"),
+                         ("[photometry.image.psf]\nband_limit = -1\n", "band_limit must be a cutoff in cycles per native pixel"),
+                         ("[photometry.image.psf]\nband_limit = \"none\"\n[photometry.image.psf.refine]\nband_prior = true\n", "band_limit = \"none\" turns it off"),
+                         ("[photometry.image.psf]\nband_limit = {F158 = 1.0}\n[photometry.image.psf.refine]\nband_prior = true\n", "band_limit gives no cutoff for its band F146"))
+        @test_throws msg run_stage(stage, conf("bad.toml", extra; run = "run_bad"))
+    end
+    # band_limit = "none" turns off Roman's default
+    @test CrowdPhotCLI.psf_start_settings(conf("none.toml", "[photometry.image.psf]\nband_limit = \"none\"\n"))[1].band_limit === nothing
     CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 

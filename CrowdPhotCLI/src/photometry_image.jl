@@ -5,24 +5,50 @@
 # `columns` are not built yet.
 
 const IMAGE_STAGE_KEYS = ("products", "columns", "backend", "precision", "psf", "loop", "fit", "detection", "psf_refine", "astrometry")
-const PSF_START_KEYS = ("file", "format", "spectral_type", "defocus", "ipc", "pixel_integration")
-const PSF_LATER_KEYS = ("model", "broaden", "oversampling", "size", "nodes", "bootstrap", "check_constant")
+const PSF_START_KEYS = ("file", "format", "model", "broaden", "band_limit", "spectral_type", "defocus", "ipc", "pixel_integration",
+                        "bootstrap", "refine")
+# Keys of [photometry.image.psf] that moved, and where to
+const PSF_MOVED = Dict("oversampling" => "the model's table (model = {..., oversampling}) or [photometry.image.psf.bootstrap]",
+                       "size" => "the model's table (model = {..., size}) or [photometry.image.psf.bootstrap]",
+                       "nodes" => "[photometry.image.psf.bootstrap]", "check_constant" => "[photometry.image.psf.bootstrap]")
 # What a path in `[photometry.image.psf].file` may contain, each replaced by the image's own
 const PSF_PLACEHOLDERS = ("name", "band", "detector")
 const IMAGE_CATALOG_VERSION = 1
 # The per-image arrays `products` may name (docs: "Products"), each one of fit_joint_multipass's products
 const IMAGE_PRODUCTS = ("residual", "model", "background", "rms")
+# `model`'s profiles, each CrowdPhot's analytic PSF type of that name, and their shape keys (a FWHM in native px, or each
+# axis's, `theta` in degrees, Moffat's `beta`)
+const MODEL_PROFILES = Dict("CircularGaussianPSF" => ("fwhm",), "GaussianPSF" => ("y_fwhm", "x_fwhm", "theta"),
+                            "CircularMoffatPSF" => ("fwhm", "beta"), "MoffatPSF" => ("y_fwhm", "x_fwhm", "theta", "beta"), "AiryPSF" => ("fwhm",))
+# [photometry.image.psf.bootstrap]: bootstrap_psf's keywords (`size` is its `size_fwhm`) and the builder's refinement's
+# (its `refine_kw`, PSFRefineOptions' keys the bootstrap leaves to the user)
+const BOOTSTRAP_KEYS = ("oversampling", "size", "nodes", "start_fwhm", "band_prior_width", "steps", "step_tol", "smooth", "reserve_frac", "seed",
+                        "snr_min", "snr_max", "iso_ratio", "iso_pad", "k_mad", "locus_window", "cg_iterations", "cg_tol", "redetect", "check_constant")
+const BOOTSTRAP_REFINE_KEYS = ("prior_width", "node_prior_width", "prior_floor", "huber_z", "model_error", "reject_z", "irls", "max_step",
+                               "star_nsigma", "star_max_remove", "max_masked")
+# PSFRefineOptions' keys that the bootstrap sets itself, and why or where instead
+const BOOTSTRAP_OWNED = Dict("gauge" => "the bootstrap chooses it (:equal_split for nodes at an even oversampling, else :phase_sums)",
+                             "window" => "the bootstrap refines the whole stamp, of half-width size x FWHM",
+                             "passes" => "steps sets the bootstrap's refinement steps", "reserve_seed" => "seed draws the reserved stars",
+                             "max_stars" => "the bootstrap uses every PSF star it selects", "star_selection" => "the bootstrap refines from its PSF stars",
+                             "band_limit" => "it is [photometry.image.psf].band_limit")
 
-# `[photometry.image.psf]`: a PSF file, or the Roman CRDS ePSF's choices; the other starts are errors until they are
-# built.  `file` is not among the recorded options: each image's own file is one of its inputs, so that a change of
-# `file` makes stale only the images whose file it changes.
+# `[photometry.image.psf]`: the start (a PSF file, an analytic `model`, or the loader's default: Roman's CRDS ePSF, with
+# its choices), `broaden`, `band_limit`, and `[photometry.image.psf.bootstrap]` (present: build the ePSF from the stars).
+# `file` and `broaden` are not among the recorded options: each image's own file and σ are among its inputs, so that a
+# change makes stale only the images it changes.  `[photometry.image.psf.refine]` is `fitting_options`'.
 function psf_start_settings(cfg::Config)
     tn = "photometry.image.psf"
     t = subtable(cfg, tn)
-    check_keys(t, tn, (PSF_START_KEYS..., PSF_LATER_KEYS...))
+    if t !== nothing
+        for (k, where) in PSF_MOVED
+            haskey(t, k) && cli_error("$(keyname(tn, k)) is now in $where")
+        end
+        haskey(t, "bootstrap") && !(t["bootstrap"] isa AbstractDict) &&
+            cli_error("$(keyname(tn, "bootstrap")) = $(repr(t["bootstrap"])): the bootstrap is now the table [photometry.image.psf.bootstrap], whose presence turns it on")
+    end
+    check_keys(t, tn, PSF_START_KEYS)
     check_conflicts(t, tn, (("file", "model"),))
-    later = t === nothing ? String[] : sort!([k for k in PSF_LATER_KEYS if haskey(t, k)])
-    isempty(later) || cli_error("$(join(keyname.(tn, later), ", ")): not supported yet; this version starts an image from its Roman CRDS ePSF or from a file")
     integration = setting(t, tn, "pixel_integration", String; default = "exact")
     integration in ("exact", "box") || cli_error("[photometry.image.psf].pixel_integration must be \"exact\" or \"box\", not $(repr(integration))")
     file = psf_file_setting(cfg, t, tn)
@@ -36,7 +62,126 @@ function psf_start_settings(cfg::Config)
          ipc = setting(t, tn, "ipc", Bool; default = true), pixel_integration = integration)
     rec = Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
     format === nothing || (rec["format"] = format)
-    return merge(s, (; file, format)), rec
+    model, model_rec = psf_model_setting(t, tn)
+    model === nothing || (rec["model"] = model_rec)
+    band_limit = band_limit_setting(t, tn)
+    band_limit === :default || (rec["band_limit"] = band_limit === nothing ? "none" : band_limit)
+    bootstrap, boot_rec = bootstrap_setting(cfg)
+    bootstrap === nothing || (rec["bootstrap"] = boot_rec)
+    rt = subtable(cfg, "$tn.refine")
+    band_prior = rt !== nothing && setting(rt, "$tn.refine", "band_prior", Bool; default = false)
+    band_prior && band_limit === nothing &&
+        cli_error("[$tn.refine].band_prior = true applies the PSF's cutoff, and [$tn].band_limit = \"none\" turns it off")
+    return merge(s, (; file, format, model, broaden = broaden_setting(t, tn), band_limit, bootstrap, band_prior)), rec
+end
+
+# `model = {profile, ...}`: the profile with its shape (CrowdPhot's analytic PSF types take a FWHM), tabulated as an
+# ePSF at its `oversampling` (default 4) over `size` FWHM (default 4) each side; `nothing` without one.
+function psf_model_setting(t, tn)
+    (t === nothing || !haskey(t, "model")) && return nothing, nothing
+    m, mt = t["model"], "$tn.model"
+    m isa AbstractDict || cli_error("[$tn].model must be a table, {profile = \"CircularMoffatPSF\", fwhm = ..., beta = ...}, not $(repr(m))")
+    profile = setting(m, mt, "profile", String; required = true)
+    haskey(MODEL_PROFILES, profile) || cli_error("[$mt].profile must be one of $(join(repr.(sort!(collect(keys(MODEL_PROFILES)))), ", ")), not $(repr(profile))")
+    shape = MODEL_PROFILES[profile]
+    check_keys(m, mt, ("profile", "oversampling", "size", shape...))
+    vals = Dict{Symbol, Float64}(Symbol(k) => setting(m, mt, k, Float64; required = k != "theta", default = 0.0) for k in shape)
+    oversampling = setting(m, mt, "oversampling", Int; default = 4)
+    size = setting(m, mt, "size", Float64; default = 4.0)
+    oversampling >= 1 || cli_error("[$mt].oversampling must be at least 1, not $oversampling")
+    size > 0 || cli_error("[$mt].size must be positive, not $size")
+    T = getfield(CrowdPhot.PSF, Symbol(profile))
+    psf = try
+        CrowdPhot.PSF.tabulate_epsf(T(; y = 0.0, x = 0.0, flux = 1.0, bkg = 0.0, vals...); oversampling, size_fwhm = size)
+    catch err
+        err isa ArgumentError || rethrow()
+        cli_error("[$mt]: $(err.msg)")
+    end
+    rec = Dict{String, Any}("profile" => profile, "oversampling" => oversampling, "size" => size, (String(k) => v for (k, v) in vals)...)
+    return (; profile, psf, oversampling, size), rec
+end
+
+# `broaden`: σ (native px), [σy, σx], or a table by band of either, as (σy, σx) pairs; `nothing` without it.
+function broaden_setting(t, tn)
+    (t === nothing || !haskey(t, "broaden")) && return nothing
+    k = keyname(tn, "broaden")
+    ok(x) = x isa Real && !(x isa Bool) && isfinite(x) && x >= 0
+    pair(v) = ok(v) ? (Float64(v), Float64(v)) : v isa AbstractVector && length(v) == 2 && all(ok, v) ? (Float64(v[1]), Float64(v[2])) :
+              cli_error("$k: each σ must be a number or a pair [σy, σx] of numbers, at least 0 (native px), not $(repr(v))")
+    v = t["broaden"]
+    return v isa AbstractDict ? Dict{String, NTuple{2, Float64}}(b => pair(x) for (b, x) in v) : pair(v)
+end
+
+# `band_limit`: the PSF's optical cutoff (cycles per native px), a number or a table by band, `"none"` (`nothing`), or
+# `:default` when not given (Roman's from its filter, none for other images).
+function band_limit_setting(t, tn)
+    (t === nothing || !haskey(t, "band_limit")) && return :default
+    v, k = t["band_limit"], keyname(tn, "band_limit")
+    v == "none" && return nothing
+    ok(x) = x isa Real && !(x isa Bool) && isfinite(x) && x > 0
+    ok(v) && return Float64(v)
+    (v isa AbstractDict && all(ok, values(v))) && return Dict{String, Float64}(b => Float64(x) for (b, x) in v)
+    cli_error("$k must be a cutoff in cycles per native pixel (above 0), a table of them by band, or \"none\", not $(repr(v))")
+end
+
+"""
+    bootstrap_setting(cfg) -> (settings, record)
+
+`[photometry.image.psf.bootstrap]`, present to bootstrap the ePSF from the stars: `bootstrap_psf`'s keywords (`size` its
+`size_fwhm`; `oversampling` and `size` required) and the builder's refinement's keys, passed as its `refine_kw`.  Only
+the keys written are passed, so the rest keep `bootstrap_psf`'s defaults (its refinement's are its own, for the builder;
+`check_constant`'s comparison build has others again); the record is the table as written.  `nothing` without the table.
+"""
+function bootstrap_setting(cfg::Config)
+    tn = "photometry.image.psf.bootstrap"
+    t = subtable(cfg, tn)
+    t === nothing && return nothing, nothing
+    for (k, why) in BOOTSTRAP_OWNED
+        haskey(t, k) && cli_error("$(keyname(tn, k)): the bootstrap sets it itself: $why")
+    end
+    check_keys(t, tn, (BOOTSTRAP_KEYS..., BOOTSTRAP_REFINE_KEYS...))
+    kw = Pair{Symbol, Any}[]
+    num(k, T) = (v = setting(t, tn, k, T); v === nothing || push!(kw, Symbol(k) => v); v)
+    os = setting(t, tn, "oversampling", Int; required = true)
+    sz = setting(t, tn, "size", Float64; required = true)
+    os >= 1 || cli_error("[$tn].oversampling must be at least 1, not $os")
+    sz > 0 || cli_error("[$tn].size must be positive (the ePSF's half-width in FWHM), not $sz")
+    push!(kw, :oversampling => os, :size_fwhm => sz)
+    for k in ("start_fwhm", "band_prior_width", "step_tol", "reserve_frac", "snr_min", "snr_max", "iso_ratio", "iso_pad", "k_mad", "cg_tol")
+        num(k, Float64)
+    end
+    for k in ("steps", "seed", "locus_window", "cg_iterations")
+        num(k, Int)
+    end
+    for k in ("redetect", "check_constant")
+        num(k, Bool)
+    end
+    if haskey(t, "smooth")
+        v = t["smooth"]
+        (v isa Bool || v == "auto") || cli_error("[$tn].smooth must be \"auto\", true or false, not $(repr(v))")
+        push!(kw, :smooth => v isa Bool ? v : :auto)
+    end
+    nodes = nothing
+    if haskey(t, "nodes")
+        v = t["nodes"]
+        (v isa AbstractVector && length(v) == 2 && all(x -> x isa Integer && !(x isa Bool) && x >= 1, v)) ||
+            cli_error("[$tn].nodes must be [ny, nx], two whole numbers of at least 1, not $(repr(v))")
+        nodes = (Int(v[1]), Int(v[2]))
+        push!(kw, :nodes => nodes)
+    end
+    d = Dict{Symbol, Any}(kw)
+    rf = get(d, :reserve_frac, 0.0)
+    0 <= rf < 1 || cli_error("[$tn].reserve_frac must be in [0, 1), not $rf")
+    get(d, :snr_max, Inf) > get(d, :snr_min, 100.0) || cli_error("[$tn].snr_max must be above snr_min")
+    if get(d, :check_constant, false)
+        (nodes !== nothing && prod(nodes) > 1) || cli_error("[$tn].check_constant compares a build with nodes against a constant one: it needs nodes with more than one node")
+        rf > 0 || cli_error("[$tn].check_constant scores the builds on the reserved stars: it needs reserve_frac > 0")
+    end
+    # the builder's refinement: the keys written, checked as PSFRefineOptions reads them
+    rk = [k for k in BOOTSTRAP_REFINE_KEYS if haskey(t, k)]
+    ro = _read_options(PSFRefineOptions, Dict{String, Any}(k => t[k] for k in rk), tn)
+    refine_kw = NamedTuple(Symbol(k) => getproperty(ro, Symbol(k)) for k in rk)
+    return (; kw = NamedTuple(kw), refine_kw), Dict{String, Any}(k => v for (k, v) in t)
 end
 
 # `[photometry.image.psf].file`: a path, or a table of paths by band, each resolved against the configuration's folder,
@@ -59,7 +204,7 @@ end
     image_stage_settings(cfg) -> (settings, options)
 
 The `photometry image` stage's settings: the run's images and loader, the options of the loaders it may use, the
-starting PSF, the fitting options with `[photometry.image.psf_refine]`, and with a reference the astrometric fit's
+starting PSF, the fitting options with `[photometry.image.psf.refine]`, and with a reference the astrometric fit's
 (`astrometry_settings`).  Its recorded options are the fitting options' tables, those of the loaders it may use
 (`images.roman`, `images.generic_fits`), `photometry.image.psf`, and the astrometry's, defaults included.
 """
@@ -116,8 +261,11 @@ generic image's always.
 function resolve_images!(s)
     out = s.resolved
     isempty(out) || return out
-    f, g = s.psf.file, s.generic
-    roman_meta = f isa AbstractDict || (f isa String && occursin(r"\{(band|detector)\}", f))
+    p, g = s.psf, s.generic
+    f = p.file
+    # a Roman image's metadata is read only for its band or detector: a path or a table by band that needs them
+    roman_meta = f isa AbstractDict || (f isa String && occursin(r"\{(band|detector)\}", f)) || p.broaden isa AbstractDict || p.band_limit isa AbstractDict ||
+                 p.band_prior
     bands, absent, formats = Set{String}(), String[], Dict{String, String}()
     for im in s.images
         isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
@@ -138,9 +286,12 @@ function resolve_images!(s)
         end
         md === nothing || md.band === nothing || push!(bands, md.band)
         q = f isa AbstractDict ? get(f, md.band, nothing) : f
-        generic && q === nothing &&
-            cli_error("image $(im.name) is a FITS image, which has no default starting PSF: [photometry.image.psf].file must give one" *
-                      (f isa AbstractDict ? " (its band $(md.band) is not in the table)" : ""))
+        generic && q === nothing && p.model === nothing &&
+            cli_error("image $(im.name) is a FITS image, which has no default starting PSF: [photometry.image.psf].file or model must give one" *
+                      (f isa AbstractDict ? " (its band $(md.band) is not in the file table)" : ""))
+        # band_prior needs a cutoff for the image's band (checked here when its band is known)
+        md !== nothing && p.band_prior && something(try band_cutoff(p.band_limit, md.band, !generic) catch err; err isa ArgumentError ? nothing : rethrow() end, missing) === missing &&
+            cli_error("image $(im.name): [photometry.image.psf.refine].band_prior = true, and [photometry.image.psf].band_limit gives no cutoff for its band $(md.band)")
         psf, files = nothing, Pair{String, String}[]
         if q !== nothing
             path = fill_psf_path(q, im, md)
@@ -151,7 +302,9 @@ function resolve_images!(s)
                 push!(absent, "image $(im.name): $path (its PSF)")
             end
         end
-        r = (; loader, psf, files)
+        b = p.broaden
+        σ = b === nothing ? (0.0, 0.0) : b isa AbstractDict ? get(b, md.band, (0.0, 0.0)) : b
+        r = (; loader, psf, files, broaden = σ)
         if generic
             bp = image_plane(g.bad_pixels, im, md)
             em = g.errors.source === :map ? image_plane(g.errors.map, im, md) : nothing
@@ -164,13 +317,19 @@ function resolve_images!(s)
         end
         out[im.name] = r
     end
-    if f isa AbstractDict
-        extra = sort!(collect(setdiff(keys(f), bands)))
-        isempty(extra) || cli_error("[photometry.image.psf].file: no image of the run is in band $(join(extra, ", ")) (the run's bands: $(join(sort!(collect(bands)), ", ")))")
+    for (k, v) in (("file", f), ("broaden", p.broaden), ("band_limit", p.band_limit))
+        v isa AbstractDict || continue
+        extra = sort!(collect(setdiff(keys(v), bands)))
+        isempty(extra) || cli_error("[photometry.image.psf].$k: no image of the run is in band $(join(extra, ", ")) (the run's bands: $(join(sort!(collect(bands)), ", ")))")
     end
     isempty(absent) || cli_error("$(length(absent)) file$(length(absent) > 1 ? "s are" : " is") not found:\n  " * join(absent, "\n  "))
     return out
 end
+
+# The PSF's cutoff (cycles per native px) for an image of band `band`: the configuration's `band_limit` (a number, or a
+# table by band whose missing bands go without), `nothing` for "none", and by default Roman's from its filter (`roman`)
+# or none.
+band_cutoff(bl, band, roman) = bl === :default ? (roman ? CrowdPhot.Roman.band_limit(band) : nothing) : bl isa AbstractDict ? get(bl, band, nothing) : bl
 
 # The reference catalog is checked here, before any work: every image needs it (`check` lists no units, so it does not
 # ask for `query` to have run).
@@ -186,11 +345,36 @@ end
 # fixed by the file (its own context) or by the context the options name.
 function image_stage_inputs(ctx, u)
     inputs = image_inputs(Dict(u.name => image_hash(ctx.run_dir, ctx.settings.images[u.index])))
-    for (label, path) in resolve_images!(ctx.settings)[u.name].files
+    r = resolve_images!(ctx.settings)[u.name]
+    for (label, path) in r.files
         inputs["$label file $path"] = file_hash(path)
     end
+    # the image's σ of broaden, as a value: changing broaden makes stale only the images whose σ it changes
+    r.broaden == (0.0, 0.0) || (inputs["psf broaden"] = "σy $(r.broaden[1]), σx $(r.broaden[2])")
     a = ctx.settings.astrometry
     return a === nothing ? inputs : merge(inputs, reference_input(a))
+end
+
+# The number of an ePSF's nodes: one for a PSF the same everywhere.
+n_nodes(psf) = psf isa CrowdPhot.PSF.GriddedPSFModel ? length(psf.psfs) : 1
+
+# `x` (a keyword-constructed struct, as the options are) with the fields `kw` changed.
+with_fields(x::T; kw...) where {T} = T(; (f => getfield(x, f) for f in fieldnames(T))..., kw...)
+
+# The bootstrap's report as the image's record holds it: its star counts after each cut, the build, the smoothing, the
+# refinement's steps, the PSF stars' χ²/dof, and the ePSF's extent; `band_limit` the cutoff it used.
+function bootstrap_record(rp, band_limit)
+    st = rp.stars; rf = only(rp.refine)
+    out = Dict{String, Any}("stars" => Dict{String, Any}(string(k) => st[k] for k in (:catalog, :snr, :cutout, :isolated, :sharpness, :chisq,
+                                                                                         :compactness, :chosen, :build, :reserve, :per_phase)),
+                            "smooth" => rp.smooth.used, "refine_steps" => length(rf.steps), "refine_converged" => rf.steps_converged,
+                            "chi2_fit" => rp.chi2_fit, "chi2_reserve" => rp.chi2_reserve, "half_width" => rp.R, "oversampling" => rp.oversampling,
+                            "fwhm_start" => rp.fwhm)
+    band_limit === nothing || (out["band_limit"] = band_limit)
+    # the reserved stars' χ²/dof under the median reference, the build, and with check_constant a constant build
+    h = rp.heldout
+    h === nothing || (out["heldout"] = Dict{String, Any}(string(k) => v for (k, v) in pairs(h) if v !== nothing))
+    return out
 end
 
 _mags(f, zeropoint) = [x > 0 ? zeropoint - 2.5 * log10(x) : NaN for x in f]
@@ -267,28 +451,59 @@ function image_stage_run(ctx, u, dir)
     loader, pf, r, p = rs.loader, rs.psf, s.roman, s.psf
     roman = loader == "roman"
     @info "photometry image $(im.name) ($(u.index) of $(length(s.images)))"
+    model = p.model
     t_load = @elapsed begin
         if roman
             md = get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name)
-            p.file === nothing || pf !== nothing || @info "  band $(md.band) is not in [photometry.image.psf].file: starting from its CRDS ePSF"
-            context, refs = roman_references(r, md.meta, pf === nothing ? ["epsf"] : String[])
-            path, format = pf === nothing ? (refs["epsf"], "roman") : (pf.path, pf.format)
+            model === nothing && p.file !== nothing && pf === nothing && @info "  band $(md.band) is not in [photometry.image.psf].file: starting from its CRDS ePSF"
+            context, refs = roman_references(r, md.meta, model === nothing && pf === nothing ? ["epsf"] : String[])
             img = load_roman_image(r, im.path, refs)
         else
-            # a generic image always has its PSF file (`resolve_images!`)
-            context, refs, path, format = nothing, Dict{String, String}(), pf.path, pf.format
+            context, refs = nothing, Dict{String, String}()
             img = load_generic_image(s.generic, im.path, rs)
         end
-        # an STPSF grid's detector pixels include Roman's reference border
-        psf = read_psf_file(path, format, p; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0)
+        # the start: the model, the PSF file, or the CRDS ePSF (a generic image has one of the first two: resolve_images!)
+        if model !== nothing
+            path, format, psf = "", "model", model.psf
+            what = "model $(model.profile) (tabulated at oversampling $(model.oversampling) over $(model.size) FWHM)"
+        else
+            path, format = pf === nothing ? (refs["epsf"], "roman") : (pf.path, pf.format)
+            # an STPSF grid's detector pixels include Roman's reference border
+            psf = read_psf_file(path, format, p; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0)
+            what = pf === nothing ? "ePSF $(basename(path)) (CRDS context $context)" : "PSF $(basename(path)) ($format)"
+        end
+        σ = rs.broaden
+        σ == (0.0, 0.0) || (psf = CrowdPhot.PSF.broaden(psf, σ))
     end
     detector = get(img, :detector, nothing)
     ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
     frame = CrowdPhot.Joint.TanGrid([ji])
     dev = device!(ctx)
     o = s.options
-    @info "  loaded in $(round(t_load; digits = 1)) s: $(img.band), $(size(img.data, 1)) x $(size(img.data, 2)) px; " *
-          (pf === nothing ? "ePSF $(basename(path)) (CRDS context $context)" : "PSF $(basename(path)) ($format)") * ", $(length(psf.psfs)) nodes"
+    @info "  loaded in $(round(t_load; digits = 1)) s: $(img.band), $(size(img.data, 1)) x $(size(img.data, 2)) px; $what, $(n_nodes(psf)) " *
+          "node$(n_nodes(psf) > 1 ? "s" : "")" * (σ == (0.0, 0.0) ? "" : ", broadened by σ = $(σ[1]) x $(σ[2]) px (y x)")
+    # the PSF's cutoff, only where it is used (the bootstrap, or the fit's refinement with band_prior)
+    bl = p.bootstrap !== nothing || p.band_prior ? band_cutoff(p.band_limit, img.band, roman) : nothing
+    boot = nothing
+    if p.bootstrap !== nothing
+        t_boot = @elapsed (B = CrowdPhot.Joint.bootstrap_psf([ji], frame; p.bootstrap.kw..., band_limit = bl, refine_kw = p.bootstrap.refine_kw,
+                                                             options = o, backend = dev.backend, T = precision_type(ctx)))
+        boot = bootstrap_record(B.report, bl)
+        st = B.report.stars
+        @info "  bootstrap in $(round(t_boot; digits = 1)) s: $(st.chosen) PSF stars (of $(st.catalog) sources: S/N $(st.snr), cutout $(st.cutout), " *
+              "isolated $(st.isolated), on the locus $(st.chosen)), $(st.build) built from, $(st.reserve) reserved, " *
+              "$(round(st.per_phase; digits = 1)) per sub-pixel phase; $(boot["refine_steps"]) refinement steps; χ²/dof of the PSF stars " *
+              "$(round(boot["chi2_fit"]; sigdigits = 3)), reserved $(round(boot["chi2_reserve"]; sigdigits = 3)); its ePSF $(2B.report.R + 1) px across " *
+              "at oversampling $(B.report.oversampling)$(bl === nothing ? "" : ", band limit $(round(bl; sigdigits = 3)) cycles/px")" *
+              (haskey(boot, "heldout") ? "; held-out χ²/dof: " * join(("$k $(round(v; sigdigits = 3))" for (k, v) in sort!(collect(boot["heldout"]))), ", ") : "")
+        psf = B.psf
+        ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
+    end
+    # the fit's refinement with the band prior, the image's cutoff (asked for by [photometry.image.psf.refine].band_prior)
+    if p.band_prior && o.psf_refine !== nothing
+        bl === nothing && cli_error("image $(im.name): [photometry.image.psf.refine].band_prior = true, and there is no band_limit for its band $(img.band)")
+        o = with_fields(o; psf_refine = with_fields(o.psf_refine; band_limit = Float64(bl)))
+    end
     R = CrowdPhot.Joint.fit_joint_multipass([ji], frame; backend = dev.backend, T = precision_type(ctx), options = o, show_trace = true,
                                             products = Tuple(Symbol.(s.products)))
     origin = img.pixel_origin
@@ -338,15 +553,23 @@ function image_stage_run(ctx, u, dir)
         end
     end
     card(k) = string(something(get(img.meta, k, nothing), ""))
-    write_stpsf(joinpath(dir, "psf.fits"), refined ? only(R.psfs) : psf; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0,
-                window = refined ? something(o.psf_refine.window, o.fit.fit_rad) : 0, instrument = roman ? "WFI" : card("INSTRUME"),
-                detector = something(detector, roman ? "" : card("DETECTOR")), filter = img.band)
+    final = refined ? only(R.psfs) : psf
+    # refinement makes a constant start (an ImagePSF) a grid of one node at (0, 0): written, as the start, at the center
+    psf isa CrowdPhot.PSF.ImagePSF && final isa CrowdPhot.PSF.GriddedPSFModel && length(final.psfs) == 1 && (final = only(final.psfs))
+    kw = (; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0, window = refined ? something(o.psf_refine.window, o.fit.fit_rad) : 0,
+          instrument = roman ? "WFI" : card("INSTRUME"), detector = something(detector, roman ? "" : card("DETECTOR")), filter = img.band)
+    # a PSF the same everywhere (a model's, or a bootstrap's without nodes) is a grid of one node at the image's center
+    final isa CrowdPhot.PSF.ImagePSF ? write_stpsf(joinpath(dir, "psf.fits"), final; position = ((size(img.data, 1) + 1) / 2, (size(img.data, 2) + 1) / 2), kw...) :
+                                      write_stpsf(joinpath(dir, "psf.fits"), final; kw...)
     @info "  wrote $(length(R.catalog)) sources in $(round(time() - t_write; digits = 1)) s"
     # the CRDS references, when any was used
     crds = context === nothing ? nothing : Dict{String, Any}("context" => context, "context_requested" => r.crds_context_requested,
                                                              (k => basename(refs[k]) for k in ("epsf", "area") if haskey(refs, k))...)
-    start = Dict{String, Any}("kind" => pf === nothing ? "crds" : "file", "file" => pf === nothing ? basename(path) : path)
-    pf === nothing || (start["format"] = format)
+    start = model !== nothing ? Dict{String, Any}("kind" => "model", "profile" => model.profile) :
+            Dict{String, Any}("kind" => pf === nothing ? "crds" : "file", "file" => pf === nothing ? basename(path) : path)
+    pf === nothing || model !== nothing || (start["format"] = format)
+    σ == (0.0, 0.0) || (start["broaden"] = [σ...])
+    bl === nothing || (start["band_limit"] = bl)
     format == "roman" && merge!(start, Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
                                                                   "pixel_integration" => p.pixel_integration))
     return Dict{String, Any}(
@@ -354,6 +577,7 @@ function image_stage_run(ctx, u, dir)
                                      "epoch" => img.epoch, "pixel_origin" => origin, "size" => [size(img.data)...], "flux_unit" => img.flux_unit,
                                      "mag_system" => img.mag_system, "zeropoint" => img.zeropoint, "jy_per_unit" => something(get(img, :jy_per_unit, nothing), NaN)),
         "psf_start" => start,
+        (boot === nothing ? () : ("bootstrap" => boot,))...,
         (crds === nothing ? () : ("crds" => crds,))...,
         "fit" => Dict{String, Any}("converged" => R.converged, "sources" => length(R.catalog), "passes" => length(R.history),
                                    "seconds_setup" => R.t_setup, "seconds_final" => R.t_final),

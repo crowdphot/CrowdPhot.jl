@@ -70,7 +70,7 @@ structure around stars is what the PSF still misses; its noise is in the figure'
   (`[photometry.image.loop]`, for example).
 - `[photometry.image]`: the per-image arrays written beside each catalog, the residual and the model, which
   `01_photometry_image_residuals.py` shows.
-- `[photometry.image.psf_refine]`: each image's ePSF is refined during its fit, from the stars in an S/N range, with
+- `[photometry.image.psf.refine]`: each image's ePSF is refined during its fit, from the stars in an S/N range, with
   15% of them held out to check the refined ePSF on.
 
 After an edit, `crowdphot check config.toml` lists every option that differs from the defaults, and a stage already

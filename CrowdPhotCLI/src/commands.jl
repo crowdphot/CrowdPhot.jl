@@ -46,7 +46,7 @@ function check(path::AbstractString; io::IO = stdout)
         d = copy(defaults)
         # PSF refinement on: compared with its own defaults
         for (k, v) in record
-            endswith(k, ".psf_refine") && v isa AbstractDict && (d[k] = options_table(PSFRefineOptions()))
+            endswith(k, ".psf.refine") && v isa AbstractDict && (d[k] = merge(options_table(PSFRefineOptions()), Dict{String, Any}("band_prior" => false)))
         end
         ch = option_changes(d, as_recorded(record))
         println(io, "  fitting options: ", isempty(ch) ? "the defaults" : "the defaults but\n    " * join(ch, "\n    "))

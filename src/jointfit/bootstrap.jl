@@ -43,20 +43,21 @@ function _locus_keep(v, mag, idx; side::Symbol, w::Integer, k::Real)
 end
 
 """
-    psf_star_candidates(catalog, images, maps, band; R, Rp, snr_min = 100, iso_ratio = 30, iso_pad = 1.5, k_mad = 3,
-                        locus_window = 25) -> (; chosen, entries, counts)
+    psf_star_candidates(catalog, images, maps, band; R, Rp, snr_min = 100, snr_max = Inf, iso_ratio = 30, iso_pad = 1.5,
+                        k_mad = 3, locus_window = 25) -> (; chosen, entries, counts)
 
 Selects the bootstrap's PSF stars from a run's `catalog` (its sources in `band`). This function is internal and its cuts may change.
-A candidate must have S/N above `snr_min`; at least one image in which its cutout of half-width `Rp` (the padded reference's, the exact
+A candidate must have S/N above `snr_min` and at most `snr_max`; at least one image in which its cutout of half-width `Rp` (the padded reference's, the exact
 `floor`/`ceil` bounds `fit_psf` extracts) lies inside the image and every pixel within `R` is valid (finite data,
-finite positive weight); and no source within `R + iso_pad` native px brighter than `1 / iso_ratio` of it.  Then the
+finite positive weight); and no source within `R + iso_pad` native px brighter than `1 / iso_ratio` of it (any
+source, those above `snr_max` included).  Then the
 stellar-locus cuts are applied (`_locus_keep`, `k_mad` scales, `locus_window` nearest in magnitude): sharpness (low side),
 `log10(chisq)` (high side; the catalog's reduced χ², with `npix > 0`), and `compactness_core` (low side).  Positions are each image's own
 array pixels (`maps[e]` gives the parent image's, less the image's `origin`).  `entries` lists each chosen star's
 usable (image, y, x); `counts` the sources left after each cut and the stars each locus cut could not judge.
 """
-function psf_star_candidates(catalog, images, maps, band::Symbol; R::Integer, Rp::Integer, snr_min::Real = 100, iso_ratio::Real = 30,
-        iso_pad::Real = 1.5, k_mad::Real = 3, locus_window::Integer = 25)
+function psf_star_candidates(catalog, images, maps, band::Symbol; R::Integer, Rp::Integer, snr_min::Real = 100, snr_max::Real = Inf,
+        iso_ratio::Real = 30, iso_pad::Real = 1.5, k_mad::Real = 3, locus_window::Integer = 25)
     col(k) = Float64.(getproperty(catalog, k)); pb(k) = col(Symbol(k, :_, band))
     u = col(:u); v = col(:v); N = length(u)
     flux = pb(:flux); snr = flux ./ pb(:flux_err)
@@ -65,7 +66,7 @@ function psf_star_candidates(catalog, images, maps, band::Symbol; R::Integer, Rp
     sharp = col(:sharpness); compact = col(:compactness_core)
     # each source's usable cutouts: (image, y, x) in the image's array pixels
     usable = [Tuple{Int, Float64, Float64}[] for _ in 1:N]; scale = fill(NaN, N)        # native px per frame px
-    bright = [s for s in 1:N if snr[s] > snr_min]
+    bright = [s for s in 1:N if snr_min < snr[s] <= snr_max]
     for (e, im) in enumerate(images)
         # a summed-area table of the image's invalid pixels: a box is usable when it holds none (four lookups, not
         # the box's (2R + 1)² pixels for each of the bright sources)
@@ -81,7 +82,7 @@ function psf_star_candidates(catalog, images, maps, band::Symbol; R::Integer, Rp
             push!(usable[s], (e, y, x)); isnan(scale[s]) && (scale[s] = sqrt(abs(Jm[1, 1] * Jm[2, 2] - Jm[1, 2] * Jm[2, 1])))
         end
     end
-    n_snr = count(>(snr_min), snr)
+    n_snr = length(bright)
     cand = [s for s in 1:N if !isempty(usable[s])]; n_cutout = length(cand)
     # isolation on the frame (catalog positions): no source within R + iso_pad native px brighter than 1/iso_ratio of it
     ix = Dict{NTuple{2, Int}, Vector{Int}}(); cell = (R + iso_pad + 1) / minimum(filter(isfinite, [scale; 1.0]))
@@ -237,7 +238,7 @@ _start_fwhm(p) = throw(ArgumentError("bootstrap_psf cannot measure the FWHM of a
 """
     bootstrap_psf(images, frame; size_fwhm, oversampling, options = JointLoopOptions(), start_fwhm = nothing,
                   band_limit = nothing, band_prior_width = 1e-4, steps = 15, step_tol = 1e-3, smooth = :auto, reserve_frac = 0.0, seed = 1,
-                  snr_min = 100, iso_ratio = 30, iso_pad = 1.5, k_mad = 3, locus_window = 25, cg_iterations = 1000, cg_tol = 1e-4,
+                  snr_min = 100, snr_max = Inf, iso_ratio = 30, iso_pad = 1.5, k_mad = 3, locus_window = 25, cg_iterations = 1000, cg_tol = 1e-4,
                   redetect = true, nodes = nothing, check_constant = false, refine_kw = (;), backend, T) -> (; psf, report)
 
 Build an ePSF from the stars of `images` (`JointImage`s of one band and one detector, whose PSF in their own pixels
@@ -250,7 +251,8 @@ seeing-limited one).
 
 The procedure:
 1. A detection pass of [`fit_joint_multipass`](@ref) with `options` (one pass, no refinement).
-2. The PSF stars are selected with S/N above `snr_min`, a cutout of the stamp's size inside an image with every pixel within `R` usable,
+2. The PSF stars are selected with S/N above `snr_min` and at most `snr_max` (to leave out stars bright enough to be
+   saturated or nonlinear, say; brighter stars still count as neighbors in the isolation cut), a cutout of the stamp's size inside an image with every pixel within `R` usable,
    no source within `R + iso_pad` px brighter than `1/iso_ratio` of the star, and on the stellar locus in sharpness,
    `chisq` (the reduced χ²) and `compactness_core` (`k_mad` robust sigma of the running median of the `locus_window` stars nearest
    in magnitude).
@@ -338,7 +340,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
         options::JointLoopOptions = JointLoopOptions(), start_fwhm::Union{Nothing, Real} = nothing,
         band_limit::Union{Nothing, Real} = nothing, band_prior_width::Real = 1e-4,
         steps::Integer = 15, step_tol::Union{Nothing, Real} = 1e-3, smooth::Union{Symbol, Bool} = :auto, reserve_frac::Real = 0.0,
-        seed::Integer = 1, snr_min::Real = 100, iso_ratio::Real = 30, iso_pad::Real = 1.5, k_mad::Real = 3, locus_window::Integer = 25,
+        seed::Integer = 1, snr_min::Real = 100, snr_max::Real = Inf, iso_ratio::Real = 30, iso_pad::Real = 1.5, k_mad::Real = 3, locus_window::Integer = 25,
         cg_iterations::Integer = 1000, cg_tol::Real = 1e-4, redetect::Bool = true, nodes::Union{Nothing, NTuple{2, Integer}} = nothing,
         check_constant::Bool = false, refine_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
     isempty(images) && throw(ArgumentError("bootstrap_psf needs at least one image"))
@@ -351,6 +353,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     oversampling >= 1 || throw(ArgumentError("oversampling must be >= 1, got $oversampling"))
     0 <= reserve_frac < 1 || throw(ArgumentError("reserve_frac must be in [0, 1), got $reserve_frac"))
     smooth isa Bool || smooth === :auto || throw(ArgumentError("smooth must be :auto, true or false, got $(repr(smooth))"))
+    snr_max > snr_min || throw(ArgumentError("snr_max must be above snr_min, got snr_min = $snr_min and snr_max = $snr_max"))
     start = images[1].psf
     nodes === nothing && start isa GriddedPSFModel && length(start.psfs) > 1 &&
         @warn "bootstrap_psf builds one constant ePSF: the start's $(length(start.psfs)) nodes (its spatial variation) are not kept"
@@ -365,7 +368,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     # 2-3. the PSF stars, the reserve and the median reference from a detection pass `Rd` (its catalog, maps and background)
     function choose(Rd, pass)
         sub = [Float64.(im.data) .- Float64.(bg) for (im, bg) in zip(images, Rd.products.background)]
-        sel = psf_star_candidates(Rd.catalog, images, Rd.maps, band; R, Rp, snr_min, iso_ratio, iso_pad, k_mad, locus_window)
+        sel = psf_star_candidates(Rd.catalog, images, Rd.maps, band; R, Rp, snr_min, snr_max, iso_ratio, iso_pad, k_mad, locus_window)
         nch = length(sel.chosen)
         if nch < 2
             c = sel.counts; steps_ = [(:snr, c.catalog - c.snr), (:cutout, c.snr - c.cutout), (:isolation, c.cutout - c.isolated),

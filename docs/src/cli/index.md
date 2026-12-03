@@ -189,7 +189,7 @@ whose value is itself a table, such as `band_weights` or an estimator given with
 estimators are never mixed.
 
 A table exists at the top level only when more than one stage uses it. For example, PSF refinement is configured in
-`photometry image` alone (`[photometry.image.psf_refine]`): `photometry joint` fits with the ePSFs that stage
+`photometry image` alone (`[photometry.image.psf.refine]`): `photometry joint` fits with the ePSFs that stage
 refined but does not refine further.
 
 ### [Backend and precision](@id cli_backend)
