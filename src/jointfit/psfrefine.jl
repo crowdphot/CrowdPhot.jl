@@ -14,9 +14,9 @@
 #
 # Stamp space.  For integer oversampling s, a star anchored at pixel (ay, ax) reads, for its stamp
 # pixel (ay + di, ax + dj), the node rows s di + L0y - 2 + a (a = 1:4, Catmull-Rom) and columns
-# s dj + L0x - 2 + b, where L0 = floor(s (anchor - position) + origin) and the stencil weights
-# depend only on the star's sub-pixel phase.  Stars sharing (L0y, L0x), the stamp half-width and
-# the bilinear node cell (a batch) share that index map; per star only the 64 coefficients
+# s dj + L0x - 2 + b, clamped to the table as the renderer clamps, where L0 = floor(s (anchor - position) + origin)
+# and the stencil weights depend only on the star's sub-pixel phase.  Stars sharing (L0y, L0x), whether each phase is
+# zero (rf_inb), the stamp half-width and the bilinear node cell (a batch) share that index map; per star only the 64 coefficients
 # A = f w_m cv_a cu_b (flux, corner weight, stencil weights) differ.  The PSF part of J is, per
 # batch, A against the batch's gathered samples (forward) and an outer-product accumulation of A
 # against the stars' stamp residuals (adjoint), then fixed gathers.  No kernel needs atomics: the
@@ -34,8 +34,8 @@ images' PSFs must be `ImagePSF`s or `GriddedPSFModel`s of them; the run's result
 refined PSFs (`psfs`).  Not supported by `fit_joint_tiled`.
 
 - `passes = 1:typemax(Int)`
-- `window = nothing`: half-width (native px) of the refinement box, by default the fit's `fit_rad`.  The PSF tables
-  must reach 2 samples beyond it (the renderer's cubic stencil), else setup throws.
+- `window = nothing`: half-width (native px) of the refinement box, by default the fit's `fit_rad`.  The refined
+  samples are those within it and the 2 the renderer's cubic stencil reaches beyond it, as far as the PSF's table goes.
   Each star contributes its pixels within `min(window, model radius)`.  A window beyond `fit_rad` is logged
   as a warning: its samples outside the fit stamp are constrained only by this step and its prior,
   which can lead to the fit and the PSF refinement diverging when running many passes
@@ -199,14 +199,15 @@ function _refine_group_setup(sc, g, imgs, band, nodes, window, o::PSFRefineOptio
     sx, sy = n1.oversampling
     all(n -> n.oversampling == n1.oversampling && n.origin == n1.origin && size(n.data) == size(n1.data), g.psfs) ||
         throw(ArgumentError("psf_refine needs every node of a PSF to share its origin, oversampling and size"))
-    hw = max(sx, sy) * window + 2
     oyf, oxf = Float64(n1.origin.y), Float64(n1.origin.x)
-    r0 = round(Int, oyf) - hw; c0 = round(Int, oxf) - hw; nw = 2hw + 1
-    nd1, nd2 = size(n1.data)
-    # the window and the 2-sample reach of the renderer's cubic stencil inside the table: the renderer clamps stencil
-    # indices to the table, so a clamped index that landed on a refined sample would make J x disagree with the render
-    (r0 >= 3 && c0 >= 3 && r0 + nw + 1 <= nd1 && c0 + nw + 1 <= nd2) ||
-        throw(ArgumentError("psf_refine window ($window px) and its 2-sample interpolation margin exceed the PSF's $(nd1)x$(nd2) node data"))
+    nd1, nd2 = size(n1.data); oy, ox = round(Int, oyf), round(Int, oxf)
+    # the window and the 2-sample reach of the renderer's cubic stencil, as far as the table goes (the operator clamps
+    # stencil indices to the table as the renderer does, so the edge samples are fitted too)
+    hw = min(max(sx, sy) * window + 2, oy - 1, nd1 - oy, ox - 1, nd2 - ox)
+    hw >= 0 || throw(ArgumentError("psf_refine needs the PSF's origin ($oyf, $oxf) within its $(nd1)x$(nd2) node data"))
+    r0 = oy - hw; c0 = ox - hw; nw = 2hw + 1
+    # every phase sub-lattice needs a sample in the window (the gauge's basis)
+    nw >= max(sx, sy) || throw(ArgumentError("psf_refine needs the PSF's $(nd1)x$(nd2) node data to reach a native pixel around its origin ($oyf, $oxf) at oversampling $(n1.oversampling)"))
     N = length(g.psfs); ns = nw * nw
     ref = [Float64(nd.data[r0 + r - 1, c0 + c - 1]) for r in 1:nw, c in 1:nw, nd in g.psfs]
     τ = o.prior_floor * maximum(maximum(Float64, nd.data) for nd in g.psfs)
@@ -252,7 +253,7 @@ function _refine_group_setup(sc, g, imgs, band, nodes, window, o::PSFRefineOptio
     # :phase_sums: each node's whole-window first moments (offsets in samples), held by a penalty in the solve
     moments = o.gauge === :phase_sums ? (; x = to_device(be, T, [offs(s)[1] for s in 1:ns]), y = to_device(be, T, [offs(s)[2] for s in 1:ns]),
                                            m2 = sum(s -> sum(abs2, offs(s)), 1:ns)) : nothing
-    return (; images = imgs, band, nodes, window, N, sy, sx, r0, c0, nw, ref, Pk, gq = to_device(be, T, gq), ra = to_device(be, ra),
+    return (; images = imgs, band, nodes, window, N, sy, sx, r0, c0, nw, nd1, nd2, ref, Pk, gq = to_device(be, T, gq), ra = to_device(be, ra),
               ca = to_device(be, ca), rph = to_device(be, Int32[phy(r) + 1 for r in 1:nw]), cph = to_device(be, Int32[phx(c) + 1 for c in 1:nw]),
               hpsf, xcur = zeros(N * ns), prior, moments,
               srad = [hypot((r0 + r - 1 - oyf) / sy, (c0 + c - 1 - oxf) / sx) for r in 1:nw, c in 1:nw] |> vec)
@@ -384,24 +385,34 @@ end
     r[q] = (data[i] - bkg[i]) - model[i]; W[q] = w[i]; m[q] = model[i]
 end
 
-# Window sample (r, c) of node n read by batch b's (stencil cell, corner) i at stamp pixel p.
-@inline function rf_sample(i, p, P, L0y, L0x, r0, c0, sy, sx)
+# Whether a stamp pixel whose stencil base row is F (F + phase, the pixel's table coordinate) lies in a table of nd
+# rows, as the renderer decides (node_value_grad): 1 <= F + phase <= nd, `z` the batch's flag of a zero phase.
+@inline rf_inb(F, nd, z) = (F >= 1) & (F <= nd - 1 + z)
+
+# Window sample (r, c) of node n read by batch b's (stencil cell, corner) i at stamp pixel p, and whether the pixel
+# lies in the table (else the render is the fill, which no sample changes).  With `E` (a problem whose stencils reach
+# past the table) the table index is clamped to the table as the renderer clamps its stencil; without, that work is
+# compiled out (it is 1.5x the gather's time on the CPU: the gather is bound by its index arithmetic).
+@inline function rf_sample(i, p, P, b, bL, bz, r0, c0, nd1, nd2, sy, sx, ::Val{E}) where {E}
     m = (i - 1) % 4 + 1; ab = (i - 1) ÷ 4 + 1; a = (ab - 1) % 4 + 1; bb = (ab - 1) ÷ 4 + 1
     R = (P - 1) ÷ 2; di = (p - 1) % P - R; dj = (p - 1) ÷ P - R
-    return m, sy * di + L0y - 2 + a - r0 + 1, sx * dj + L0x - 2 + bb - c0 + 1
+    Fy = sy * di + bL[1, b]; Fx = sx * dj + bL[2, b]
+    E || return m, Fy - 2 + a - r0 + 1, Fx - 2 + bb - c0 + 1, true
+    return m, clamp(Fy - 2 + a, 1, nd1) - r0 + 1, clamp(Fx - 2 + bb, 1, nd2) - c0 + 1, rf_inb(Fy, nd1, bz[1, b]) & rf_inb(Fx, nd2, bz[2, b])
 end
 
-# Forward, step 1: each batch's samples Xb[(cell, corner), p] (zero outside the window).
-@kernel function rf_xgather_kernel!(Xb, @Const(x), @Const(bL), @Const(bP), @Const(bks), @Const(xoff), M, r0, c0, nw, sy, sx)
+# Forward, step 1: each batch's samples Xb[(cell, corner), p] (zero outside the window or for a pixel off the table).
+@kernel function rf_xgather_kernel!(Xb, @Const(x), @Const(bL), @Const(bz), @Const(bP), @Const(bks), @Const(xoff), M, r0, c0, nw, nd1, nd2, sy, sx,
+                                    ve::Val)
     t = @index(Global)
     b = (t - 1) ÷ M + 1; o = (t - 1) % M + 1
     P = bP[b]
     if o <= 64 * P * P
         i = (o - 1) % 64 + 1; p = (o - 1) ÷ 64 + 1
-        m, r, c = rf_sample(i, p, P, bL[1, b], bL[2, b], r0, c0, sy, sx)
+        m, r, c, inb = rf_sample(i, p, P, b, bL, bz, r0, c0, nd1, nd2, sy, sx, ve)
         n = bks[m, b]
         v = zero(eltype(Xb))
-        if (1 <= r <= nw) & (1 <= c <= nw)
+        if inb & (1 <= r <= nw) & (1 <= c <= nw)
             v = x[(n - 1) * nw * nw + (c - 1) * nw + r]
         end
         Xb[xoff[b] + o] = v
@@ -509,27 +520,34 @@ const RF_YPAD = 8             # >= the largest tile's PB - 1
 
 # Adjoint, step 3, at build time: each window sample (r, c) of node n lists the adjoint partials
 # (chunk, output) that land on it, in a fixed order (the node's (batch, corner) list, stencil row,
-# column, chunk): a count pass (`fill = false`, into cnt[t + 1]) and, after a scan, a fill pass.
-@kernel function rf_xlist_kernel!(cnt, idx, @Const(ptr), @Const(nbptr), @Const(nbb), @Const(nbm), @Const(bL), @Const(bP), @Const(bc0),
-                                  @Const(bc1), @Const(cpoff), r0, c0, nw, sy, sx, fill::Bool)
+# column, chunk): a count pass (`fill = false`, into cnt[t + 1]) and, after a scan, a fill pass.  A sample on the
+# table's edge also takes the stencil indices the renderer clamps onto it (rf_sample): of a pixel in the table, those
+# are row 0 onto row 1 and rows nd1 + 1 and nd1 + 2 onto row nd1 (columns alike).
+@kernel function rf_xlist_kernel!(cnt, idx, @Const(ptr), @Const(nbptr), @Const(nbb), @Const(nbm), @Const(bL), @Const(bz), @Const(bP),
+                                  @Const(bc0), @Const(bc1), @Const(cpoff), r0, c0, nw, nd1, nd2, sy, sx, fill::Bool)
     t = @index(Global)
     n = (t - 1) ÷ (nw * nw) + 1; rc = (t - 1) % (nw * nw); c = rc ÷ nw + 1; r = rc % nw + 1
     ty0 = r0 + r - 1; tx0 = c0 + c - 1
     k = 0
     for l in nbptr[n]:(nbptr[n + 1] - 1)
         b = nbb[l]; m = nbm[l]; P = bP[b]; R = (P - 1) ÷ 2
-        ty = ty0 - bL[1, b] + 2; tx = tx0 - bL[2, b] + 2
-        # only stencil rows a ≡ ty (mod sy) land on this sample: one per pixel row when sy >= 4
-        for a in (mod(ty - 1, sy) + 1):sy:4
-            di = (ty - a) ÷ sy
-            abs(di) <= R || continue
-            for bb in (mod(tx - 1, sx) + 1):sx:4
-                dj = (tx - bb) ÷ sx
-                abs(dj) <= R || continue
-                o = ((dj + R) * P + di + R) * 64 + ((bb - 1) * 4 + a - 1) * 4 + m
-                for ch in bc0[b]:bc1[b]
-                    fill && (idx[ptr[t] + k] = cpoff[ch] + o)
-                    k += 1
+        for uy in (ty0 == 1 ? 0 : ty0):(ty0 == nd1 ? nd1 + 2 : ty0)
+            ty = uy - bL[1, b] + 2
+            # only stencil rows a ≡ ty (mod sy) land on this sample: one per pixel row when sy >= 4
+            for a in (mod(ty - 1, sy) + 1):sy:4
+                di = (ty - a) ÷ sy
+                (abs(di) <= R) & rf_inb(sy * di + bL[1, b], nd1, bz[1, b]) || continue
+                for ux in (tx0 == 1 ? 0 : tx0):(tx0 == nd2 ? nd2 + 2 : tx0)
+                    tx = ux - bL[2, b] + 2
+                    for bb in (mod(tx - 1, sx) + 1):sx:4
+                        dj = (tx - bb) ÷ sx
+                        (abs(dj) <= R) & rf_inb(sx * dj + bL[2, b], nd2, bz[2, b]) || continue
+                        o = ((dj + R) * P + di + R) * 64 + ((bb - 1) * 4 + a - 1) * 4 + m
+                        for ch in bc0[b]:bc1[b]
+                            fill && (idx[ptr[t] + k] = cpoff[ch] + o)
+                            k += 1
+                        end
+                    end
                 end
             end
         end
@@ -1072,7 +1090,7 @@ end
 function _rf_xlists(dd, g, be)
     nt = g.N * g.nw * g.nw
     xptr = KA.zeros(be, Int32, nt + 1)
-    args = (dd.nbptr, dd.nbb, dd.nbm, dd.bL, dd.bP, dd.bc0, dd.bc1, dd.cpoff, g.r0, g.c0, g.nw, g.sy, g.sx)
+    args = (dd.nbptr, dd.nbb, dd.nbm, dd.bL, dd.bz, dd.bP, dd.bc0, dd.bc1, dd.cpoff, g.r0, g.c0, g.nw, g.nd1, g.nd2, g.sy, g.sx)
     launch!(rf_xlist_kernel!, be, nt, xptr, xptr, xptr, args..., false)
     fill!(view(xptr, 1:1), one(Int32)); scan!(xptr)
     nh = zeros(Int32, 1); copyto!(nh, 1, xptr, nt + 1, 1)
@@ -1105,15 +1123,21 @@ function _refine_problem(st, g, θd, snr, ay, ax, mR, o::PSFRefineOptions; reser
     pos = KA.allocate(be, T, 2, n); jac = KA.allocate(be, T, 4, n); ks = KA.allocate(be, Int32, 4, n)
     L = KA.allocate(be, Int32, 2, n); ph = KA.allocate(be, T, 2, n)
     launch!(rf_entry_kernel!, be, n, pos, jac, ks, L, ph, dv.eimg, dv.estar, dv.eay, dv.eax, θd, sc.dev)
-    ksh = Array(ks); Lh = Array(L)
+    ksh = Array(ks); Lh = Array(L); zh = Array(ph) .== 0      # a zero phase keeps a pixel on the table's last row in it (rf_inb)
     base = g.nodes[1] - Int32(1)
-    key(k) = (Lh[1, k], Lh[2, k], erb[k], ksh[1, k], ksh[2, k], ksh[3, k], ksh[4, k])
+    key(k) = (Lh[1, k], Lh[2, k], zh[1, k], zh[2, k], erb[k], ksh[1, k], ksh[2, k], ksh[3, k], ksh[4, k])
     perm = sortperm(1:n; by = key)
     # batches: runs of equal keys
     bstart = [1; [i for i in 2:n if key(perm[i]) != key(perm[i - 1])]]; nb = length(bstart)
     bend = [bstart[2:end] .- 1; n]
     bP = Int32[2erb[perm[bstart[b]]] + 1 for b in 1:nb]
-    bL = Int32[Lh[r, perm[bstart[b]]] for r in 1:2, b in 1:nb]
+    bL = Int32[Lh[r, perm[bstart[b]]] for r in 1:2, b in 1:nb]; bz = Int32[zh[r, perm[bstart[b]]] for r in 1:2, b in 1:nb]
+    # whether a batch's stencil rows Fmin - 1 to Fmax + 2 (its stamp's bases L0 ± s R) reach past the table: only then
+    # does the forward gather clamp (rf_sample)
+    edge = any(1:nb) do b
+        R = (Int(bP[b]) - 1) ÷ 2
+        bL[1, b] - g.sy * R - 1 < 1 || bL[1, b] + g.sy * R + 2 > g.nd1 || bL[2, b] - g.sx * R - 1 < 1 || bL[2, b] + g.sx * R + 2 > g.nd2
+    end
     bks = Int32[ksh[m, perm[bstart[b]]] - base for m in 1:4, b in 1:nb]
     ebatch = zeros(Int32, n); soff = zeros(Int32, n); qoff = zeros(Int32, n); nf = 0; nq = 0
     for b in 1:nb, i in bstart[b]:bend[b]
@@ -1144,7 +1168,7 @@ function _refine_problem(st, g, θd, snr, ay, ax, mR, o::PSFRefineOptions; reser
         push!(nbb[bks[m, b]], b); push!(nbm[bks[m, b]], m)
     end
     nbptr = Int32.(cumsum([1; length.(nbb)]))
-    d = (; ebatch, soff, qoff, eloc, eay, eax, eimg, estar, bP, bL, bks, goff, cb, ck0, ck1, cpoff, bc0, bc1, nbptr,
+    d = (; ebatch, soff, qoff, eloc, eay, eax, eimg, estar, bP, bL, bz, bks, goff, cb, ck0, ck1, cpoff, bc0, bc1, nbptr,
            nbb = reduce(vcat, nbb), nbm = reduce(vcat, nbm), sptr, slist)
     dd = map(x -> to_device(be, x), d)
     rows = _refine_rows(sc, g, dd, n, nf)
@@ -1175,7 +1199,7 @@ function _refine_problem(st, g, θd, snr, ay, ax, mR, o::PSFRefineOptions; reser
     KA.synchronize(be)
     foreach(KA.unsafe_free!, (values(dv)..., pos, jac, ks, L, ph))
     Pmax = Int(maximum(bP))
-    return (; n, nf, nq, nr, nb, ns = ns_, stars, reserve = res, masked, smask, fstar, M = 64 * Pmax^2, nx = go, npart = po, nchunk = length(cb), d = dd, A, S, r, W, m,
+    return (; n, nf, nq, nr, nb, ns = ns_, edge, stars, reserve = res, masked, smask, fstar, M = 64 * Pmax^2, nx = go, npart = po, nchunk = length(cb), d = dd, A, S, r, W, m,
               n_short = count(<(g.window), erb))
 end
 
@@ -1193,7 +1217,7 @@ _refine_memory(p, g, ::Type{T}) where {T} = (t = sizeof(T); np = g.N * g.nw^2;
 # J v: rows of the PSF part (x) plus the star part (y); either may be `nothing`.
 function _rf_J!(out, x, y, p, g, buf, be)
     d = p.d
-    x === nothing || launch!(rf_xgather_kernel!, be, p.M * p.nb, buf.Xb, x, d.bL, d.bP, d.bks, d.goff, p.M, g.r0, g.c0, g.nw, g.sy, g.sx)
+    x === nothing || launch!(rf_xgather_kernel!, be, p.M * p.nb, buf.Xb, x, d.bL, d.bz, d.bP, d.bks, d.goff, p.M, g.r0, g.c0, g.nw, g.nd1, g.nd2, g.sy, g.sx, Val(p.edge))
     launch!(rf_fwd_kernel!, be, p.nq, buf.V, p.A, buf.Xb, p.S, y === nothing ? buf.ys : y, d.fq, d.fent, d.soff, d.ebatch, d.eloc, d.goff,
             d.bP, x !== nothing, y !== nothing)
     launch!(rf_rowsum_kernel!, be, p.nr, out, buf.V, d.rptr, d.rlist)

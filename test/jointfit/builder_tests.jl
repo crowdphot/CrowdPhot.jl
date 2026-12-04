@@ -227,36 +227,50 @@ end
     @test norm(inb(res[2]) .- inb(T)) < norm(inb(res[1]) .- inb(T)) && norm(res[2] .- T) < 0.5 * norm(res[1] .- T)
 end
 
-@testset "the table's interpolation margin" begin
-    # B4b: at window 1 and oversampling 4 the window's half-width is 6 samples; a table whose window plus the cubic
-    # stencil's 2 samples just fits (origin 9 of 17) is accepted, and J x matches the rendered change of a perturbation
-    # of the window's edge samples at the stars' sub-pixel phases (a pixel up to 1.5 px from a star reads samples up to
-    # 8 from the origin: past the window, to the table's edge); one sample tighter throws. The render boxes equal the
-    # window (model_rad = 1), as in the operator tests: J covers each star's pixels within the window only
-    node(n) = (c = (n + 1) / 2; ImagePSF([evaluate(CircularGaussianPRF(y = c, x = c, fwhm = 2.2 * 4, flux = 16, bkg = 0), i, j) for i in 1:n, j in 1:n]; oversampling = 4))
-    ok = GriddedPSFModel([node(17) for _ in 1:4], [0.0, 0.0, 90.0, 90.0], [0.0, 90.0, 0.0, 90.0])
-    tight = GriddedPSFModel([node(15) for _ in 1:4], [0.0, 0.0, 90.0, 90.0], [0.0, 90.0, 0.0, 90.0])
+@testset "the table's edge" begin
+    # B4b: the operator clamps stencil indices to the table as the renderer does, so the window may reach the table's
+    # edge. At window 1 and oversampling 4 the window's half-width is 6 samples: a 17-sample table holds it and the
+    # stencil's 2 beyond; at 15 the stencil reaches the edge; at 13 the window is the table (clamped indices land on its
+    # edge samples); at 11 and 12 (an even table, origin 6.5) the window is clipped to the table, and pixels whose
+    # stencil base lies off the table render its fill (zero). J x matches the rendered change of a perturbation of every
+    # window sample, and Jᵀ is its adjoint. The render boxes equal the window (model_rad = 1), as in the operator tests:
+    # J covers each star's pixels within the window only
+    node(n; fwhm = 2.2) = (c = (n + 1) / 2; ImagePSF([evaluate(CircularGaussianPRF(y = c, x = c, fwhm = fwhm * 4, flux = 16, bkg = 0), i, j) for i in 1:n, j in 1:n]; oversampling = 4))
+    grid4(n; fwhm = 2.2) = GriddedPSFModel([node(n; fwhm) for _ in 1:4], [0.0, 0.0, 90.0, 90.0], [0.0, 90.0, 0.0, 90.0])
     o = PSFRefineOptions(window = 1)
     lo = JointLoopOptions(fit = JointFitOptions(fit_rad = 1, model_rad = 1.0), psf_refine = o)
-    f = field(; ref = ok, N = 30)
-    st, groups = run_state(f.imgs, f.frame, lo); g = groups[1]
-    @test g.r0 == 3 && g.r0 + g.nw + 1 == size(ok.psfs[1].data, 1)
-    fp = J.footprint(st.sc, f.θ, st.rt); J.render!(st.work.model, st.sc, f.θ, fp)
-    p = J._refine_problem(st, g, f.θ, fill(1e3, 1, size(f.θ, 2)), Array(fp.ay), Array(fp.ax), Array(fp.mR), o)
-    buf = J._rf_buffers(p, st.sc.backend, Float64)
-    np = g.N * g.nw^2; x = zeros(np)
-    for n in 1:g.N, c in 1:g.nw, r in 1:g.nw
-        (r in (1, g.nw) || c in (1, g.nw)) && (x[(n - 1) * g.nw^2 + (c - 1) * g.nw + r] = 1e-3 * (1 + (r + 2c) % 5))
+    rng = StableRNG(11)
+    for (n, hw) in ((17, 6), (15, 6), (13, 6), (11, 5), (12, 5))
+        ref = grid4(n)
+        f = field(; ref, N = 30)
+        st, groups = run_state(f.imgs, f.frame, lo); g = groups[1]
+        @test (g.nw - 1) ÷ 2 == hw && g.r0 == round(Int, ref.psfs[1].origin.y) - hw
+        p, buf = problem(st, groups, f.θ, o)
+        np = g.N * g.nw^2; x = 1e-3 .* randn(rng, np)
+        Jx = J._rf_J!(zeros(p.nr), x, nothing, p, g, buf, st.sc.backend)
+        pert = deepcopy(ref)
+        for m in 1:g.N, c in 1:g.nw, r in 1:g.nw; pert.psfs[m].data[g.r0 + r - 1, g.c0 + c - 1] += x[(m - 1) * g.nw^2 + (c - 1) * g.nw + r]; end
+        sc2 = JointScene([JointImage(im.data, im.weight, pert, im.to_sky; band = im.band) for im in f.imgs], f.frame)
+        m2 = zeros(length(st.sc.data)); J.render!(m2, sc2, f.θ, J.footprint(sc2, f.θ, st.rt))
+        rows = Array(p.d.rowpix)
+        @test Jx ≈ m2[rows] .- st.work.model[rows] rtol = 1e-9
+        w = randn(rng, p.nr); gx = zeros(np)
+        J._rf_Jt!(gx, nothing, w, p, g, buf, st.sc.backend)
+        @test dot(Jx, w) ≈ dot(x, gx) rtol = 1e-12
     end
-    Jx = J._rf_J!(zeros(p.nr), x, nothing, p, g, buf, st.sc.backend)
-    pert = deepcopy(ok)
-    for n in 1:g.N, c in 1:g.nw, r in 1:g.nw; pert.psfs[n].data[g.r0 + r - 1, g.c0 + c - 1] += x[(n - 1) * g.nw^2 + (c - 1) * g.nw + r]; end
-    sc2 = JointScene([JointImage(im.data, im.weight, pert, im.to_sky; band = im.band) for im in f.imgs], f.frame)
-    m2 = zeros(length(st.sc.data)); J.render!(m2, sc2, f.θ, J.footprint(sc2, f.θ, st.rt))
-    rows = Array(p.d.rowpix)
-    @test Jx ≈ m2[rows] .- st.work.model[rows] rtol = 1e-9
-    ft = field(; ref = tight, N = 5)
-    @test_throws "and its 2-sample interpolation margin exceed the PSF's 15x15 node data" run_state(ft.imgs, ft.frame, lo)
+    # the renderer's table test (1 <= v <= nd) from the stencil base F = floor(v) and the zero-phase flag, as the operator
+    # makes it per batch: a zero phase takes the last row in (stars exactly on a sample, as integer positions give)
+    @test all(v -> J.rf_inb(floor(Int, v), 11, v == floor(v)) == (1 <= v <= 11), -1:0.25:13)
+    # a table too small for the window to hold every sub-pixel phase (oversampling 4 along x, 1.5 native px) is refused
+    tiny = ImagePSF(rand(StableRNG(1), 4, 13) .+ 0.1; oversampling = (4, 1))
+    ti = [JointImage(ones(90, 90), ones(90, 90), tiny, affine_sky(TanGrid(80.0, -69.0, 0.11, 110, 110), 0.0, [18.0, 20.0]); band = :A)]
+    @test_throws "psf_refine needs the PSF's 4x13 node data to reach a native pixel" J._refine_setup(JointScene(ti, TanGrid(80.0, -69.0, 0.11, 110, 110)), [tiny], o, 1)
+    # a run refines such a table (the window the whole table, the scene's truth broader than the start)
+    ft = field(; ref = grid4(13), truth = grid4(17; fwhm = 2.6), N = 5)
+    ini = (; u = ft.θ[1, :], v = ft.θ[2, :], flux_A = ft.θ[3, :])
+    R = fit_joint_multipass(ft.imgs, ft.frame; options = JointLoopOptions(detect = false, max_iter = 1, fit = lo.fit, psf_refine = o), initial_catalog = ini)
+    @test size(R.psfs[1].psfs[1].data) == (13, 13) && any(h -> h.refine !== nothing, R.history)
+    @test all(m -> R.psfs[1].psfs[m].data[[1, 13], :] != ft.imgs[1].psf.psfs[m].data[[1, 13], :], 1:4)
 end
 
 @testset "steps inside a refinement" begin

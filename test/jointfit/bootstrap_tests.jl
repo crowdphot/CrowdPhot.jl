@@ -188,12 +188,12 @@ end
     @test r.report.stars.refined == r.report.stars.build && all(s -> s.n_short == 0, r.report.refine[1].steps)
     # refine_kw setting steps > 1 within a pass: every pass's records are kept (copilot's case)
     @test length(bootstrap_psf(F.imgs, F.frame; kw..., steps = 1, step_tol = nothing, refine_kw = (; steps = 2)).report.refine[1].steps) == 2
-    # the reference reaches exactly R plus the 2-sample margin: one sample less is refused by the refinement's setup
+    # the result and its reference hold what was fitted: R and the cubic stencil's 2 samples beyond it (the median
+    # builds' tables, Rp, reach a whole pixel beyond R), and a refinement of window R fits the whole table
     ref = r.report.reference
-    @test size(ref.data, 1) == 2 * r.report.Rp * 4 + 1
-    tight = ImagePSF(ref.data[2:end-1, 2:end-1]; oversampling = 4)
-    imgs = [JointImage(im.data, im.weight, tight, im.to_sky; band = :A) for im in F.imgs]
-    @test_throws "2-sample interpolation margin" J._refine_setup(J.JointScene(imgs, F.frame), [tight], PSFRefineOptions(window = r.report.R), 3)
+    @test size(ref.data, 1) == size(r.psf.data, 1) == 2 * r.report.R * 4 + 5 && 2 * r.report.Rp * 4 + 1 == 2 * r.report.R * 4 + 9
+    imgs = [JointImage(im.data, im.weight, ref, im.to_sky; band = :A) for im in F.imgs]
+    @test only(J._refine_setup(J.JointScene(imgs, F.frame), [ref], PSFRefineOptions(window = r.report.R), 3)).nw == size(ref.data, 1)
     # S4: the smoothing choice follows the half-split scores; fixed choices are honored; too few stars fall back
     s = r.report.smooth
     @test s.chosen && s.used == (s.scores.smoothed <= s.scores.unsmoothed)
@@ -269,8 +269,9 @@ end
     rot(a) = [cosd(a) -sind(a); sind(a) cosd(a)]; ang = (0.0, 31.0)
     diff(os) = rot(ang[2]) * [os[2].dy.center, os[2].dx.center] - rot(ang[1]) * [os[1].dy.center, os[1].dx.center]
     injected = rot(ang[2]) * [0.05, -0.04]
-    # with the true PSF frozen the steps measure the error (within the linearization); the build absorbs about a third
-    # of it into the ePSF, so its report understates it, in the right direction
+    # with the true PSF frozen the steps measure the error (within the linearization); the build absorbs part of it into
+    # the ePSF, so its report understates it, in the right direction (it reports about half here, 0.47-0.57 over the
+    # fixture's seeds: the share depends on the median start)
     c = rm.report.catalog; rows = unique(rm.report.psf_stars.row)
     imgs_t = [JointImage(im.data, im.weight, F.truth, im.to_sky; band = im.band) for im in moved]
     o1 = JointLoopOptions(detect = false, max_iter = 1, initial_prune = false, fit = JointFitOptions(fit_rad = 3, model_rad = 8.0, model_rad_max = 8))
@@ -279,7 +280,7 @@ end
     ot = J._image_offsets(Rt.forced, Set(Rt.catalog.source_id[k[r]] for r in rows if haskey(k, r)), imgs_t)
     @test isapprox(diff(ot), injected; atol = 0.008)
     db = diff(rm.report.image_offsets)
-    @test 0.5 < hypot(db...) / hypot(injected...) < 1.05 && dot(db, injected) / (hypot(db...) * hypot(injected...)) > 0.95
+    @test 0.4 < hypot(db...) / hypot(injected...) < 1.05 && dot(db, injected) / (hypot(db...) * hypot(injected...)) > 0.95
     # one image has no shared positions to disagree with
     @test bootstrap_psf(F.imgs[1:1], F.frame; kw...).report.image_offsets === nothing
     # stars on one line cannot determine a gradient across it: the offset alone, not an error; an infinite error is

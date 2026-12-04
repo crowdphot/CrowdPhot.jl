@@ -570,7 +570,8 @@ end
 Return a bicubic-shifted copy of an empirical ePSF grid whose positive
 mass-weighted centroid is aligned with `origin`. Very small shifts are skipped,
 and shifts larger than two detector pixels in oversampled coordinates are
-ignored as likely failed stacks.
+ignored as likely failed stacks. The grid is extended beyond its edges by repeating its edge samples, so the rows and
+columns the shift moves away from are not emptied (a PSF's wings need not reach zero at the grid's edge).
 """
 function recenter_grid_to_origin!(data, origin, oversampling)
     T = eltype(data)
@@ -595,9 +596,12 @@ function recenter_grid_to_origin!(data, origin, oversampling)
     if abs(dx) > T(2 * oversampling[1]) || abs(dy) > T(2 * oversampling[2])
         return data
     end
+    # the grid extended by the shift plus the bicubic stencil's reach, each sample beyond an edge its nearest edge sample
+    p = ceil(Int, max(abs(dx), abs(dy))) + 2; n1, n2 = size(data)
+    padded = [data[clamp(i, 1, n1), clamp(j, 1, n2)] for i in (1 - p):(n1 + p), j in (1 - p):(n2 + p)]
     out = similar(data)
     for j in axes(data, 2), i in axes(data, 1)
-        out[i, j], _, _ = bicubic_interpolate(data, T(i) + dy, T(j) + dx; fill_value = zero(T))
+        out[i, j], _, _ = bicubic_interpolate(padded, T(i + p) + dy, T(j + p) + dx; fill_value = zero(T))
     end
     return out
 end

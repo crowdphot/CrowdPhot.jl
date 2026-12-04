@@ -198,6 +198,18 @@ function _image_offsets(F, stars, images)
     end
 end
 
+# The table the builder fits and returns: the median's samples within R of the origin and the 2 the renderer's cubic
+# stencil reaches beyond R (cropped before the fit, so the fit, the refinement and the result use one table)
+function _fitted_table(p::ImagePSF, R)
+    sx, sy = p.oversampling; hy = sy * R + 2; hx = sx * R + 2
+    oy, ox = round(Int, p.origin.y), round(Int, p.origin.x)
+    (oy - hy >= 1 && oy + hy <= size(p.data, 1) && ox - hx >= 1 && ox + hx <= size(p.data, 2)) ||
+        throw(ArgumentError("bootstrap_psf: the built table ($(size(p.data))) does not reach R + 2 samples (R = $R)"))
+    return ImagePSF(p.data[(oy - hy):(oy + hy), (ox - hx):(ox + hx)]; origin = (y = p.origin.y - (oy - hy - 1), x = p.origin.x - (ox - hx - 1)),
+                    oversampling = p.oversampling, fill_value = p.fill_value)
+end
+_fitted_table(g::GriddedPSFModel, R) = GriddedPSFModel([_fitted_table(p, R) for p in g.psfs], g.grid_y, g.grid_x)
+
 _float64_psf(p::ImagePSF) =ImagePSF(Float64.(p.data); origin = (y = Float64(p.origin.y), x = Float64(p.origin.x)), oversampling = p.oversampling)
 _float64_psf(g::GriddedPSFModel) = GriddedPSFModel(_float64_psf.(g.psfs), Float64.(g.grid_y), Float64.(g.grid_x))
 
@@ -249,7 +261,9 @@ result `psf` is an `ImagePSF` (a `GriddedPSFModel` of them with `nodes`) of half
 start's (`start_fwhm`, or measured: [`core_fwhm`](@ref CrowdPhot.PSF.core_fwhm) of a tabulated start, the `fwhm` of a
 `CircularGaussianPRF`).  `size_fwhm` and `oversampling` have no defaults: the ePSF's extent and sampling depend on the
 data (about 9 FWHM and 4 for an undersampled space PSF with diffraction wings, about 4 and 2 for a well-sampled
-seeing-limited one).
+seeing-limited one).  Its table holds what the refinement fitted: the samples within `R` and the 2 beyond it that the
+renderer's cubic stencil reaches when rendering pixels near `R`, `2 · oversampling · R + 5` per side (101 at `R = 12`,
+`oversampling = 4`). The builder fits that table itself, so the result renders as it was fitted.
 
 The procedure:
 1. A detection pass of [`fit_joint_multipass`](@ref) with `options` (one pass, no refinement).
@@ -318,7 +332,9 @@ above). They are therefore offset from the positions a reference PSF gives, such
 that can vary across the detector. An astrometric calibration made with the reference PSF (such as a Roman image's
 GWCS) then needs to be redone with the built one, at least its offset and linear terms.
 
-`report` holds the sizes (`R`, the padded reference's `Rp`, the FWHM used, the result's `core_fwhm`), the star counts
+`report` holds the sizes (`R`; `Rp`, the half-width of the median builds' tables, which reach the stencil's 2 samples
+beyond `R`; the FWHM used; the result's `core_fwhm`), the median ePSF (`reference`, cropped as
+the result), the star counts
 after each cut (`stars`), the smoothing choice and its scores, the refinement's statistics and step records
 (`refine`), the fit's in-sample reduced χ² of the PSF stars (`chi2_fit`, from the warm-started fit's catalog, as
 DAOPHOT reports a PSF's fit) and, with `reserve_frac`, of the reserved stars, the direct held-out scores of the median
@@ -362,7 +378,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     fw = start_fwhm === nothing ? _start_fwhm(start) : Float64(start_fwhm)
     isfinite(fw) && fw > 0 || throw(ArgumentError("the start's FWHM must be finite and > 0, got $fw"))
     os = Int(oversampling); f = options.fit
-    R = ceil(Int, size_fwhm * fw); Rp = R + ceil(Int, 4 / os)        # the window's 2-sample stencil margin in the table
+    R = ceil(Int, size_fwhm * fw); Rp = R + ceil(Int, 2 / os)        # the window's 2-sample stencil reach in the table
     R >= f.fit_rad || throw(ArgumentError("size_fwhm = $size_fwhm gives a stamp half-width of $R px, below fit_rad = $(f.fit_rad) px"))
     # 1. the detection pass
     o1 = _with(options; max_iter = 1, psf_refine = nothing, detect = true)
@@ -432,6 +448,9 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
         t_choose2 = @elapsed (ch = choose(Rr, " in the second detection pass"))
     end
     (; build, reserve, nres, held_ents, n_cut, ref, n_used, sm_used, scores, sub) = ch; c1 = ch.catalog; sel = ch.sel
+    # the builder fits, and returns, the median cropped to what pixels within R read (the median's outer samples are its
+    # noisiest; the redetection pass above keeps them, its catalog is all it hands on)
+    ref = _fitted_table(ref, R)
     per_phase = n_cut / os^2
     per_phase < 15 && @warn "bootstrap_psf has $(round(per_phase; digits = 1)) PSF star cutouts per sub-pixel phase at oversampling $os (below 15): the ePSF will be noisy; a lower oversampling needs fewer"
     # 5. the builder call, warm-started from that detection pass's catalog

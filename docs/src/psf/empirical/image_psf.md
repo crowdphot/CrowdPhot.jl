@@ -207,7 +207,10 @@ This step is identical to the classical method when `smooth=true`.
 **2e. Recentering:** [`recenter_grid_to_origin!`](@ref) estimates the
 grid's mass-weighted centroid and shifts the grid back to the nominal
 origin via bicubic interpolation. Shifts larger than 2 oversampling pixels
-are ignored as likely stack failures.
+are ignored as likely stack failures. The grid is extended beyond its edges
+by repeating its edge samples for the shift, so the rows and columns it moves
+away from keep the wings' level rather than dropping to zero (a Roman ePSF's
+wings are still about 10⁻³ of the peak at 12 px).
 
 ```@docs
 smooth_grid_quartic!

@@ -105,6 +105,18 @@ end
     @test all(==(1), x) # Fallback infill should fill all holes in this case
 end
 
+@testset "recenter_grid_to_origin! keeps the grid's edges" begin
+    # a grid whose wings do not reach zero at its edges, its centroid 0.4 and 0.7 samples off the origin: the shift reads
+    # beyond the far edges, which the edge samples extend (zero fill emptied the last row and column)
+    n = 41; o = 21.0
+    A = [exp(-((i - o - 0.4)^2 + (j - o - 0.7)^2) / 50) + 1e-3 for i in 1:n, j in 1:n]
+    B = CrowdPhot.PSF.recenter_grid_to_origin!(copy(A), (y = o, x = o), (4, 4))
+    @test all(>(0.9e-3), B[1, :]) && all(>(0.9e-3), B[end, :]) && all(>(0.9e-3), B[:, 1]) && all(>(0.9e-3), B[:, end])
+    # and the shift recenters it: the positive-weight centroid moves to the origin
+    c(M) = (sum(M .* (1:n)) / sum(M), sum(M .* (1:n)') / sum(M))
+    @test all(abs.(c(B) .- o) .< abs.(c(A) .- o))
+end
+
 @testset "_as_oversampling" begin
     # Confirm accepted scalar and axis-specific oversampling forms.
     @test _as_oversampling(2) == (2, 2)
