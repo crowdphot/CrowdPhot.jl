@@ -2,7 +2,7 @@
     CrowdPhot.GenericFITS
 
 The generic FITS loader: FITS images without instrument-specific calibration, read by the header keywords and
-options the caller gives (docs/src/cli/images.md, "The generic FITS loader").  Like every loader module, it provides
+options the caller gives (docs/src/cli/loaders/generic_fits.md).  Like every loader module, it provides
 `recognizes`, `load_metadata` and `load_image`, which are not exported: call them qualified,
 `GenericFITS.load_image`.
 """
@@ -81,7 +81,7 @@ end
 The image: every field of [`load_metadata`](@ref) (with the same options), read by the same code, and its pixels.
 
 - `errors` (required): how the per-pixel errors are made, a `NamedTuple` with `source` (`:map`, `:measured` or
-  `:detector`, or the same as strings) and that source's keys (docs/src/cli/images.md, "Errors"): `map` (an HDU of the
+  `:detector`, or the same as strings) and that source's keys (docs/src/cli/loaders/generic_fits.md, "Errors"): `map` (an HDU of the
   file, by name or 1-based number, or a file) and `type` (`:rms`, `:variance` or `:inverse_variance`); `gain_key` (a
   keyword, or a vector of keywords whose values are multiplied: counts per data unit) and `poisson = true` (`false`
   drops the sources' Poisson term, and the gain, with `:measured`); `read_noise_key` (electrons, with `:detector`).

@@ -7,6 +7,7 @@ footprints, and Gaia DR3 from a TAP service by ranges of `source_id`.
 module Sky
 
 import Downloads
+using ..CrowdPhot: _offline
 import FITSIO
 import GWCS
 using LinearAlgebra: cross, dot, norm

@@ -1,4 +1,4 @@
-# The STPSF grid format (docs/src/cli/images.md, "PSF files"; photometry_image.md, "psf.fits"): a FITS file whose
+# The STPSF grid format (docs/src/cli/psf_files.md; photometry_image.md, "psf.fits"): a FITS file whose
 # primary HDU is a cube of ePSF node stamps, with OVERSAMP, NUM_PSFS and each node's DET_YX<i> in its header.
 
 """

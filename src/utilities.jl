@@ -322,3 +322,16 @@ function abmag_err(flux::Real, flux_err::Real)
     FT = float(promote_type(typeof(flux), typeof(flux_err)))
     return flux > 0 ? FT(2.5 / log(10) * flux_err / flux) : FT(NaN)
 end
+"""
+    _offline() -> Bool
+
+Whether `CROWDPHOT_OFFLINE` forbids CrowdPhot every network access: downloading a reference file, querying a TAP
+service, and (on the command line) asking CRDS's server.  `1`, `true`, `yes` or `on` (any case) sets it; unset,
+empty, `0`, `false`, `no` or `off` does not; any other value is an error, so a typo does not go unnoticed.
+"""
+function _offline()
+    v = lowercase(strip(get(ENV, "CROWDPHOT_OFFLINE", "")))
+    v in ("1", "true", "yes", "on") && return true
+    v in ("", "0", "false", "no", "off") && return false
+    throw(ArgumentError("CROWDPHOT_OFFLINE must be 1, true, yes or on (or 0, false, no, off, or unset), not $(repr(ENV["CROWDPHOT_OFFLINE"]))"))
+end

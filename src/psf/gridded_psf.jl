@@ -300,3 +300,18 @@ function extent(model::GriddedPSFModel{T}, fwhm_factor = 5) where {T}
     end
     return (ymin, ymax), (xmin, xmax)
 end
+
+"""
+    scale_nodes(psf, scale) -> psf
+
+`psf` with its samples multiplied: an `ImagePSF`'s by `scale` (a number, or a vector of one), a `GriddedPSFModel`'s
+nodes each by its own entry of `scale` (a vector, one per node, in `psf.psfs`' order).  A loader's PSF calibration
+scales the nodes this way, and the same with `inv.(scale)` undoes it.
+"""
+scale_nodes(psf::ImagePSF, scale::Real) =
+    ImagePSF(psf.data .* scale; psf.y, psf.x, psf.flux, psf.bkg, psf.origin, psf.oversampling, psf.fill_value)
+scale_nodes(psf::ImagePSF, scale::AbstractVector) = scale_nodes(psf, only(scale))
+function scale_nodes(psf::GriddedPSFModel, scale::AbstractVector)
+    length(scale) == length(psf.psfs) || throw(DimensionMismatch("scale has $(length(scale)) entries, and the PSF $(length(psf.psfs)) nodes"))
+    return GriddedPSFModel([scale_nodes(n, s) for (n, s) in zip(psf.psfs, scale)], psf.grid_y, psf.grid_x; psf.y, psf.x, psf.flux, psf.bkg)
+end

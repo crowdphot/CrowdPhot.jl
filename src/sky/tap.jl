@@ -21,9 +21,10 @@ Run `adql` as a synchronous query of the TAP service at `url` (its base: the que
 the response, a VOTable.  A failure to connect, a timeout, and the server errors (HTTP 5xx, and 429) throw a
 transient [`TAPError`](@ref); any other HTTP error a TAPError that is not.  The query is a GET, whose parameters are
 in the URL: a POST's body can't be sent again when a reused connection turns out closed, which made every query
-after a pause fail once (MAST, 2026-11-17).
+after a pause fail once (MAST, 2026-11-17).  With `CROWDPHOT_OFFLINE` set, it is an error, not a request.
 """
 function tap_request(url::AbstractString, adql::AbstractString; timeout::Real = 120)
+    _offline() && throw(ArgumentError("a query of the TAP service at $url needs the network, and CROWDPHOT_OFFLINE forbids it"))
     query = "REQUEST=doQuery&LANG=ADQL&QUERY=" * _form_escape(adql)
     out = IOBuffer()
     r = Downloads.request(rstrip(url, '/') * "/sync?" * query; output = out, timeout, throw = false)

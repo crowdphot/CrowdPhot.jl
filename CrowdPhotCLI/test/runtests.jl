@@ -19,6 +19,18 @@ using Logging
 using Test
 import TOML
 
+# Run `f` with the hook `hook` (`CRDS_REFERENCES`, `TAP_REQUEST`) holding `fake`, and restore what it held after, even
+# when `f` throws, so that a failing testset does not leave its fake to the testsets after it.
+function with_hook(f, hook::Ref, fake)
+    old = hook[]
+    hook[] = fake
+    try
+        return f()
+    finally
+        hook[] = old
+    end
+end
+
 # Run `f` with stdout and stderr captured: (its value, what it printed).
 function capture(f)
     mktemp() do path, io
@@ -195,7 +207,7 @@ end
     write(joinpath(dir, "images.txt"), "\n")
     @test_throws "lists no images" read_images(load_config(file))
     _, f = scratch_run(replace(BASE, "data_dir = \"data\"\n" => "loader = \"hst\"\n"))
-    @test_throws "[images].loader must be one of \"auto\", \"roman\", \"generic_fits\"" images_settings(load_config(f))
+    @test_throws "[images].loader must be one of \"auto\", \"roman\", \"wfc3ir\", \"generic_fits\"" images_settings(load_config(f))
     _, f = scratch_run(replace(BASE, "data_dir = \"data\"\n" => "instrument = \"roman\"\n"))
     @test_throws "unknown key [images].instrument" images_settings(load_config(f))      # renamed loader
     _, f = scratch_run(BASE)
@@ -728,14 +740,13 @@ end
 
 @testset "query" begin
     cat, request, queries = fake_gaia()
-    CrowdPhotCLI.TAP_REQUEST[] = request
     QBASE = replace(BASE, "data_dir = \"data\"\n" => "data_dir = \"data\"\nloader = \"generic_fits\"\n") * "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n"
     dir, file = scratch_run(QBASE * "[query]\nmargin = 0.5\n"; images = ["a.fits", "b.fits"])
     tan_image(joinpath(dir, "data", "a.fits"), 268.6, -28.6)
     tan_image(joinpath(dir, "data", "b.fits"), 268.62, -28.58)
     runq(args...) = capture(() -> CrowdPhotCLI.main(["query", file, args...]))
     out = joinpath(dir, "run", "query", "gaia_dr3")
-    try
+    with_hook(CrowdPhotCLI.TAP_REQUEST, request) do
         code, text = runq()
         @test code == 0 && occursin("query: 1 finished", text)
         # the catalog: every source within the margin of a footprint, sorted, in row groups of level-8 pixels
@@ -823,8 +834,6 @@ end
         write(file, replace(QBASE, "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n" => ""))
         code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
         @test code == 0 && !occursin("[query]", text)
-    finally
-        CrowdPhotCLI.TAP_REQUEST[] = CrowdPhot.Sky.tap_request
     end
 end
 
@@ -870,108 +879,115 @@ end
     write(joinpath(dir, "images.txt"), "r01_wfi02_f146_cal.asdf\n")
     write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf.refine]\nreserve_frac = 0.2\n")
     asked = []
-    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, (; header, context, reftypes)); Dict("epsf" => epsf))
-    stage = CrowdPhotCLI.STAGES["photometry image"]
-    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
-    @test code == 0 || (println(text); false)
-    # the fit's table of passes through the logger, between the stage's own lines
-    @test occursin("(1 of 1)", text) && occursin(r"pass +peaks +new", text) && occursin("PSF F146:", text) && occursin(r"wrote \d+ sources", text)
-    out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
-    @test sort(readdir(out)) == ["catalog.parquet", "history.parquet", "psf.fits", "psf_stars.parquet", "record.toml", "refine.parquet", "refine_profiles.parquet"]
-    # CRDS was asked with the file's metadata and its own context
-    a = only(asked)
-    @test a.context == "roman_0001.pmap" && a.reftypes == ["epsf"] && a.header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] == "F146"
-    cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
-    @test meta["band"] == "F146" && meta["pixel_origin"] == "0" && meta["sky_map"] == "wcs" && meta["image"] == "r01_wfi02_f146_cal"
-    @test :x in keys(cat) && :u ∉ keys(cat) && :nimg ∉ keys(cat) && :shift_chi2 ∉ keys(cat) && :flux_chi2_F146 ∉ keys(cat) && :mag_F146 in keys(cat)
-    # every star found where it is, in 0-based pixels
-    @test length(cat.x) == length(stars)
-    @test all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
-    # the sky positions are the file's WCS at the 1-based pixels, and their errors its scale (3e-5 deg/px, no rotation) times the pixels'
-    to_sky = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf")).to_sky
-    @test all(isapprox(collect(to_sky(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
-    @test all(isapprox(cat.ra_err[k], 3e-5 * cat.x_err[k]; rtol = 1e-3) && isapprox(cat.dec_err[k], 3e-5 * cat.y_err[k]; rtol = 1e-3) for k in eachindex(cat.x))
-    # the refinement's files: the last step's stars by source_id, a row per pass (one PSF group), and the profiles
-    ps, _ = read_catalog(joinpath(out, "psf_stars.parquet"))
-    @test 0 < length(ps.source_id) <= length(stars) && all(in(cat.source_id), ps.source_id) && count(ps.reserved) > 0 && !any(ps.reserved .& ps.fitted)
-    @test eltype(ps.source_id) == eltype(cat.source_id) && eltype(ps.reserved) == Bool && eltype(ps.dof) <: Integer
-    rf, _ = read_catalog(joinpath(out, "refine.parquet"))
-    hist, _ = read_catalog(joinpath(out, "history.parquet"))
-    @test rf.pass == hist.pass && all(==(1), rf.group) && all(>(0), rf.nsel) && all(isfinite, rf.chi2_reserve) && all(>(0), rf.iterations)
-    pr, _ = read_catalog(joinpath(out, "refine_profiles.parquet"))
-    @test Set(pr.sample) == Set(["fit", "reserve"]) && minimum(pr.ring) == 0 && Set(pr.snr_min) == Set([20.0, 50.0, 200.0])
-    @test length(pr.pass) == length(rf.pass) * 2 * (maximum(pr.ring) + 1) * 3
-    # the refined ePSF, at the starting nodes (L2 pixels 1 and 64), its window fit_rad
-    psf = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"); border = 4)
-    @test sort(unique(psf.grid_y)) == [1.0, 64.0] && sort(unique(psf.grid_x)) == [1.0, 64.0]
-    @test FITSIO.FITS(f -> FITSIO.read_header(f[1])["WINDOW"], joinpath(out, "psf.fits")) == 3
-    rec = TOML.parsefile(joinpath(out, "record.toml"))
-    @test rec["psf_start"]["file"] == basename(epsf) && rec["crds"]["context"] == "roman_0001.pmap" && rec["image"]["pixel_origin"] == 0
-    @test rec["options"]["images.roman"]["dq_flags"] == ["DO_NOT_USE", "NO_LIN_CORR", "HOT"] && haskey(rec["inputs"], "image r01_wfi02_f146_cal")
-    # products: each on the image's pixels, in the L2 layout with the file's GWCS; asking for one makes the image stale
-    write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
-                                            "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\"]\n")
-    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "products.toml"))))
-    @test code == 0 || (println(text); false)
-    pout = joinpath(dir, "runp", "photometry", "image", "r01_wfi02_f146_cal")
-    @test isfile(joinpath(pout, "residual.asdf")) && isfile(joinpath(pout, "model.asdf")) && !isfile(joinpath(pout, "rms.asdf"))
-    md = CrowdPhot.load_metadata(joinpath(pout, "model.asdf"); loader = :roman)
-    fmd = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf"))
-    @test (md.ny, md.nx) == (64, 64) && md.to_sky(10.0, 20.0) == fmd.to_sky(10.0, 20.0)
-    @test md.meta["crowdphot"]["product"] == "model" && md.meta["crowdphot"]["pixel_origin"] == 0 && md.meta["crowdphot"]["unit"] == "nJy per pixel"
-    @test md.meta["crowdphot"]["version"] == string(pkgversion(CrowdPhot))
-    model = permutedims(ASDF.load(joinpath(pout, "model.asdf"); extensions = true)["roman"]["data"][])
-    # in the catalog's units: a source's sum over the model is its fitted flux (an isolated star, its stamp holding the light)
-    pcat, _ = read_catalog(joinpath(pout, "catalog.parquet"))
-    k = argmax(pcat.flux_F146); y, x = round(Int, pcat.y[k]) + 1, round(Int, pcat.x[k]) + 1
-    @test isapprox(sum(model[y - 6:y + 6, x - 6:x + 6]), pcat.flux_F146[k]; rtol = 0.02)
-    @test all(maximum(model[round(Int, y) - 1:round(Int, y) + 1, round(Int, x) - 1:round(Int, x) + 1]) > 10 for (y, x) in stars)   # the stars are in the model
-    @test TOML.parsefile(joinpath(pout, "record.toml"))["options"]["photometry.image"]["products"] == ["model", "residual"]
-    write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
-                                            "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\", \"rms\"]\n")
-    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "products.toml")))
-    write(joinpath(dir, "bad.toml"), BASE * "[photometry.image]\nproducts = [\"resid\"]\n")
-    @test_throws "unknown \"resid\"; valid: \"residual\", \"model\", \"background\", \"rms\"" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
-    # finished, then stale when the starting PSF's choice changes
-    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
-    @test code == 0 && occursin("1 already finished", text)
-    write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf.refine]\nreserve_frac = 0.2\n[photometry.image.psf]\nspectral_type = \"A0V\"\n")
-    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
-    # the keys that moved, and a misspelled DQ flag, are errors before any work
-    write(joinpath(dir, "later.toml"), BASE * "[photometry.image.psf]\nbootstrap = \"empirical\"\n")
-    @test_throws "the bootstrap is now the table [photometry.image.psf.bootstrap], whose presence turns it on" run_stage(stage, load_config(joinpath(dir, "later.toml")))
-    write(joinpath(dir, "later.toml"), BASE * "[photometry.image.psf]\nnodes = [2, 2]\n")
-    @test_throws "[photometry.image.psf].nodes is now in [photometry.image.psf.bootstrap]" run_stage(stage, load_config(joinpath(dir, "later.toml")))
-    write(joinpath(dir, "dq.toml"), BASE * "[images.roman]\ndq_flags = [\"DO_NOT_USE\", \"SATURATD\"]\n")
-    @test_throws "unknown flag \"SATURATD\"" run_stage(stage, load_config(joinpath(dir, "dq.toml")))
-    # Vega magnitudes with Roman's own AB-Vega offsets, fetched from CRDS beside the ePSF; ST is not published
-    abv = joinpath(dir, "abvegaoffset.asdf")
-    ASDF.save(abv, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("reftype" => "ABVEGAOFFSET"),
-                                                      "data" => OrderedDict("F146" => OrderedDict("abvega_offset" => 1.03271)))))
-    asked = []
-    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, reftypes); Dict("epsf" => epsf, "abvegaoffset" => abv))
-    write(joinpath(dir, "vega.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"run_vega\"") * "[loop]\nmax_iter = 2\n[images.roman]\nmag_system = \"vega\"\n")
-    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "vega.toml"))))
-    @test code == 0 || (println(text); false)
-    vout = joinpath(dir, "run_vega", "photometry", "image", "r01_wfi02_f146_cal")
-    vcat_, vmeta = read_catalog(joinpath(vout, "catalog.parquet"))
-    @test only(asked) == ["epsf", "abvegaoffset"] && vmeta["mag_system"] == "Vega" && parse(Float64, vmeta["zeropoint"]) ≈ 31.4 - 1.03271
-    @test vmeta["zeropoint_source"] == "the AB-Vega offset of abvegaoffset.asdf, CRDS context roman_0001.pmap"
-    @test all(isapprox(m, 31.4 - 1.03271 - 2.5 * log10(f); atol = 1e-9) for (m, f) in zip(vcat_.mag_F146, vcat_.flux_F146) if f > 0)
-    vrec = TOML.parsefile(joinpath(vout, "record.toml"))
-    @test vrec["crds"]["abvegaoffset"] == "abvegaoffset.asdf" && vrec["options"]["images.roman"]["mag_system"] == "vega"
-    for (v, msg) in (("st", "Roman publishes no conversion to ST magnitudes"), ("vegamag", "mag_system must be \"ab\" or \"vega\""))
-        write(joinpath(dir, "msys.toml"), BASE * "[images.roman]\nmag_system = \"$v\"\n")
-        @test_throws msg CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "msys.toml")))
+    with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> (push!(asked, (; header, context, reftypes, mode)); Dict("epsf" => epsf))) do
+        stage = CrowdPhotCLI.STAGES["photometry image"]
+        code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+        @test code == 0 || (println(text); false)
+        # the fit's table of passes through the logger, between the stage's own lines
+        @test occursin("(1 of 1)", text) && occursin(r"pass +peaks +new", text) && occursin("PSF F146:", text) && occursin(r"wrote \d+ sources", text)
+        out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
+        @test sort(readdir(out)) == ["catalog.parquet", "history.parquet", "psf.fits", "psf_stars.parquet", "record.toml", "refine.parquet", "refine_profiles.parquet"]
+        # CRDS was asked with the file's metadata and its own context
+        a = only(asked)
+        @test a.context == "roman_0001.pmap" && a.reftypes == ["epsf"] && a.header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] == "F146"
+        @test a.mode === CrowdPhotCLI.default_mode()            # CRDS_MODE's, as CRDSClient's own default
+        # with CROWDPHOT_OFFLINE, CRDS is asked in its local mode, never contacting the server
+        write(joinpath(dir, "off.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"run_off\"") * "[loop]\nmax_iter = 1\n")
+        code, text = withenv(() -> capture(() -> run_stage(stage, load_config(joinpath(dir, "off.toml")))), "CROWDPHOT_OFFLINE" => "1")
+        @test (code == 0 || (println(text); false)) && last(asked).mode === :local
+        cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+        @test meta["band"] == "F146" && meta["pixel_origin"] == "0" && meta["sky_map"] == "wcs" && meta["image"] == "r01_wfi02_f146_cal"
+        @test :x in keys(cat) && :u ∉ keys(cat) && :nimg ∉ keys(cat) && :shift_chi2 ∉ keys(cat) && :flux_chi2_F146 ∉ keys(cat) && :mag_F146 in keys(cat)
+        # every star found where it is, in 0-based pixels
+        @test length(cat.x) == length(stars)
+        @test all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
+        # the sky positions are the file's WCS at the 1-based pixels, and their errors its scale (3e-5 deg/px, no rotation) times the pixels'
+        to_sky = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf")).to_sky
+        @test all(isapprox(collect(to_sky(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
+        @test all(isapprox(cat.ra_err[k], 3e-5 * cat.x_err[k]; rtol = 1e-3) && isapprox(cat.dec_err[k], 3e-5 * cat.y_err[k]; rtol = 1e-3) for k in eachindex(cat.x))
+        # the refinement's files: the last step's stars by source_id, a row per pass (one PSF group), and the profiles
+        ps, _ = read_catalog(joinpath(out, "psf_stars.parquet"))
+        @test 0 < length(ps.source_id) <= length(stars) && all(in(cat.source_id), ps.source_id) && count(ps.reserved) > 0 && !any(ps.reserved .& ps.fitted)
+        @test eltype(ps.source_id) == eltype(cat.source_id) && eltype(ps.reserved) == Bool && eltype(ps.dof) <: Integer
+        rf, _ = read_catalog(joinpath(out, "refine.parquet"))
+        hist, _ = read_catalog(joinpath(out, "history.parquet"))
+        @test rf.pass == hist.pass && all(==(1), rf.group) && all(>(0), rf.nsel) && all(isfinite, rf.chi2_reserve) && all(>(0), rf.iterations)
+        pr, _ = read_catalog(joinpath(out, "refine_profiles.parquet"))
+        @test Set(pr.sample) == Set(["fit", "reserve"]) && minimum(pr.ring) == 0 && Set(pr.snr_min) == Set([20.0, 50.0, 200.0])
+        @test length(pr.pass) == length(rf.pass) * 2 * (maximum(pr.ring) + 1) * 3
+        # the refined ePSF, at the starting nodes (L2 pixels 1 and 64), its window fit_rad
+        psf = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"); border = 4)
+        @test sort(unique(psf.grid_y)) == [1.0, 64.0] && sort(unique(psf.grid_x)) == [1.0, 64.0]
+        @test FITSIO.FITS(f -> FITSIO.read_header(f[1])["WINDOW"], joinpath(out, "psf.fits")) == 3
+        rec = TOML.parsefile(joinpath(out, "record.toml"))
+        @test rec["psf_start"]["file"] == basename(epsf) && rec["crds"]["context"] == "roman_0001.pmap" && rec["image"]["pixel_origin"] == 0
+        @test rec["options"]["images.roman"]["dq_flags"] == ["DO_NOT_USE", "NO_LIN_CORR", "HOT"] && haskey(rec["inputs"], "image r01_wfi02_f146_cal")
+        # products: each on the image's pixels, in the L2 layout with the file's GWCS; asking for one makes the image stale
+        write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
+                                                "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\"]\n")
+        code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "products.toml"))))
+        @test code == 0 || (println(text); false)
+        pout = joinpath(dir, "runp", "photometry", "image", "r01_wfi02_f146_cal")
+        @test isfile(joinpath(pout, "residual.asdf")) && isfile(joinpath(pout, "model.asdf")) && !isfile(joinpath(pout, "rms.asdf"))
+        md = CrowdPhot.load_metadata(joinpath(pout, "model.asdf"); loader = :roman)
+        fmd = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf"))
+        @test (md.ny, md.nx) == (64, 64) && md.to_sky(10.0, 20.0) == fmd.to_sky(10.0, 20.0)
+        @test md.meta["crowdphot"]["product"] == "model" && md.meta["crowdphot"]["pixel_origin"] == 0 && md.meta["crowdphot"]["unit"] == "nJy per pixel"
+        @test md.meta["crowdphot"]["version"] == string(pkgversion(CrowdPhot))
+        model = permutedims(ASDF.load(joinpath(pout, "model.asdf"); extensions = true)["roman"]["data"][])
+        # in the catalog's units: a source's sum over the model is its fitted flux (an isolated star, its stamp holding the light)
+        pcat, _ = read_catalog(joinpath(pout, "catalog.parquet"))
+        k = argmax(pcat.flux_F146); y, x = round(Int, pcat.y[k]) + 1, round(Int, pcat.x[k]) + 1
+        @test isapprox(sum(model[y - 6:y + 6, x - 6:x + 6]), pcat.flux_F146[k]; rtol = 0.02)
+        @test all(maximum(model[round(Int, y) - 1:round(Int, y) + 1, round(Int, x) - 1:round(Int, x) + 1]) > 10 for (y, x) in stars)   # the stars are in the model
+        @test TOML.parsefile(joinpath(pout, "record.toml"))["options"]["photometry.image"]["products"] == ["model", "residual"]
+        write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
+                                                "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\", \"rms\"]\n")
+        @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "products.toml")))
+        write(joinpath(dir, "bad.toml"), BASE * "[photometry.image]\nproducts = [\"resid\"]\n")
+        @test_throws "unknown \"resid\"; valid: \"residual\", \"model\", \"background\", \"rms\"" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+        # finished, then stale when the starting PSF's choice changes
+        code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+        @test code == 0 && occursin("1 already finished", text)
+        write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[photometry.image.psf.refine]\nreserve_frac = 0.2\n[photometry.image.psf]\nspectral_type = \"A0V\"\n")
+        @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
+        # the keys that moved, and a misspelled DQ flag, are errors before any work
+        write(joinpath(dir, "later.toml"), BASE * "[photometry.image.psf]\nbootstrap = \"empirical\"\n")
+        @test_throws "the bootstrap is now the table [photometry.image.psf.bootstrap], whose presence turns it on" run_stage(stage, load_config(joinpath(dir, "later.toml")))
+        write(joinpath(dir, "later.toml"), BASE * "[photometry.image.psf]\nnodes = [2, 2]\n")
+        @test_throws "[photometry.image.psf].nodes is now in [photometry.image.psf.bootstrap]" run_stage(stage, load_config(joinpath(dir, "later.toml")))
+        write(joinpath(dir, "dq.toml"), BASE * "[images.roman]\ndq_flags = [\"DO_NOT_USE\", \"SATURATD\"]\n")
+        @test_throws "unknown flag \"SATURATD\"" run_stage(stage, load_config(joinpath(dir, "dq.toml")))
+        # Vega magnitudes with Roman's own AB-Vega offsets, fetched from CRDS beside the ePSF; ST is not published
+        abv = joinpath(dir, "abvegaoffset.asdf")
+        ASDF.save(abv, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("reftype" => "ABVEGAOFFSET"),
+                                                          "data" => OrderedDict("F146" => OrderedDict("abvega_offset" => 1.03271)))))
+        asked = []
+        CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> (push!(asked, reftypes); Dict("epsf" => epsf, "abvegaoffset" => abv))
+        write(joinpath(dir, "vega.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"run_vega\"") * "[loop]\nmax_iter = 2\n[images.roman]\nmag_system = \"vega\"\n")
+        code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "vega.toml"))))
+        @test code == 0 || (println(text); false)
+        vout = joinpath(dir, "run_vega", "photometry", "image", "r01_wfi02_f146_cal")
+        vcat_, vmeta = read_catalog(joinpath(vout, "catalog.parquet"))
+        @test only(asked) == ["epsf", "abvegaoffset"] && vmeta["mag_system"] == "Vega" && parse(Float64, vmeta["zeropoint"]) ≈ 31.4 - 1.03271
+        @test vmeta["zeropoint_source"] == "the AB-Vega offset of abvegaoffset.asdf, CRDS context roman_0001.pmap"
+        @test all(isapprox(m, 31.4 - 1.03271 - 2.5 * log10(f); atol = 1e-9) for (m, f) in zip(vcat_.mag_F146, vcat_.flux_F146) if f > 0)
+        vrec = TOML.parsefile(joinpath(vout, "record.toml"))
+        @test vrec["crds"]["abvegaoffset"] == "abvegaoffset.asdf" && vrec["options"]["images.roman"]["mag_system"] == "vega"
+        for (v, msg) in (("st", "Roman publishes no conversion to ST magnitudes"), ("vegamag", "mag_system must be \"ab\" or \"vega\""))
+            write(joinpath(dir, "msys.toml"), BASE * "[images.roman]\nmag_system = \"$v\"\n")
+            @test_throws msg CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "msys.toml")))
+        end
+        CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> Dict("epsf" => epsf)
+        # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
+        # is asked (resolving a date or "latest" is CRDSClient's)
+        ctx(c) = (write(joinpath(dir, "ctx.toml"), BASE * "[images.roman]\ncrds_context = \"$c\"\n"); CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "ctx.toml"))))
+        @test ctx("roman_0093.pmap")[2]["crds_context"] == "roman_0093.pmap"
+        # a context only the server resolves is an error offline, before CRDS is asked
+        @test_throws "is resolved by CRDS's server, and CROWDPHOT_OFFLINE forbids contacting it" withenv(() -> ctx("latest"), "CROWDPHOT_OFFLINE" => "1")
+        @test_throws "a date such as \"2026-11-30\" (UTC), or \"latest\", not \"newest\"" ctx("newest")
+        @test_throws "or \"latest\", not \"2026-13-01\"" ctx("2026-13-01")
     end
-    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> Dict("epsf" => epsf)
-    # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
-    # is asked (resolving a date or "latest" is CRDSClient's)
-    ctx(c) = (write(joinpath(dir, "ctx.toml"), BASE * "[images.roman]\ncrds_context = \"$c\"\n"); CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "ctx.toml"))))
-    @test ctx("roman_0093.pmap")[2]["crds_context"] == "roman_0093.pmap"
-    @test_throws "a date such as \"2026-11-30\" (UTC), or \"latest\", not \"newest\"" ctx("newest")
-    @test_throws "or \"latest\", not \"2026-13-01\"" ctx("2026-13-01")
-    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 
 include(joinpath(@__DIR__, "..", "..", "test", "psf", "stdpsf_file.jl"))      # write_stdpsf_file
@@ -998,50 +1014,51 @@ end
     FITSIO.FITS(f -> write(f, zeros(Float32, 5, 5)), joinpath(dir, "psfs", "plain.fits"), "w")
     @test_throws "is in no known format" CrowdPhotCLI.psf_file_format(joinpath(dir, "psfs", "plain.fits"))
     asked = []
-    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] => reftypes); Dict("epsf" => epsf))
-    stage = CrowdPhotCLI.STAGES["photometry image"]
-    function conf(name, psf; images = "r01_wfi02_f146_cal.asdf\n", run = "run")
-        write(joinpath(dir, "images.txt"), images)
-        write(joinpath(dir, name), replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"") * "[loop]\nmax_iter = 2\n[photometry.image.psf]\n" * psf)
-        return load_config(joinpath(dir, name))
+    with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> (push!(asked, header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] => reftypes); Dict("epsf" => epsf))) do
+        stage = CrowdPhotCLI.STAGES["photometry image"]
+        function conf(name, psf; images = "r01_wfi02_f146_cal.asdf\n", run = "run")
+            write(joinpath(dir, "images.txt"), images)
+            write(joinpath(dir, name), replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"") * "[loop]\nmax_iter = 2\n[photometry.image.psf]\n" * psf)
+            return load_config(joinpath(dir, name))
+        end
+        # a path with the image's band and detector: the STDPSF file, CRDS not asked
+        code, text = capture(() -> run_stage(stage, conf("file.toml", "file = \"psfs/{band}_{detector}.fits\"\n")))
+        @test code == 0 || (println(text); false)
+        @test occursin("PSF F146_WFI02.fits (stdpsf), 4 nodes", text) && isempty(asked)
+        out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
+        cat, _ = read_catalog(joinpath(out, "catalog.parquet"))
+        @test length(cat.x) == length(stars) && all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
+        rec = TOML.parsefile(joinpath(out, "record.toml"))
+        @test rec["psf_start"] == Dict("kind" => "file", "file" => stdpsf, "format" => "stdpsf") && !haskey(rec, "crds")
+        @test haskey(rec["inputs"], "psf file $stdpsf") && !haskey(rec["options"]["photometry.image.psf"], "file")
+        # the file's content is an input: changed, the image is stale, and the message names the file
+        FITSIO.FITS(stdpsf, "r+") do f
+            FITSIO.write_key(f[1], "COMMENT", "changed")
+        end
+        @test_throws "input psf file $stdpsf: changed" run_stage(stage, conf("file.toml", "file = \"psfs/{band}_{detector}.fits\"\n"))
+        # a table by band: an image whose band the table lacks starts from its CRDS ePSF, with a line saying so
+        both = "r01_wfi02_f146_cal.asdf\nr02_wfi02_f158_cal.asdf\n"
+        code, text = capture(() -> run_stage(stage, conf("table.toml", "file = {F146 = \"psfs/grid.fits\"}\n"; images = both, run = "run_table")))
+        @test code == 0 || (println(text); false)
+        @test occursin("PSF grid.fits (stpsf)", text) && occursin("band F158 is not in [photometry.image.psf].file: starting from its CRDS ePSF", text)
+        @test asked == ["F158" => ["epsf"]]
+        r2 = TOML.parsefile(joinpath(dir, "run_table", "photometry", "image", "r02_wfi02_f158_cal", "record.toml"))
+        @test r2["psf_start"]["kind"] == "crds" && !any(startswith("psf file"), keys(r2["inputs"]))
+        # before any work: a band no image is in, a missing file, a placeholder of no meaning, and a format of none
+        @test_throws "no image of the run is in band F062 (the run's bands: F146, F158)" run_stage(stage, conf("bad.toml", "file = {F062 = \"psfs/grid.fits\"}\n"; images = both))
+        @test_throws "1 file is not found:\n  image r01_wfi02_f146_cal: $(joinpath(dir, "psfs", "r01_wfi02_f146_cal.fits")) (its PSF)" run_stage(stage, conf("bad.toml", "file = \"psfs/{name}.fits\"\n"))
+        @test_throws "has {filter}; a path may contain only {name}, {band} and {detector}" run_stage(stage, conf("bad.toml", "file = \"psfs/{filter}.fits\"\n"))
+        @test_throws "is in no known format" run_stage(stage, conf("bad.toml", "file = \"psfs/plain.fits\"\n"))
+        @test_throws "format must be one of \"stpsf\", \"stdpsf\", \"roman\", not \"fits\"" run_stage(stage, conf("bad.toml", "file = \"psfs/grid.fits\"\nformat = \"fits\"\n"))
+        @test !isdir(joinpath(dir, "run", "photometry", "image", "r02_wfi02_f158_cal"))
     end
-    # a path with the image's band and detector: the STDPSF file, CRDS not asked
-    code, text = capture(() -> run_stage(stage, conf("file.toml", "file = \"psfs/{band}_{detector}.fits\"\n")))
-    @test code == 0 || (println(text); false)
-    @test occursin("PSF F146_WFI02.fits (stdpsf), 4 nodes", text) && isempty(asked)
-    out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
-    cat, _ = read_catalog(joinpath(out, "catalog.parquet"))
-    @test length(cat.x) == length(stars) && all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
-    rec = TOML.parsefile(joinpath(out, "record.toml"))
-    @test rec["psf_start"] == Dict("kind" => "file", "file" => stdpsf, "format" => "stdpsf") && !haskey(rec, "crds")
-    @test haskey(rec["inputs"], "psf file $stdpsf") && !haskey(rec["options"]["photometry.image.psf"], "file")
-    # the file's content is an input: changed, the image is stale, and the message names the file
-    FITSIO.FITS(stdpsf, "r+") do f
-        FITSIO.write_key(f[1], "COMMENT", "changed")
-    end
-    @test_throws "input psf file $stdpsf: changed" run_stage(stage, conf("file.toml", "file = \"psfs/{band}_{detector}.fits\"\n"))
-    # a table by band: an image whose band the table lacks starts from its CRDS ePSF, with a line saying so
-    both = "r01_wfi02_f146_cal.asdf\nr02_wfi02_f158_cal.asdf\n"
-    code, text = capture(() -> run_stage(stage, conf("table.toml", "file = {F146 = \"psfs/grid.fits\"}\n"; images = both, run = "run_table")))
-    @test code == 0 || (println(text); false)
-    @test occursin("PSF grid.fits (stpsf)", text) && occursin("band F158 is not in [photometry.image.psf].file: starting from its CRDS ePSF", text)
-    @test asked == ["F158" => ["epsf"]]
-    r2 = TOML.parsefile(joinpath(dir, "run_table", "photometry", "image", "r02_wfi02_f158_cal", "record.toml"))
-    @test r2["psf_start"]["kind"] == "crds" && !any(startswith("psf file"), keys(r2["inputs"]))
-    # before any work: a band no image is in, a missing file, a placeholder of no meaning, and a format of none
-    @test_throws "no image of the run is in band F062 (the run's bands: F146, F158)" run_stage(stage, conf("bad.toml", "file = {F062 = \"psfs/grid.fits\"}\n"; images = both))
-    @test_throws "1 file is not found:\n  image r01_wfi02_f146_cal: $(joinpath(dir, "psfs", "r01_wfi02_f146_cal.fits")) (its PSF)" run_stage(stage, conf("bad.toml", "file = \"psfs/{name}.fits\"\n"))
-    @test_throws "has {filter}; a path may contain only {name}, {band} and {detector}" run_stage(stage, conf("bad.toml", "file = \"psfs/{filter}.fits\"\n"))
-    @test_throws "is in no known format" run_stage(stage, conf("bad.toml", "file = \"psfs/plain.fits\"\n"))
-    @test_throws "format must be one of \"stpsf\", \"stdpsf\", \"roman\", not \"fits\"" run_stage(stage, conf("bad.toml", "file = \"psfs/grid.fits\"\nformat = \"fits\"\n"))
-    @test !isdir(joinpath(dir, "run", "photometry", "image", "r02_wfi02_f158_cal"))
-    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 
 # A synthetic FITS image laid out as HST's: 64 x 64, 9 Gaussian stars of σ = 1 px (as `synthetic_roman`'s), its band,
 # times, instrument and detector in the primary header, the science HDU (SCI) with a TAN WCS, BUNIT and INHERIT = T, and
 # its errors in ERR.
-function synthetic_fits(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, name = "f01_flt")
+# `primary`: cards added to the primary header; `dq`: a DQ extension (int16 zeros), as a WFC3/IR _flt file has.
+function synthetic_fits(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, name = "f01_flt", primary = Dict{String, Any}(), dq = false)
     stars = [(y, x) for y in (16.3, 32.6, 48.2) for x in (15.7, 31.4, 47.9)]
     sub = ((1:10) .- 5.5) ./ 10
     g(y, x) = sum(exp(-((y + a)^2 + (x + b)^2) / (2σ^2)) for a in sub, b in sub) / (100 * 2π * σ^2)
@@ -1054,10 +1071,11 @@ function synthetic_fits(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10
     mkpath(joinpath(dir, "data"))
     path = joinpath(dir, "data", name * ".fits")
     FITSIO.FITS(path, "w") do f
-        write(f, zeros(Float32, 1); header = hdr(Dict{String, Any}("FILTER" => "F160W", "EXPSTART" => 60000.25, "EXPTIME" => 100.0,
-                                                                     "INSTRUME" => "TESTCAM", "DETECTOR" => "D1")))
+        write(f, zeros(Float32, 1); header = hdr(merge(Dict{String, Any}("FILTER" => "F160W", "EXPSTART" => 60000.25, "EXPTIME" => 100.0,
+                                                                           "INSTRUME" => "TESTCAM", "DETECTOR" => "D1"), primary)))
         write(f, permutedims(data); header = hdr(sci), name = "SCI")
         write(f, permutedims(Float32.(err)); name = "ERR")
+        dq && write(f, zeros(Int16, nx, ny); name = "DQ")
     end
     return stars, path
 end
@@ -1071,132 +1089,192 @@ end
     stpsf = joinpath(dir, "psfs", "grid.fits")
     CrowdPhot.PSF.write_stpsf(stpsf, CrowdPhot.Roman.crds_gridded_epsf(epsf))      # its nodes at the image's 1-based pixels 1 and 64
     asked = []
-    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> (push!(asked, reftypes); Dict("epsf" => epsf))
+    with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> (push!(asked, reftypes); Dict("epsf" => epsf))) do
+        stage = CrowdPhotCLI.STAGES["photometry image"]
+        generic = "[images.generic_fits]\nscience = \"SCI\"\nstart_time_key = \"EXPSTART\"\nexposure_time_key = \"EXPTIME\"\n" *
+                  "[images.generic_fits.errors]\nsource = \"map\"\nmap = \"ERR\"\ntype = \"rms\"\n"
+        function conf(name, extra; images = "f01_flt.fits\n", run = "run", loader = "auto")
+            write(joinpath(dir, "images.txt"), images)
+            base = replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"", "data_dir = \"data\"" => "data_dir = \"data\"\nloader = \"$loader\"")
+            write(joinpath(dir, name), base * "[loop]\nmax_iter = 2\n" * extra)
+            return load_config(joinpath(dir, name))
+        end
+        # a FITS image from an STDPSF file, its band and times inherited from the primary header, its errors from ERR
+        psf = "[photometry.image]\nproducts = [\"residual\", \"model\"]\n[photometry.image.psf]\nfile = \"psfs/{band}.fits\"\n"
+        code, text = capture(() -> run_stage(stage, conf("fits.toml", generic * psf; loader = "generic_fits")))
+        @test code == 0 || (println(text); false)
+        @test occursin("F160W, 64 x 64 px; PSF F160W.fits (stdpsf), 4 nodes", text) && isempty(asked)
+        out = joinpath(dir, "run", "photometry", "image", "f01_flt")
+        cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+        # positions in the FITS WCS's 1-based pixels; magnitudes instrumental, in the image's units
+        @test meta["pixel_origin"] == "1" && meta["flux_unit"] == "ELECTRONS/S" && meta["mag_system"] == "instrumental"
+        @test length(cat.x) == length(stars) && all(any(abs(cat.y[k] - y) < 0.05 && abs(cat.x[k] - x) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
+        @test isapprox(abs(parse(Float64, meta["epoch"]) - (60000.25 + 50 / 86400)) * 86400, 0; atol = 1)        # EXPSTART plus half of EXPTIME (UTC)
+        rec = TOML.parsefile(joinpath(out, "record.toml"))
+        @test rec["psf_start"] == Dict("kind" => "file", "file" => stdpsf, "format" => "stdpsf") && !haskey(rec, "crds")
+        @test rec["image"]["loader"] == "generic_fits" && rec["image"]["pixel_origin"] == 1 && isnan(rec["image"]["jy_per_unit"])
+        @test rec["options"]["images.generic_fits"]["errors"] == Dict("source" => "map", "map" => "ERR", "type" => "rms") && !haskey(rec["options"], "images.roman")
+        # the products: FITS, with the image's WCS, in the catalog's units per pixel; psf.fits at the image's own pixels
+        md = CrowdPhot.GenericFITS.load_metadata(fits; science = "SCI")
+        for p in ("residual", "model")
+            pm = CrowdPhot.GenericFITS.load_metadata(joinpath(out, "$p.fits"))
+            @test (pm.ny, pm.nx) == (64, 64) && pm.to_sky(10.0, 20.0) == md.to_sky(10.0, 20.0)
+            @test pm.meta["PRODUCT"] == p && pm.meta["BUNIT"] == "ELECTRONS/S per pixel" && pm.meta["PIXORIG"] == 1 && pm.meta["IMAGE"] == "f01_flt"
+            @test pm.meta["ORIGIN"] == "CrowdPhot" && pm.meta["CRPHTVER"] == string(pkgversion(CrowdPhot))
+        end
+        g = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"))
+        @test sort(unique(g.grid_y)) == [1.0, 64.0] && FITSIO.FITS(f -> FITSIO.read_header(f[1])["INSTRUME"], joinpath(out, "psf.fits")) == "TESTCAM"
+        # a mixed run: each file to its loader; the Roman image's band is not in the table, so it starts from CRDS
+        both = "f01_flt.fits\nr01_wfi02_f146_cal.asdf\n"
+        code, text = capture(() -> run_stage(stage, conf("mixed.toml", generic * "[photometry.image.psf]\nfile = {F160W = \"psfs/grid.fits\"}\n"; images = both, run = "run_mixed")))
+        @test code == 0 || (println(text); false)
+        @test occursin("PSF grid.fits (stpsf)", text) && occursin("band F146 is not in [photometry.image.psf].file: starting from its CRDS ePSF", text) && asked == [["epsf"]]
+        rm_ = TOML.parsefile(joinpath(dir, "run_mixed", "photometry", "image", "f01_flt", "record.toml"))
+        @test haskey(rm_["options"], "images.roman") && haskey(rm_["options"], "images.generic_fits")
+        # a mask file is an input: edited, the image is stale
+        FITSIO.FITS(f -> write(f, zeros(Int16, 64, 64)), joinpath(dir, "mask_f01_flt.fits"), "w")
+        masked = replace(generic, "[images.generic_fits.errors]" => "bad_pixels = \"mask_{name}.fits\"\n[images.generic_fits.errors]")
+        code, text = capture(() -> run_stage(stage, conf("mask.toml", masked * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"; run = "run_mask")))
+        @test code == 0 || (println(text); false)
+        FITSIO.FITS(f -> write(f, ones(Int16, 64, 64)), joinpath(dir, "mask_f01_flt.fits"), "w")
+        @test_throws "input bad_pixels file $(joinpath(dir, "mask_f01_flt.fits")): changed" run_stage(stage, conf("mask.toml", masked * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"; run = "run_mask"))
+        # before any work: a FITS image has no default PSF; its errors' table is required; a missing mask; a source of none
+        @test_throws "image f01_flt is a FITS image, which has no default starting PSF: [photometry.image.psf].file or model must give one" run_stage(stage, conf("bad.toml", generic))
+        @test_throws "(its band F160W is not in the file table)" run_stage(stage, conf("bad.toml", generic * "[photometry.image.psf]\nfile = {F146 = \"psfs/grid.fits\"}\n"; images = both))
+        noerr = "[images.generic_fits]\nscience = \"SCI\"\n[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"
+        @test_throws "[images.generic_fits.errors] is required" run_stage(stage, conf("bad.toml", noerr))
+        @test_throws "1 file is not found:\n  image f01_flt: $(joinpath(dir, "nomask.fits")) (bad_pixels)" run_stage(stage, conf("bad.toml",
+            replace(generic, "[images.generic_fits.errors]" => "bad_pixels = \"nomask.fits\"\n[images.generic_fits.errors]") * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"))
+        @test_throws "HDU 9 of [images.generic_fits] is not in its file" run_stage(stage, conf("bad.toml", replace(generic, "map = \"ERR\"" => "map = 9") * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"))
+        # computed errors use the run-wide [loop.background], recorded with them
+        measured = replace(generic, "source = \"map\"\nmap = \"ERR\"\ntype = \"rms\"" => "source = \"measured\"\npoisson = false")
+        s, rec = CrowdPhotCLI.generic_loader_settings(conf("bkg.toml", measured * "[loop.background]\nbkg_box_size = 16\n[photometry.image.loop.background]\nbkg_box_size = 32\n"))
+        @test s.background.bkg_box_size == (16, 16) && rec["errors"]["background"]["bkg_box_size"] == [16, 16] && rec["errors"]["poisson"] == false
+        @test_throws "source must be \"map\", \"measured\" or \"detector\", not \"guess\"" run_stage(stage, conf("bad.toml", replace(generic, "source = \"map\"" => "source = \"guess\"")))
+    end
+end
+
+@testset "photometry image: WFC3/IR exposures" begin
+    dir = mktempdir()
+    wfc3 = Dict{String, Any}("TELESCOP" => "HST", "INSTRUME" => "WFC3", "DETECTOR" => "IR", "PHOTFNU" => 1.5e-7, "PHOTFLAM" => 1.9e-20)
+    stars, flt = synthetic_fits(dir; name = "i01_flt", primary = wfc3, dq = true)
+    mkpath(joinpath(dir, "psfs"))
+    synthetic_stdpsf(joinpath(dir, "psfs", "F160W.fits"))
+    # CrowdPhot's cache, holding STScI's encircled-energy table (the registry's WFC3IR_EE) but no PSF
+    cp(joinpath(@__DIR__, "..", "..", "test", "observatories", "data", "ir_ee_corrections.txt"), joinpath(mkpath(joinpath(dir, "cache", "wfc3ir")), "WFC3IR_EE.txt"))
     stage = CrowdPhotCLI.STAGES["photometry image"]
-    generic = "[images.generic_fits]\nscience = \"SCI\"\nstart_time_key = \"EXPSTART\"\nexposure_time_key = \"EXPTIME\"\n" *
-              "[images.generic_fits.errors]\nsource = \"map\"\nmap = \"ERR\"\ntype = \"rms\"\n"
-    function conf(name, extra; images = "f01_flt.fits\n", run = "run", loader = "auto")
-        write(joinpath(dir, "images.txt"), images)
-        base = replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"", "data_dir = \"data\"" => "data_dir = \"data\"\nloader = \"$loader\"")
-        write(joinpath(dir, name), base * "[loop]\nmax_iter = 2\n" * extra)
+    function conf(name, extra; run = "run")
+        write(joinpath(dir, "images.txt"), "i01_flt.fits\n")
+        write(joinpath(dir, name), replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"") * "[loop]\nmax_iter = 2\n" * extra)
         return load_config(joinpath(dir, name))
     end
-    # a FITS image from an STDPSF file, its band and times inherited from the primary header, its errors from ERR
-    psf = "[photometry.image]\nproducts = [\"residual\", \"model\"]\n[photometry.image.psf]\nfile = \"psfs/{band}.fits\"\n"
-    code, text = capture(() -> run_stage(stage, conf("fits.toml", generic * psf; loader = "generic_fits")))
-    @test code == 0 || (println(text); false)
-    @test occursin("F160W, 64 x 64 px; PSF F160W.fits (stdpsf), 4 nodes", text) && isempty(asked)
-    out = joinpath(dir, "run", "photometry", "image", "f01_flt")
-    cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
-    # positions in the FITS WCS's 1-based pixels; magnitudes instrumental, in the image's units
-    @test meta["pixel_origin"] == "1" && meta["flux_unit"] == "ELECTRONS/S" && meta["mag_system"] == "instrumental"
-    @test length(cat.x) == length(stars) && all(any(abs(cat.y[k] - y) < 0.05 && abs(cat.x[k] - x) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
-    @test isapprox(abs(parse(Float64, meta["epoch"]) - (60000.25 + 50 / 86400)) * 86400, 0; atol = 1)        # EXPSTART plus half of EXPTIME (UTC)
-    rec = TOML.parsefile(joinpath(out, "record.toml"))
-    @test rec["psf_start"] == Dict("kind" => "file", "file" => stdpsf, "format" => "stdpsf") && !haskey(rec, "crds")
-    @test rec["image"]["loader"] == "generic_fits" && rec["image"]["pixel_origin"] == 1 && isnan(rec["image"]["jy_per_unit"])
-    @test rec["options"]["images.generic_fits"]["errors"] == Dict("source" => "map", "map" => "ERR", "type" => "rms") && !haskey(rec["options"], "images.roman")
-    # the products: FITS, with the image's WCS, in the catalog's units per pixel; psf.fits at the image's own pixels
-    md = CrowdPhot.GenericFITS.load_metadata(fits; science = "SCI")
-    for p in ("residual", "model")
-        pm = CrowdPhot.GenericFITS.load_metadata(joinpath(out, "$p.fits"))
-        @test (pm.ny, pm.nx) == (64, 64) && pm.to_sky(10.0, 20.0) == md.to_sky(10.0, 20.0)
-        @test pm.meta["PRODUCT"] == p && pm.meta["BUNIT"] == "ELECTRONS/S per pixel" && pm.meta["PIXORIG"] == 1 && pm.meta["IMAGE"] == "f01_flt"
-        @test pm.meta["ORIGIN"] == "CrowdPhot" && pm.meta["CRPHTVER"] == string(pkgversion(CrowdPhot))
+    @test CrowdPhot.image_loader(flt) === :wfc3ir
+    # a pixel area map of 1s the image's size in place of STScI's: its own registry entry, in the cache, the real one restored after
+    pam = joinpath(dir, "pam.fits")
+    FITSIO.FITS(g -> (write(g, zeros(Float32, 1)); write(g, ones(Float32, 64, 64))), pam, "w")
+    cp(pam, joinpath(dir, "cache", "wfc3ir", "WFC3IR_PAM.fits"))
+    REG = CrowdPhot.ReferenceData.REGISTRY
+    real_pam = REG["WFC3IR_PAM"]
+    REG["WFC3IR_PAM"] = CrowdPhot.ReferenceData.DataFile(url = "file://" * pam, sha256 = bytes2hex(open(CrowdPhotCLI.sha256, pam)), filename = "ir_wfc3_map.fits",
+                                                         bytes = filesize(pam), description = "", credit = "")
+    try
+        withenv("CROWDPHOT_CACHE_WRITABLE" => joinpath(dir, "cache"), "CROWDPHOT_CACHE_READONLY" => nothing, "CROWDPHOT_OFFLINE" => "1") do
+            # chosen by its content; total fluxes in nJy, Vega magnitudes by STScI's published offset
+            code, text = capture(() -> run_stage(stage, conf("w.toml", "[images.wfc3ir]\nmag_system = \"vega\"\n[photometry.image.psf]\nfile = \"psfs/{band}.fits\"\n")))
+            @test code == 0 || (println(text); false)
+            out = joinpath(dir, "run", "photometry", "image", "i01_flt")
+            cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+            rec = TOML.parsefile(joinpath(out, "record.toml"))
+            a = rec["psf_calibration"]
+            ee = a["encircled_energy"]
+            @test occursin("PSF calibrated for total fluxes: each node scaled to $(round(ee; digits = 4)) within 5.5 px", text) && a["table"] == "WFC3IR_EE" && a["radius"] == 5.5
+            @test length(a["node_scale"]) == 4 && !haskey(a, "node_scale_after_refinement")      # no refinement here
+            @test meta["pixel_area_map"] == "WFC3IR_PAM" && rec["image"]["pixel_area_map"] == "WFC3IR_PAM" && occursin("WFC3IR_EE", meta["psf_calibration"])
+            @test meta["flux_unit"] == "nJy" && meta["mag_system"] == "Vega"
+            # psf.fits in the start's normalization (the STDPSF file's own), the calibration undone
+            @test sort(sum.(getfield.(CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits")).psfs, :data))) ≈
+                  sort(sum.(getfield.(CrowdPhot.PSF.read_stdpsf(joinpath(dir, "psfs", "F160W.fits")).psfs, :data))) rtol = 1e-5
+            @test parse(Float64, meta["zeropoint"]) ≈ 31.4 - (25.941 - 24.667) && occursin("WFC3IR_ZEROPOINTS_2024", meta["zeropoint_source"])
+            @test rec["image"]["loader"] == "wfc3ir" && rec["image"]["jy_per_unit"] == 1.5e-7 && rec["options"]["images.wfc3ir"]["reference_set"] == "wfc3ir_v1"
+            # each star's flux: its 2000 e-/s in nJy (PHOTFNU), all within 5.5 px, over the encircled energy there
+            r = sort(cat.flux_F160W ./ (2000 * 1.5e-7 * 1e9))
+            @test length(r) == length(stars) && isapprox(r[5], 1 / ee; rtol = 0.02)
+            # the default PSF, offline and not cached: the image fails, naming the file
+            code, text = capture(() -> run_stage(stage, conf("d.toml", ""; run = "run_d")))
+            @test code == 1 && occursin("the reference file STDPSF_WFC3IR_F160W (STDPSF_WFC3IR_F160W.fits) is not in CrowdPhot's cache, and CROWDPHOT_OFFLINE forbids downloading it", text)
+        end
+    finally
+        REG["WFC3IR_PAM"] = real_pam       # restored even when a test throws
     end
-    g = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"))
-    @test sort(unique(g.grid_y)) == [1.0, 64.0] && FITSIO.FITS(f -> FITSIO.read_header(f[1])["INSTRUME"], joinpath(out, "psf.fits")) == "TESTCAM"
-    # a mixed run: each file to its loader; the Roman image's band is not in the table, so it starts from CRDS
-    both = "f01_flt.fits\nr01_wfi02_f146_cal.asdf\n"
-    code, text = capture(() -> run_stage(stage, conf("mixed.toml", generic * "[photometry.image.psf]\nfile = {F160W = \"psfs/grid.fits\"}\n"; images = both, run = "run_mixed")))
-    @test code == 0 || (println(text); false)
-    @test occursin("PSF grid.fits (stpsf)", text) && occursin("band F146 is not in [photometry.image.psf].file: starting from its CRDS ePSF", text) && asked == [["epsf"]]
-    rm_ = TOML.parsefile(joinpath(dir, "run_mixed", "photometry", "image", "f01_flt", "record.toml"))
-    @test haskey(rm_["options"], "images.roman") && haskey(rm_["options"], "images.generic_fits")
-    # a mask file is an input: edited, the image is stale
-    FITSIO.FITS(f -> write(f, zeros(Int16, 64, 64)), joinpath(dir, "mask_f01_flt.fits"), "w")
-    masked = replace(generic, "[images.generic_fits.errors]" => "bad_pixels = \"mask_{name}.fits\"\n[images.generic_fits.errors]")
-    code, text = capture(() -> run_stage(stage, conf("mask.toml", masked * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"; run = "run_mask")))
-    @test code == 0 || (println(text); false)
-    FITSIO.FITS(f -> write(f, ones(Int16, 64, 64)), joinpath(dir, "mask_f01_flt.fits"), "w")
-    @test_throws "input bad_pixels file $(joinpath(dir, "mask_f01_flt.fits")): changed" run_stage(stage, conf("mask.toml", masked * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"; run = "run_mask"))
-    # before any work: a FITS image has no default PSF; its errors' table is required; a missing mask; a source of none
-    @test_throws "image f01_flt is a FITS image, which has no default starting PSF: [photometry.image.psf].file or model must give one" run_stage(stage, conf("bad.toml", generic))
-    @test_throws "(its band F160W is not in the file table)" run_stage(stage, conf("bad.toml", generic * "[photometry.image.psf]\nfile = {F146 = \"psfs/grid.fits\"}\n"; images = both))
-    noerr = "[images.generic_fits]\nscience = \"SCI\"\n[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"
-    @test_throws "[images.generic_fits.errors] is required" run_stage(stage, conf("bad.toml", noerr))
-    @test_throws "1 file is not found:\n  image f01_flt: $(joinpath(dir, "nomask.fits")) (bad_pixels)" run_stage(stage, conf("bad.toml",
-        replace(generic, "[images.generic_fits.errors]" => "bad_pixels = \"nomask.fits\"\n[images.generic_fits.errors]") * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"))
-    @test_throws "HDU 9 of [images.generic_fits] is not in its file" run_stage(stage, conf("bad.toml", replace(generic, "map = \"ERR\"" => "map = 9") * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"))
-    # computed errors use the run-wide [loop.background], recorded with them
-    measured = replace(generic, "source = \"map\"\nmap = \"ERR\"\ntype = \"rms\"" => "source = \"measured\"\npoisson = false")
-    s, rec = CrowdPhotCLI.generic_loader_settings(conf("bkg.toml", measured * "[loop.background]\nbkg_box_size = 16\n[photometry.image.loop.background]\nbkg_box_size = 32\n"))
-    @test s.background.bkg_box_size == (16, 16) && rec["errors"]["background"]["bkg_box_size"] == [16, 16] && rec["errors"]["poisson"] == false
-    @test_throws "source must be \"map\", \"measured\" or \"detector\", not \"guess\"" run_stage(stage, conf("bad.toml", replace(generic, "source = \"map\"" => "source = \"guess\"")))
-    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
+    # the options, checked before any work
+    s(extra) = CrowdPhotCLI.wfc3ir_loader_settings(conf("e.toml", extra))
+    @test s("")[2] == Dict("dq_flags" => ["SOFTERR", "DATALOST", "DETECTORPROB", "SATPIXEL", "BADZERO", "HOTPIX", "UNSTABLE", "BADBIAS"], "mag_system" => "ab", "reference_set" => "wfc3ir_v1")
+    @test_throws "[images.wfc3ir].dq_flags: unknown flag \"HOT\"" s("[images.wfc3ir]\ndq_flags = [\"HOT\"]\n")
+    @test_throws "[images.wfc3ir].mag_system must be \"ab\", \"vega\" or \"st\", not \"johnson\"" s("[images.wfc3ir]\nmag_system = \"johnson\"\n")
+    @test_throws "[images.wfc3ir].reference_set: \"wfc3ir_v9\" is not a reference set of the wfc3ir loader" s("[images.wfc3ir]\nreference_set = \"wfc3ir_v9\"\n")
 end
 
 @testset "photometry image: model, broaden and bootstrap" begin
     dir = mktempdir()
     # bright stars, for the bootstrap's PSF stars (S/N above its snr_min, 100)
     stars, epsf = synthetic_roman(dir; flux = 2.0e5)
-    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> Dict("epsf" => epsf)
-    stage = CrowdPhotCLI.STAGES["photometry image"]
-    function conf(name, extra; run = "run")
-        write(joinpath(dir, "images.txt"), "r01_wfi02_f146_cal.asdf\n")
-        write(joinpath(dir, name), replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"") * "[loop]\nmax_iter = 2\n" * extra)
-        return load_config(joinpath(dir, name))
+    with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> Dict("epsf" => epsf)) do
+        stage = CrowdPhotCLI.STAGES["photometry image"]
+        function conf(name, extra; run = "run")
+            write(joinpath(dir, "images.txt"), "r01_wfi02_f146_cal.asdf\n")
+            write(joinpath(dir, name), replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"") * "[loop]\nmax_iter = 2\n" * extra)
+            return load_config(joinpath(dir, name))
+        end
+        out(run) = joinpath(dir, run, "photometry", "image", "r01_wfi02_f146_cal")
+        # every star found where it is (an analytic start, not refined, may leave a residual at these bright stars' cores
+        # that is detected as a source of its own)
+        found(cat) = all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
+        # an analytic start, tabulated: the stars found, and psf.fits a grid of one node at the image's center
+        model = "[photometry.image.psf]\nmodel = {profile = \"CircularGaussianPSF\", fwhm = 2.355, oversampling = 2, size = 4}\n"
+        code, text = capture(() -> run_stage(stage, conf("model.toml", model; run = "run_model")))
+        @test code == 0 || (println(text); false)
+        @test occursin("model CircularGaussianPSF (tabulated at oversampling 2 over 4.0 FWHM), 1 node", text)
+        @test found(first(read_catalog(joinpath(out("run_model"), "catalog.parquet"))))
+        g = CrowdPhot.PSF.read_stpsf(joinpath(out("run_model"), "psf.fits"); border = 4)
+        @test g.grid_y == [32.5] && g.grid_x == [32.5]
+        rec = TOML.parsefile(joinpath(out("run_model"), "record.toml"))
+        @test rec["psf_start"] == Dict("kind" => "model", "profile" => "CircularGaussianPSF") && !haskey(rec, "crds")
+        @test rec["options"]["photometry.image.psf"]["model"] == Dict("profile" => "CircularGaussianPSF", "fwhm" => 2.355, "oversampling" => 2, "size" => 4.0)
+        # broaden by band: the image's σ is an input, so a change of its band's σ makes it stale
+        code, text = capture(() -> run_stage(stage, conf("broaden.toml", model * "broaden = {F146 = 0.3}\n"; run = "run_broaden")))
+        @test code == 0 || (println(text); false)
+        @test occursin("broadened by σ = 0.3 x 0.3 px (y x)", text)
+        rb = TOML.parsefile(joinpath(out("run_broaden"), "record.toml"))
+        @test rb["inputs"]["psf broaden"] == "σy 0.3, σx 0.3" && rb["psf_start"]["broaden"] == [0.3, 0.3] && !haskey(rb["options"]["photometry.image.psf"], "broaden")
+        @test_throws "input psf broaden: changed" run_stage(stage, conf("broaden.toml", model * "broaden = {F146 = [0.4, 0.3]}\n"; run = "run_broaden"))
+        # the bootstrap from the model, its PSF stars capped by snr_max; its report in the record
+        boot = model * "[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nsteps = 2\nsnr_max = 1e6\nprior_width = 0.2\n" *
+               "[photometry.image.psf.refine]\nreserve_frac = 0.2\n"
+        code, text = capture(() -> run_stage(stage, conf("boot.toml", boot; run = "run_boot")))
+        @test code == 0 || (println(text); false)
+        @test occursin(r"bootstrap in [0-9.]+ s: \d+ PSF stars", text)
+        @test found(first(read_catalog(joinpath(out("run_boot"), "catalog.parquet"))))
+        rboot = TOML.parsefile(joinpath(out("run_boot"), "record.toml"))
+        @test rboot["bootstrap"]["stars"]["chosen"] >= 2 && rboot["bootstrap"]["oversampling"] == 2 && rboot["bootstrap"]["refine_steps"] >= 1
+        # the bootstrap's constant ePSF, refined in the fit, written at the image's center
+        @test CrowdPhot.PSF.read_stpsf(joinpath(out("run_boot"), "psf.fits"); border = 4).grid_y == [32.5]
+        @test rboot["options"]["photometry.image.psf"]["bootstrap"] == Dict("oversampling" => 2, "size" => 3, "steps" => 2, "snr_max" => 1.0e6, "prior_width" => 0.2)
+        # before any work: the configuration's errors
+        for (extra, msg) in (("[photometry.image.psf]\nmodel = {profile = \"Gauss\", fwhm = 2.0}\n", "[photometry.image.psf.model].profile must be one of"),
+                             ("[photometry.image.psf]\nmodel = {profile = \"CircularMoffatPSF\", fwhm = 2.0}\n", "[photometry.image.psf.model].beta is required"),
+                             ("[photometry.image.psf.bootstrap]\nsize = 3\n", "[photometry.image.psf.bootstrap].oversampling is required"),
+                             ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\ngauge = \"moment\"\n", "[photometry.image.psf.bootstrap].gauge: the bootstrap sets it itself"),
+                             ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\ncheck_constant = true\n", "it needs nodes with more than one node"),
+                             ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nsnr_min = 500\nsnr_max = 200\n", "snr_max must be above snr_min"),
+                             ("[photometry.image.psf]\nbroaden = {F062 = 0.2}\n", "[photometry.image.psf].broaden: no image of the run is in band F062"),
+                             ("[photometry.image.psf]\nband_limit = -1\n", "band_limit must be a cutoff in cycles per native pixel"),
+                             ("[photometry.image.psf]\nband_limit = \"none\"\n[photometry.image.psf.refine]\nband_prior = true\n", "band_limit = \"none\" turns it off"),
+                             ("[photometry.image.psf]\nband_limit = {F158 = 1.0}\n[photometry.image.psf.refine]\nband_prior = true\n", "band_limit gives no cutoff for its band F146"))
+            @test_throws msg run_stage(stage, conf("bad.toml", extra; run = "run_bad"))
+        end
+        # band_limit = "none" turns off Roman's default
+        @test CrowdPhotCLI.psf_start_settings(conf("none.toml", "[photometry.image.psf]\nband_limit = \"none\"\n"))[1].band_limit === nothing
     end
-    out(run) = joinpath(dir, run, "photometry", "image", "r01_wfi02_f146_cal")
-    # every star found where it is (an analytic start, not refined, may leave a residual at these bright stars' cores
-    # that is detected as a source of its own)
-    found(cat) = all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
-    # an analytic start, tabulated: the stars found, and psf.fits a grid of one node at the image's center
-    model = "[photometry.image.psf]\nmodel = {profile = \"CircularGaussianPSF\", fwhm = 2.355, oversampling = 2, size = 4}\n"
-    code, text = capture(() -> run_stage(stage, conf("model.toml", model; run = "run_model")))
-    @test code == 0 || (println(text); false)
-    @test occursin("model CircularGaussianPSF (tabulated at oversampling 2 over 4.0 FWHM), 1 node", text)
-    @test found(first(read_catalog(joinpath(out("run_model"), "catalog.parquet"))))
-    g = CrowdPhot.PSF.read_stpsf(joinpath(out("run_model"), "psf.fits"); border = 4)
-    @test g.grid_y == [32.5] && g.grid_x == [32.5]
-    rec = TOML.parsefile(joinpath(out("run_model"), "record.toml"))
-    @test rec["psf_start"] == Dict("kind" => "model", "profile" => "CircularGaussianPSF") && !haskey(rec, "crds")
-    @test rec["options"]["photometry.image.psf"]["model"] == Dict("profile" => "CircularGaussianPSF", "fwhm" => 2.355, "oversampling" => 2, "size" => 4.0)
-    # broaden by band: the image's σ is an input, so a change of its band's σ makes it stale
-    code, text = capture(() -> run_stage(stage, conf("broaden.toml", model * "broaden = {F146 = 0.3}\n"; run = "run_broaden")))
-    @test code == 0 || (println(text); false)
-    @test occursin("broadened by σ = 0.3 x 0.3 px (y x)", text)
-    rb = TOML.parsefile(joinpath(out("run_broaden"), "record.toml"))
-    @test rb["inputs"]["psf broaden"] == "σy 0.3, σx 0.3" && rb["psf_start"]["broaden"] == [0.3, 0.3] && !haskey(rb["options"]["photometry.image.psf"], "broaden")
-    @test_throws "input psf broaden: changed" run_stage(stage, conf("broaden.toml", model * "broaden = {F146 = [0.4, 0.3]}\n"; run = "run_broaden"))
-    # the bootstrap from the model, its PSF stars capped by snr_max; its report in the record
-    boot = model * "[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nsteps = 2\nsnr_max = 1e6\nprior_width = 0.2\n" *
-           "[photometry.image.psf.refine]\nreserve_frac = 0.2\n"
-    code, text = capture(() -> run_stage(stage, conf("boot.toml", boot; run = "run_boot")))
-    @test code == 0 || (println(text); false)
-    @test occursin(r"bootstrap in [0-9.]+ s: \d+ PSF stars", text)
-    @test found(first(read_catalog(joinpath(out("run_boot"), "catalog.parquet"))))
-    rboot = TOML.parsefile(joinpath(out("run_boot"), "record.toml"))
-    @test rboot["bootstrap"]["stars"]["chosen"] >= 2 && rboot["bootstrap"]["oversampling"] == 2 && rboot["bootstrap"]["refine_steps"] >= 1
-    # the bootstrap's constant ePSF, refined in the fit, written at the image's center
-    @test CrowdPhot.PSF.read_stpsf(joinpath(out("run_boot"), "psf.fits"); border = 4).grid_y == [32.5]
-    @test rboot["options"]["photometry.image.psf"]["bootstrap"] == Dict("oversampling" => 2, "size" => 3, "steps" => 2, "snr_max" => 1.0e6, "prior_width" => 0.2)
-    # before any work: the configuration's errors
-    for (extra, msg) in (("[photometry.image.psf]\nmodel = {profile = \"Gauss\", fwhm = 2.0}\n", "[photometry.image.psf.model].profile must be one of"),
-                         ("[photometry.image.psf]\nmodel = {profile = \"CircularMoffatPSF\", fwhm = 2.0}\n", "[photometry.image.psf.model].beta is required"),
-                         ("[photometry.image.psf.bootstrap]\nsize = 3\n", "[photometry.image.psf.bootstrap].oversampling is required"),
-                         ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\ngauge = \"moment\"\n", "[photometry.image.psf.bootstrap].gauge: the bootstrap sets it itself"),
-                         ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\ncheck_constant = true\n", "it needs nodes with more than one node"),
-                         ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nsnr_min = 500\nsnr_max = 200\n", "snr_max must be above snr_min"),
-                         ("[photometry.image.psf]\nbroaden = {F062 = 0.2}\n", "[photometry.image.psf].broaden: no image of the run is in band F062"),
-                         ("[photometry.image.psf]\nband_limit = -1\n", "band_limit must be a cutoff in cycles per native pixel"),
-                         ("[photometry.image.psf]\nband_limit = \"none\"\n[photometry.image.psf.refine]\nband_prior = true\n", "band_limit = \"none\" turns it off"),
-                         ("[photometry.image.psf]\nband_limit = {F158 = 1.0}\n[photometry.image.psf.refine]\nband_prior = true\n", "band_limit gives no cutoff for its band F146"))
-        @test_throws msg run_stage(stage, conf("bad.toml", extra; run = "run_bad"))
-    end
-    # band_limit = "none" turns off Roman's default
-    @test CrowdPhotCLI.psf_start_settings(conf("none.toml", "[photometry.image.psf]\nband_limit = \"none\"\n"))[1].band_limit === nothing
-    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
 end
 
 # A Gaia DR3 catalog of `stars` (1-based (y, x)) at the sky positions `to_sky` gives them corrected by `shift` (px): the
@@ -1229,49 +1307,49 @@ end
     synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky)
     # the synthetic stars have S/N about 40, below the default snr_min
     write(joinpath(dir, "run.toml"), BASE * "[loop]\nmax_iter = 3\n[astrometry]\nsnr_min = 20.0\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
-    CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes) -> Dict("epsf" => epsf)
-    stage = CrowdPhotCLI.STAGES["photometry image"]
-    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
-    @test code == 0 || (println(text); false)
-    out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
-    @test isfile(joinpath(out, "astrometry.toml")) && occursin("astrometry in", text)
-    # the correction found is the shift the Gaia positions were given, and the catalog's sky is through it
-    a = CrowdPhot.Astrometry.read_astrometry(joinpath(out, "astrometry.toml"))
-    @test a.image == "r01_wfi02_f146_cal" && a.image_hash == file_hash(file) && a.map.pixel_origin == 0
-    @test all(isapprox.(a.map(1000.0, 1000.0), (0.3, -0.2); atol = 0.02))
-    cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
-    @test meta["sky_map"] == "gaia_dr3"
-    corrected = CrowdPhot.Astrometry.corrected_to_sky(a.map, to_sky)
-    @test all(isapprox(collect(corrected(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
-    rec = TOML.parsefile(joinpath(out, "record.toml"))
-    @test rec["astrometry"]["n_matched"] == length(stars) && haskey(rec["options"], "astrometry") && haskey(rec["inputs"], "reference gaia_dr3")
-    # only the row groups of the image's area are read: the stars 5 degrees away are not
-    synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky; far = true)
-    a = CrowdPhotCLI.astrometry_settings(load_config(joinpath(dir, "run.toml")), "photometry.image")
-    g = CrowdPhotCLI.reference_catalog(a, CrowdPhot.load_metadata(file))
-    @test length(g.source_id) == length(stars) && all(<(268.6), g.ra)
-    # the reference's content is an input: a changed catalog makes the image stale
-    synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky; shift = (0.31, -0.2))
-    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
-    # options: checked in the table that has them; the stage's table can't name a reference; a reference not built yet
-    write(joinpath(dir, "bad.toml"), BASE * "[astrometry]\nsnr_minimum = 3.0\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
-    @test_throws "snr_minimum" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
-    write(joinpath(dir, "bad.toml"), BASE * "[photometry.image.astrometry.reference.gaia_dr3]\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
-    @test_throws "a run has one reference" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
-    write(joinpath(dir, "bad.toml"), BASE * "[astrometry.reference.mean]\n")
-    @test_throws "is planned, not supported yet" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
-    # with query's output as the reference, an error before any work until query has run
-    write(joinpath(dir, "q.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runq\"") * "[astrometry.reference.gaia_dr3]\n")
-    @test_throws "run `crowdphot query " run_stage(stage, load_config(joinpath(dir, "q.toml")))
-    # the command names the configuration as the current folder reaches it
-    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "q.toml")), "query"), dir) == "crowdphot query q.toml"
-    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "q.toml")), "query"), joinpath(dir, "data")) == "crowdphot query ../q.toml"
-    mkdir(joinpath(dir, "a b")); cp(joinpath(dir, "q.toml"), joinpath(dir, "a b", "q.toml"))
-    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "a b", "q.toml")), "query"), dir) == "crowdphot query 'a b/q.toml'"
-    # a configuration that is a link is named as the link (its paths are read from the link's folder)
-    mkdir(joinpath(dir, "linked")); symlink(joinpath(dir, "q.toml"), joinpath(dir, "linked", "q.toml"))
-    @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "linked", "q.toml")), "query"), dir) == "crowdphot query linked/q.toml"
-    CrowdPhotCLI.CRDS_REFERENCES[] = CrowdPhotCLI.get_references
+    with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> Dict("epsf" => epsf)) do
+        stage = CrowdPhotCLI.STAGES["photometry image"]
+        code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+        @test code == 0 || (println(text); false)
+        out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
+        @test isfile(joinpath(out, "astrometry.toml")) && occursin("astrometry in", text)
+        # the correction found is the shift the Gaia positions were given, and the catalog's sky is through it
+        a = CrowdPhot.Astrometry.read_astrometry(joinpath(out, "astrometry.toml"))
+        @test a.image == "r01_wfi02_f146_cal" && a.image_hash == file_hash(file) && a.map.pixel_origin == 0
+        @test all(isapprox.(a.map(1000.0, 1000.0), (0.3, -0.2); atol = 0.02))
+        cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+        @test meta["sky_map"] == "gaia_dr3"
+        corrected = CrowdPhot.Astrometry.corrected_to_sky(a.map, to_sky)
+        @test all(isapprox(collect(corrected(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
+        rec = TOML.parsefile(joinpath(out, "record.toml"))
+        @test rec["astrometry"]["n_matched"] == length(stars) && haskey(rec["options"], "astrometry") && haskey(rec["inputs"], "reference gaia_dr3")
+        # only the row groups of the image's area are read: the stars 5 degrees away are not
+        synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky; far = true)
+        a = CrowdPhotCLI.astrometry_settings(load_config(joinpath(dir, "run.toml")), "photometry.image")
+        g = CrowdPhotCLI.reference_catalog(a, CrowdPhot.load_metadata(file))
+        @test length(g.source_id) == length(stars) && all(<(268.6), g.ra)
+        # the reference's content is an input: a changed catalog makes the image stale
+        synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky; shift = (0.31, -0.2))
+        @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
+        # options: checked in the table that has them; the stage's table can't name a reference; a reference not built yet
+        write(joinpath(dir, "bad.toml"), BASE * "[astrometry]\nsnr_minimum = 3.0\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+        @test_throws "snr_minimum" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+        write(joinpath(dir, "bad.toml"), BASE * "[photometry.image.astrometry.reference.gaia_dr3]\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+        @test_throws "a run has one reference" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+        write(joinpath(dir, "bad.toml"), BASE * "[astrometry.reference.mean]\n")
+        @test_throws "is planned, not supported yet" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+        # with query's output as the reference, an error before any work until query has run
+        write(joinpath(dir, "q.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runq\"") * "[astrometry.reference.gaia_dr3]\n")
+        @test_throws "run `crowdphot query " run_stage(stage, load_config(joinpath(dir, "q.toml")))
+        # the command names the configuration as the current folder reaches it
+        @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "q.toml")), "query"), dir) == "crowdphot query q.toml"
+        @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "q.toml")), "query"), joinpath(dir, "data")) == "crowdphot query ../q.toml"
+        mkdir(joinpath(dir, "a b")); cp(joinpath(dir, "q.toml"), joinpath(dir, "a b", "q.toml"))
+        @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "a b", "q.toml")), "query"), dir) == "crowdphot query 'a b/q.toml'"
+        # a configuration that is a link is named as the link (its paths are read from the link's folder)
+        mkdir(joinpath(dir, "linked")); symlink(joinpath(dir, "q.toml"), joinpath(dir, "linked", "q.toml"))
+        @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "linked", "q.toml")), "query"), dir) == "crowdphot query linked/q.toml"
+    end
 end
 
 # The examples' configurations are what users copy: they must stay valid as the stages are built (no data needed).

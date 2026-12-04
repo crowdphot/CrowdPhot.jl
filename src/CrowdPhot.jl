@@ -24,9 +24,9 @@ export measure_star_shape, measure_star_shape_ref, measure_star_shapes, FlatWind
 export MultiPassPhotResult, fit_all_stars_multipass, fit_all_stars_simultaneous_multipass, to_table
 export CurveOfGrowth, curve_of_growth, encircled_energy, radius_at_energy, normalize, reference_cog
 # public, not exported: the catalog files' writer and reader (their methods are the Parquet2 extension's), and the
-# choice of an image's loader
+# choice of an image's loader, and its calibration of a PSF
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :write_catalog, :read_catalog, :image_name, :image_loader, :load_metadata, :load_image))
+    eval(Expr(:public, :write_catalog, :read_catalog, :image_name, :image_loader, :load_metadata, :load_image, :calibrate_psf))
 end
 
 include("correlation.jl")
@@ -49,6 +49,7 @@ include("photometry/multipass.jl")
 include("photometry/psf_photometry_simultaneous_multipass.jl")
 include("photometry/psf_photometry_sequential_multipass.jl")
 include("sky/Sky.jl")
+include("reference_data.jl")
 include("jointfit/Joint.jl")
 include("catalogs.jl")
 # Observatory-specific code is grouped by observatory to keep
@@ -56,6 +57,7 @@ include("catalogs.jl")
 include("observatories/common.jl")
 include("observatories/roman/Roman.jl")
 include("observatories/generic_fits/GenericFITS.jl")
+include("observatories/wfc3ir/WFC3IR.jl")   # after GenericFITS: it reads FITS files by its code
 include("observatories/loaders.jl")
 include("astrometry/Astrometry.jl")   # after the loaders: it converts their UTC epochs with their time code
 include("precompile.jl")

@@ -1,4 +1,4 @@
-# The run's images (docs/src/cli/images.md, "Images"): the `[images]` table and its list, and an image's name.
+# The run's images (docs/src/cli/images.md): the `[images]` table and its list, and an image's name.
 
 "An image of the run: its name (what outputs, records and `--image` call it) and its file."
 struct ImageEntry
@@ -7,14 +7,14 @@ struct ImageEntry
 end
 
 # The loaders `[images].loader` may name, each with its options table `[images.<loader>]`.
-const LOADERS = ("roman", "generic_fits")
+const LOADERS = ("roman", "wfc3ir", "generic_fits")
 
 """
     images_settings(cfg) -> NamedTuple
 
 The `[images]` table: `list` (the list file, required), `data_dir` (`""` without one) and `loader` (`"auto"`, the
 default: each file's loader by its content; or a loader's name for every file).  Each loader's own table
-(`[images.roman]`, `[images.generic_fits]`) is that loader's to read.
+(`[images.roman]`, `[images.wfc3ir]`, `[images.generic_fits]`) is that loader's to read.
 """
 function images_settings(cfg::Config)
     t = subtable(cfg, "images")
@@ -85,6 +85,7 @@ end
 # ---- the loaders' options ----
 
 const ROMAN_LOADER_KEYS = ("dq_flags", "bad_pixels", "ramp_weights", "area", "scale_err", "crds_context", "mag_system")
+const WFC3IR_LOADER_KEYS = ("dq_flags", "mag_system", "reference_set")
 const GENERIC_LOADER_KEYS = ("science", "band_key", "time_key", "start_time_key", "exposure_time_key", "saturate_key", "zeropoint", "bad_pixels",
                              "errors")
 
@@ -102,6 +103,9 @@ end
 
 "The function that finds and fetches CRDS reference files (`CRDSClient.get_references`); the tests put a fake one here."
 const CRDS_REFERENCES = Ref{Any}(get_references)
+
+# CRDSClient's mode: `:local` (never contact the server) when CROWDPHOT_OFFLINE is set, else its default (CRDS_MODE's)
+crds_mode() = CrowdPhot._offline() ? :local : default_mode()
 
 # `[images.roman]`, as the Roman loader's keywords and as recorded.
 function roman_loader_settings(cfg::Config)
@@ -127,14 +131,39 @@ function roman_loader_settings(cfg::Config)
     return merge(s, (; crds_context_requested = requested)), Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
 end
 
+# `[images.wfc3ir]`, as the WFC3/IR loader's keywords and as recorded.  `reference_set` is recorded as the set it
+# resolves to (by default the newest), so that a CrowdPhot with a newer set makes the finished images stale.
+function wfc3ir_loader_settings(cfg::Config)
+    tn = "images.wfc3ir"
+    t = subtable(cfg, tn)
+    check_keys(t, tn, WFC3IR_LOADER_KEYS)
+    W = CrowdPhot.WFC3IR
+    dq = setting(t, tn, "dq_flags", Vector{String}; default = [String(f) for f in W.DEFAULT_DQ_FLAGS])
+    bad = setdiff(Symbol.(dq), keys(W.DQ_FLAGS))
+    isempty(bad) || cli_error("[$tn].dq_flags: unknown flag$(length(bad) > 1 ? "s" : "") $(join(repr.(String.(bad)), ", ")); valid: $(join(sort!(String.(collect(keys(W.DQ_FLAGS)))), ", "))")
+    mag_system = setting(t, tn, "mag_system", String; default = "ab")
+    mag_system in ("ab", "vega", "st") || cli_error("[$tn].mag_system must be \"ab\", \"vega\" or \"st\", not $(repr(mag_system))")
+    requested = setting(t, tn, "reference_set", String; default = nothing)
+    set = try
+        first(CrowdPhot.ReferenceData.reference_set(:wfc3ir, requested))
+    catch err
+        err isa ArgumentError || rethrow()
+        cli_error("[$tn].reference_set: $(err.msg)")
+    end
+    s = (; dq_flags = dq, mag_system, reference_set = set)
+    return s, Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
+end
+
 # `crds_context` as "latest" or a date (UTC): the context current then, from CRDS's context history.  Both are recorded
 # as the context they resolve to, so "latest", or a date to come, makes finished images stale when CRDS moves on.
 function _resolve_context(name::AbstractString)
     when = tryparse(Dates.DateTime, replace(name, '/' => '-'))
     (name == "latest" || when !== nothing) ||
         cli_error("[images.roman].crds_context must be \"file\" (each file's own), a context's file name such as \"roman_0093.pmap\", a date such as \"2026-11-30\" (UTC), or \"latest\", not $(repr(name))")
+    CrowdPhot._offline() && cli_error("[images.roman].crds_context = $(repr(name)) is resolved by CRDS's server, and CROWDPHOT_OFFLINE forbids contacting it: " *
+                                      "name a context's file (\"roman_0093.pmap\") or \"file\"")
     try
-        return resolve_context(when === nothing ? name : string(when); observatory = "roman")
+        return resolve_context(when === nothing ? name : string(when); observatory = "roman", mode = crds_mode())
     catch err
         err isa Union{CRDSError, CRDSOfflineError} || rethrow()
         cli_error("[images.roman].crds_context = $(repr(name)): $(sprint(showerror, err))")
@@ -147,8 +176,9 @@ end
 The CRDS context of a Roman image's references (`r.crds_context`, the resolved `[images.roman].crds_context`, or the
 file's own, from its metadata `meta`), and the local paths of its references of `reftypes`, by type, with its area map
 when `r.area` is `"crds"`, and its AB-Vega offsets when `r.mag_system` is `"vega"`; files not yet in the CRDS cache are
-downloaded.  With no reference to fetch, CRDS is not asked and the context is `nothing`.  A context without one of
-them (an older one, from before the abvegaoffset type) is an error naming it.
+downloaded, unless CROWDPHOT_OFFLINE is set (CRDSClient's `:local` mode), when a file not cached is an error.  With
+no reference to fetch, CRDS is not asked and the context is `nothing`.  A context without one of them (an older one,
+from before the abvegaoffset type) is an error naming it.
 """
 function roman_references(r, meta, reftypes)
     types = collect(reftypes)
@@ -157,8 +187,10 @@ function roman_references(r, meta, reftypes)
     isempty(types) && return nothing, Dict{String, String}()
     context = r.crds_context == "file" ? string(meta["ref_file"]["crds"]["context"]) : r.crds_context
     try
-        return context, CRDS_REFERENCES[](flatten_header(meta; prefix = "ROMAN.META"); context, reftypes = types)
+        return context, CRDS_REFERENCES[](flatten_header(meta; prefix = "ROMAN.META"); context, reftypes = types, mode = crds_mode())
     catch err
+        err isa CRDSOfflineError && CrowdPhot._offline() &&
+            cli_error("CRDS context $context: $(sprint(showerror, err)); CROWDPHOT_OFFLINE is set, so CRDS's files must be in its cache (CRDS_PATH) already")
         err isa CRDSLookupError || rethrow()
         cli_error("CRDS context $context: $(sprint(showerror, err)); a later context ([images.roman].crds_context) may have it")
     end
@@ -169,7 +201,7 @@ end
 plane_setting(cfg, t, tn, key; required = false) =
     (v = setting(t, tn, key, Union{String, Int}; required); v isa String ? (; spec = v, path = resolve_path(cfg, v)) : v)
 
-# How `[images.generic_fits.errors]` makes the errors: each source's keys (docs/src/cli/images.md, "Errors").
+# How `[images.generic_fits.errors]` makes the errors: each source's keys (docs/src/cli/loaders/generic_fits.md, "Errors").
 const ERROR_SOURCE_KEYS = Dict("map" => ("map", "type"), "measured" => ("gain_key", "poisson"), "detector" => ("gain_key", "read_noise_key"))
 
 # `[images.generic_fits.errors]`, as the loader's `errors` (its `map` a `plane_setting`) and as recorded; `nothing`
@@ -269,7 +301,11 @@ load_roman_image(r, path, refs) =
                                                          area = r.area == "crds" ? refs["area"] : :wcs, r.scale_err, mag_system = Symbol(r.mag_system),
                                                          abvegaoffset = get(refs, "abvegaoffset", nothing)))
 
-# ---- PSF files (docs/src/cli/images.md, "PSF files") ----
+"The WFC3/IR image at `path`, loaded with the options `w` (`wfc3ir_loader_settings`)."
+load_wfc3ir_image(w, path) =
+    CrowdPhot.load_image(path; loader = :wfc3ir, wfc3ir = (; dq_flags = Tuple(Symbol.(w.dq_flags)), mag_system = Symbol(w.mag_system), w.reference_set))
+
+# ---- PSF files (docs/src/cli/psf_files.md) ----
 
 const PSF_FORMATS = ("stpsf", "stdpsf", "roman")
 

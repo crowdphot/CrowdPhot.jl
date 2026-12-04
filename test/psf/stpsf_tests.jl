@@ -105,10 +105,10 @@ include("stdpsf_file.jl")
         stamps = [(S = stamp(w; n = 21); S[14, 11] *= 2; S) for w in widths]      # stamp k: the node (ys[(k - 1) ÷ 3 + 1], xs[(k - 1) % 3 + 1])
         p = write_stdpsf_file(joinpath(dir, "STDPSF_TEST.fits"), stamps, xs, ys)
         @test is_stdpsf(p) && !is_stpsf(p) && !is_stdpsf(joinpath(dir, "missing.fits"))
-        m = read_stdpsf(p; normalize = false)
+        m = read_stdpsf(p)                                  # the stamps as the file has them (the default)
         @test m.grid_y == [0, 0, 0, 800, 800, 800] && m.grid_x == [0, 500, 1000, 0, 500, 1000]
         @test all(isapprox(m.psfs[k].data, stamps[k]; rtol = 1e-6) for k in 1:6) && all(n -> n.oversampling == (4, 4), m.psfs)
-        mn = read_stdpsf(p)                                 # normalized: each stamp sums to 4^2
+        mn = read_stdpsf(p; normalize = true)               # normalized: each stamp sums to 4^2
         @test all(n -> isapprox(sum(n.data), 16; rtol = 1e-6), mn.psfs) && sum(m.psfs[1].data) != 16
         # several detectors (a repeated position), a missing grid, and stamps that don't fit oversampling 4 are errors
         @test_throws "do not increase" read_stdpsf(write_stdpsf_file(joinpath(dir, "two.fits"), stamps, xs, [0.0, 0.0]))

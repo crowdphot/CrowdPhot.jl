@@ -1,4 +1,4 @@
-# What every loader module shares (docs/src/cli/images.md): an image's name, and its times as Modified Julian Dates in
+# What every loader module shares (docs/src/cli/images.md, docs/src/cli/loaders/index.md): an image's name, and its times as Modified Julian Dates in
 # UTC from the time scale the file states, by ERFA's (and astropy's) conventions.
 
 """

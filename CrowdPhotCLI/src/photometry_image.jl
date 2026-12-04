@@ -1,8 +1,8 @@
 # The `photometry image` stage (docs/src/cli/photometry_image.md): each image fitted alone, from its starting PSF,
 # with PSF refinement when configured; its catalog in the file's pixels and on the sky, its fitted ePSF, and the
 # history of its passes, with a reference its astrometric correction, with refinement the refinement's files, and the
-# products asked for.  So far an image starts from its Roman CRDS ePSF or from a PSF file; the other starts and
-# `columns` are not built yet.
+# products asked for.  An image starts from its loader's default PSF (Roman's CRDS ePSF, WFC3/IR's STDPSF from the
+# reference set), a PSF file, or a model; `columns` is not built yet.
 
 const IMAGE_STAGE_KEYS = ("products", "columns", "backend", "precision", "psf", "loop", "fit", "detection", "psf_refine", "astrometry")
 const PSF_START_KEYS = ("file", "format", "model", "broaden", "band_limit", "spectral_type", "defocus", "ipc", "pixel_integration",
@@ -34,7 +34,7 @@ const BOOTSTRAP_OWNED = Dict("gauge" => "the bootstrap chooses it (:equal_split 
                              "band_limit" => "it is [photometry.image.psf].band_limit")
 
 # `[photometry.image.psf]`: the start (a PSF file, an analytic `model`, or the loader's default: Roman's CRDS ePSF, with
-# its choices), `broaden`, `band_limit`, and `[photometry.image.psf.bootstrap]` (present: build the ePSF from the stars).
+# its choices, or WFC3/IR's STDPSF), `broaden`, `band_limit`, and `[photometry.image.psf.bootstrap]` (present: build the ePSF from the stars).
 # `file` and `broaden` are not among the recorded options: each image's own file and σ are among its inputs, so that a
 # change makes stale only the images it changes.  `[photometry.image.psf.refine]` is `fitting_options`'.
 function psf_start_settings(cfg::Config)
@@ -113,7 +113,7 @@ function broaden_setting(t, tn)
 end
 
 # `band_limit`: the PSF's optical cutoff (cycles per native px), a number or a table by band, `"none"` (`nothing`), or
-# `:default` when not given (Roman's from its filter, none for other images).
+# `:default` when not given (Roman's and WFC3/IR's from the filter, none for other images).
 function band_limit_setting(t, tn)
     (t === nothing || !haskey(t, "band_limit")) && return :default
     v, k = t["band_limit"], keyname(tn, "band_limit")
@@ -206,7 +206,7 @@ end
 The `photometry image` stage's settings: the run's images and loader, the options of the loaders it may use, the
 starting PSF, the fitting options with `[photometry.image.psf.refine]`, and with a reference the astrometric fit's
 (`astrometry_settings`).  Its recorded options are the fitting options' tables, those of the loaders it may use
-(`images.roman`, `images.generic_fits`), `photometry.image.psf`, and the astrometry's, defaults included.
+(`images.roman`, `images.wfc3ir`, `images.generic_fits`), `photometry.image.psf`, and the astrometry's, defaults included.
 """
 function image_stage_settings(cfg::Config)
     t = subtable(cfg, "photometry.image")
@@ -219,17 +219,18 @@ function image_stage_settings(cfg::Config)
     loader = images_settings(cfg).loader
     psf, psf_rec = psf_start_settings(cfg)
     options, record = fitting_options(cfg, "photometry.image"; psf_refine = true)
-    # the options of each loader the run may use: with "auto", both
-    roman = generic = nothing
-    loader == "generic_fits" || ((roman, record["images.roman"]) = roman_loader_settings(cfg))
-    loader == "roman" || ((generic, record["images.generic_fits"]) = generic_loader_settings(cfg))
+    # the options of each loader the run may use: with "auto", all of them
+    roman = wfc3ir = generic = nothing
+    loader in ("auto", "roman") && ((roman, record["images.roman"]) = roman_loader_settings(cfg))
+    loader in ("auto", "wfc3ir") && ((wfc3ir, record["images.wfc3ir"]) = wfc3ir_loader_settings(cfg))
+    loader in ("auto", "generic_fits") && ((generic, record["images.generic_fits"]) = generic_loader_settings(cfg))
     record["photometry.image.psf"] = psf_rec
     record["photometry.image"] = Dict{String, Any}("products" => products)
     astrometry = astrometry_settings(cfg, "photometry.image")
     astrometry === nothing || merge!(record, astrometry.record)
     # each image's loader, PSF file and planes (`resolve_images!`), and the metadata read for them, filled by `image_units`
     # and kept for the image's run, so that a process reads each only once
-    return (; images = read_images(cfg), loader, roman, generic, psf, resolved = Dict{String, Any}(), metadata = Dict{String, Any}(), options,
+    return (; images = read_images(cfg), loader, roman, wfc3ir, generic, psf, resolved = Dict{String, Any}(), metadata = Dict{String, Any}(), options,
             astrometry, products), record
 end
 
@@ -254,9 +255,9 @@ image, `bad_pixels` and `errors` as its loader takes them; and `files`, the file
 
 Checked here, before any image is fitted: every image's file exists; every PSF file and every generic image's mask and
 error map exists, and each PSF file is in a known format (or `format` names one); every band of a `file` table is one
-of the run's; and a generic image has a band, a WCS, its errors' table, a starting PSF (it has no default), and with
-an astrometric reference an epoch.  A Roman image's metadata is read only when its PSF file's path needs it; a
-generic image's always.
+of the run's; a generic image has a band, a WCS, its errors' table, a starting PSF (it has no default), and with
+an astrometric reference an epoch; and a WFC3/IR image without a PSF file or model has a PSF in its reference set.
+A Roman image's metadata is read only when its PSF file's path needs it; a generic or WFC3/IR image's always.
 """
 function resolve_images!(s)
     out = s.resolved
@@ -270,9 +271,11 @@ function resolve_images!(s)
     for im in s.images
         isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
         loader = s.loader == "auto" ? string(CrowdPhot.image_loader(im.path)) : s.loader
-        generic = loader == "generic_fits"
+        generic, wfc3 = loader == "generic_fits", loader == "wfc3ir"
         md = if generic
             get!(() -> CrowdPhot.GenericFITS.load_metadata(im.path; generic_metadata_options(g)...), s.metadata, im.name)
+        elseif wfc3
+            get!(() -> CrowdPhot.WFC3IR.load_metadata(im.path), s.metadata, im.name)
         else
             roman_meta ? get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name) : nothing
         end
@@ -289,8 +292,15 @@ function resolve_images!(s)
         generic && q === nothing && p.model === nothing &&
             cli_error("image $(im.name) is a FITS image, which has no default starting PSF: [photometry.image.psf].file or model must give one" *
                       (f isa AbstractDict ? " (its band $(md.band) is not in the file table)" : ""))
+        if wfc3
+            md.band === nothing && cli_error("image $(im.name) (a WFC3/IR exposure): its header has no FILTER")
+            set_name, set = CrowdPhot.ReferenceData.reference_set(:wfc3ir, s.wfc3ir.reference_set)
+            q === nothing && p.model === nothing && !haskey(set.entries.psf, md.band) &&
+                cli_error("image $(im.name): the WFC3/IR reference set $set_name has no PSF for its band $(md.band) " *
+                          "(it has $(join(sort!(collect(keys(set.entries.psf))), ", "))): [photometry.image.psf].file or model must give one")
+        end
         # band_prior needs a cutoff for the image's band (checked here when its band is known)
-        md !== nothing && p.band_prior && something(try band_cutoff(p.band_limit, md.band, !generic) catch err; err isa ArgumentError ? nothing : rethrow() end, missing) === missing &&
+        md !== nothing && p.band_prior && something(try band_cutoff(p.band_limit, md.band, loader) catch err; err isa ArgumentError ? nothing : rethrow() end, missing) === missing &&
             cli_error("image $(im.name): [photometry.image.psf.refine].band_prior = true, and [photometry.image.psf].band_limit gives no cutoff for its band $(md.band)")
         psf, files = nothing, Pair{String, String}[]
         if q !== nothing
@@ -327,9 +337,10 @@ function resolve_images!(s)
 end
 
 # The PSF's cutoff (cycles per native px) for an image of band `band`: the configuration's `band_limit` (a number, or a
-# table by band whose missing bands go without), `nothing` for "none", and by default Roman's from its filter (`roman`)
-# or none.
-band_cutoff(bl, band, roman) = bl === :default ? (roman ? CrowdPhot.Roman.band_limit(band) : nothing) : bl isa AbstractDict ? get(bl, band, nothing) : bl
+# table by band whose missing bands go without), `nothing` for "none", and by default the loader's from its filter
+# (Roman's and WFC3/IR's) or none.
+band_cutoff(bl, band, loader) = bl === :default ? (loader == "roman" ? CrowdPhot.Roman.band_limit(band) : loader == "wfc3ir" ? CrowdPhot.WFC3IR.band_limit(band) : nothing) :
+                                bl isa AbstractDict ? get(bl, band, nothing) : bl
 
 # The reference catalog is checked here, before any work: every image needs it (`check` lists no units, so it does not
 # ask for `query` to have run).
@@ -449,7 +460,7 @@ function image_stage_run(ctx, u, dir)
     isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
     rs = resolve_images!(s)[im.name]
     loader, pf, r, p = rs.loader, rs.psf, s.roman, s.psf
-    roman = loader == "roman"
+    roman, wfc3 = loader == "roman", loader == "wfc3ir"
     @info "photometry image $(im.name) ($(u.index) of $(length(s.images)))"
     model = p.model
     t_load = @elapsed begin
@@ -458,6 +469,10 @@ function image_stage_run(ctx, u, dir)
             model === nothing && p.file !== nothing && pf === nothing && @info "  band $(md.band) is not in [photometry.image.psf].file: starting from its CRDS ePSF"
             context, refs = roman_references(r, md.meta, model === nothing && pf === nothing ? ["epsf"] : String[])
             img = load_roman_image(r, im.path, refs)
+        elseif wfc3
+            context, refs = nothing, Dict{String, String}()
+            img = load_wfc3ir_image(s.wfc3ir, im.path)
+            model === nothing && p.file !== nothing && pf === nothing && @info "  band $(img.band) is not in [photometry.image.psf].file: starting from its reference set's PSF"
         else
             context, refs = nothing, Dict{String, String}()
             img = load_generic_image(s.generic, im.path, rs)
@@ -466,6 +481,12 @@ function image_stage_run(ctx, u, dir)
         if model !== nothing
             path, format, psf = "", "model", model.psf
             what = "model $(model.profile) (tabulated at oversampling $(model.oversampling) over $(model.size) FWHM)"
+        elseif pf === nothing && wfc3
+            # the reference set's STDPSF, from CrowdPhot's cache (downloaded unless CROWDPHOT_OFFLINE is set)
+            d = CrowdPhot.WFC3IR.default_psf(img.band; s.wfc3ir.reference_set)
+            path, format, psf = d.path, "stdpsf", read_psf_file(d.path, "stdpsf", p; border = 0)
+            refs["psf"] = d.name
+            what = "PSF $(d.name) (reference set $(s.wfc3ir.reference_set))"
         else
             path, format = pf === nothing ? (refs["epsf"], "roman") : (pf.path, pf.format)
             # an STPSF grid's detector pixels include Roman's reference border
@@ -483,7 +504,7 @@ function image_stage_run(ctx, u, dir)
     @info "  loaded in $(round(t_load; digits = 1)) s: $(img.band), $(size(img.data, 1)) x $(size(img.data, 2)) px; $what, $(n_nodes(psf)) " *
           "node$(n_nodes(psf) > 1 ? "s" : "")" * (σ == (0.0, 0.0) ? "" : ", broadened by σ = $(σ[1]) x $(σ[2]) px (y x)")
     # the PSF's cutoff, only where it is used (the bootstrap, or the fit's refinement with band_prior)
-    bl = p.bootstrap !== nothing || p.band_prior ? band_cutoff(p.band_limit, img.band, roman) : nothing
+    bl = p.bootstrap !== nothing || p.band_prior ? band_cutoff(p.band_limit, img.band, loader) : nothing
     boot = nothing
     if p.bootstrap !== nothing
         t_boot = @elapsed (B = CrowdPhot.Joint.bootstrap_psf([ji], frame; p.bootstrap.kw..., band_limit = bl, refine_kw = p.bootstrap.refine_kw,
@@ -498,6 +519,16 @@ function image_stage_run(ctx, u, dir)
               (haskey(boot, "heldout") ? "; held-out χ²/dof: " * join(("$k $(round(v; sigdigits = 3))" for (k, v) in sort!(collect(boot["heldout"]))), ", ") : "")
         psf = B.psf
         ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
+    end
+    # the loader's calibration of the PSF the fit starts from (WFC3/IR's: total fluxes); none for other loaders yet
+    cal = CrowdPhot.calibrate_psf(psf, img; loader = Symbol(loader))
+    pc = cal.calibration
+    if pc !== nothing
+        psf = cal.psf
+        ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
+        lo, hi = round.(extrema(pc.node_scale); digits = 4)
+        @info "  PSF calibrated for total fluxes: each node scaled to $(round(pc.encircled_energy; digits = 4)) within $(pc.radius) px, $(pc.table)'s " *
+              "encircled energy there (by $lo to $hi)"
     end
     # the fit's refinement with the band prior, the image's cutoff (asked for by [photometry.image.psf.refine].band_prior)
     if p.band_prior && o.psf_refine !== nothing
@@ -536,7 +567,11 @@ function image_stage_run(ctx, u, dir)
                               "pixel_origin" => string(origin), "epoch" => string(img.epoch), "sky_map" => sky_map, "image" => im.name,
                               "format_version" => string(IMAGE_CATALOG_VERSION),
                               # a Vega zeropoint's source: the observatory's own AB-Vega offset (none of CrowdPhot's)
-                              (haskey(refs, "abvegaoffset") ? ("zeropoint_source" => "the AB-Vega offset of $(basename(refs["abvegaoffset"])), CRDS context $context",) : ())...))
+                              (haskey(refs, "abvegaoffset") ? ("zeropoint_source" => "the AB-Vega offset of $(basename(refs["abvegaoffset"])), CRDS context $context",) : ())...,
+                              (something(get(img, :zeropoint_source, nothing), "") == "" ? () : ("zeropoint_source" => img.zeropoint_source,))...,
+                              (pc === nothing ? () : ("psf_calibration" => "each PSF node scaled to $(pc.encircled_energy) within $(pc.radius) px, the encircled energy there of $(pc.table)" *
+                                                                         (haskey(img, :reference_set) ? " (reference set $(img.reference_set))" : ""),))...,
+                              (haskey(img, :pixel_area_map) ? ("pixel_area_map" => img.pixel_area_map,) : ())...))
     write_catalog(joinpath(dir, "history.parquet"), history_columns(R.history))
     refined = o.psf_refine !== nothing
     refined && write_refine_files(dir, R)
@@ -558,16 +593,20 @@ function image_stage_run(ctx, u, dir)
     final = refined ? only(R.psfs) : psf
     # refinement makes a constant start (an ImagePSF) a grid of one node at (0, 0): written, as the start, at the center
     psf isa CrowdPhot.PSF.ImagePSF && final isa CrowdPhot.PSF.GriddedPSFModel && length(final.psfs) == 1 && (final = only(final.psfs))
+    # psf.fits in the normalization the fit started from: the calibration undone, node by node, so that any later fit
+    # calibrates it as it would its own start
+    written = pc === nothing ? final : CrowdPhot.PSF.scale_nodes(final, inv.(pc.node_scale))
     kw = (; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0, window = refined ? something(o.psf_refine.window, o.fit.fit_rad) : 0,
           instrument = roman ? "WFI" : card("INSTRUME"), detector = something(detector, roman ? "" : card("DETECTOR")), filter = img.band)
     # a PSF the same everywhere (a model's, or a bootstrap's without nodes) is a grid of one node at the image's center
-    final isa CrowdPhot.PSF.ImagePSF ? write_stpsf(joinpath(dir, "psf.fits"), final; position = ((size(img.data, 1) + 1) / 2, (size(img.data, 2) + 1) / 2), kw...) :
-                                      write_stpsf(joinpath(dir, "psf.fits"), final; kw...)
+    written isa CrowdPhot.PSF.ImagePSF ? write_stpsf(joinpath(dir, "psf.fits"), written; position = ((size(img.data, 1) + 1) / 2, (size(img.data, 2) + 1) / 2), kw...) :
+                                        write_stpsf(joinpath(dir, "psf.fits"), written; kw...)
     @info "  wrote $(length(R.catalog)) sources in $(round(time() - t_write; digits = 1)) s"
     # the CRDS references, when any was used
     crds = context === nothing ? nothing : Dict{String, Any}("context" => context, "context_requested" => r.crds_context_requested,
                                                              (k => basename(refs[k]) for k in ("epsf", "area", "abvegaoffset") if haskey(refs, k))...)
     start = model !== nothing ? Dict{String, Any}("kind" => "model", "profile" => model.profile) :
+            pf === nothing && wfc3 ? Dict{String, Any}("kind" => "reference", "entry" => refs["psf"], "reference_set" => s.wfc3ir.reference_set) :
             Dict{String, Any}("kind" => pf === nothing ? "crds" : "file", "file" => pf === nothing ? basename(path) : path)
     pf === nothing || model !== nothing || (start["format"] = format)
     σ == (0.0, 0.0) || (start["broaden"] = [σ...])
@@ -577,9 +616,15 @@ function image_stage_run(ctx, u, dir)
     return Dict{String, Any}(
         "image" => Dict{String, Any}("name" => im.name, "loader" => loader, "band" => img.band, "detector" => something(detector, ""),
                                      "epoch" => img.epoch, "pixel_origin" => origin, "size" => [size(img.data)...], "flux_unit" => img.flux_unit,
-                                     "mag_system" => img.mag_system, "zeropoint" => img.zeropoint, "jy_per_unit" => something(get(img, :jy_per_unit, nothing), NaN)),
+                                     "mag_system" => img.mag_system, "zeropoint" => img.zeropoint, "jy_per_unit" => something(get(img, :jy_per_unit, nothing), NaN),
+                                     (haskey(img, :pixel_area_map) ? ("pixel_area_map" => img.pixel_area_map,) : ())...),
         "psf_start" => start,
         (boot === nothing ? () : ("bootstrap" => boot,))...,
+        (pc === nothing ? () : ("psf_calibration" => Dict{String, Any}(
+            "radius" => pc.radius, "encircled_energy" => pc.encircled_energy, "table" => pc.table, "node_scale" => pc.node_scale,
+            # the factor that would calibrate the refined PSF anew, each node: 1 where the refinement kept the calibration
+            # (it keeps its window's sum, not exactly the circle's)
+            (refined ? ("node_scale_after_refinement" => CrowdPhot.calibrate_psf(final, img; loader = Symbol(loader)).calibration.node_scale,) : ())...),))...,
         (crds === nothing ? () : ("crds" => crds,))...,
         "fit" => Dict{String, Any}("converged" => R.converged, "sources" => length(R.catalog), "passes" => length(R.history),
                                    "seconds_setup" => R.t_setup, "seconds_final" => R.t_final),
