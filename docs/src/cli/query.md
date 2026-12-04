@@ -79,7 +79,7 @@ isolation test then sees only the sources it kept.
 The options recorded and compared are `level`, `where` (when set), and `margin` or `area`. `concurrency` is not
 among them: it changes how fast the catalog comes, not the catalog. With the images' footprints as the area, the
 inputs compared are the images' names (as a set; a name is an image's identity in the run,
-[Images and loaders](@ref cli_images)) with `[images].loader` and `[images.generic_fits].science`, the settings that
+[Images](@ref cli_images)) with `[images].loader` and `[images.generic_fits].science`, the settings that
 decide which footprints are read. The images' contents are not read, since that would read every image's WCS on every
 invocation, a finished one included (about 0.24 s a Roman file). So the same names in another `data_dir`, or an image
 rewritten in place with another WCS, leave the query finished; to fetch again, delete `query/gaia_dr3/`.
@@ -228,9 +228,8 @@ detectors near the Galactic Center, with the 1′ margin, took 50 level-10 pixel
 
 ### [Footprints](@id cli_query_footprints)
 
-An image's footprint is its size and its WCS, read through the run's loader without the pixels: a Roman file's
-GWCS from its ASDF tree, a generic FITS image's FITS WCS from the header of its science HDU (`[images.generic_fits].science`,
-[Images and loaders](@ref cli_images)). Positions are ICRS, the system CrowdPhot uses internally: a WCS in any other
+An image's footprint is its size and its WCS, read through the run's loader without the pixels
+([Loaders](@ref cli_loaders)). Positions are ICRS, the system CrowdPhot uses internally: a WCS in any other
 celestial system that GWCS can convert to ICRS
 ([GWCS.jl's celestial systems](https://juliaastro.org/GWCS.jl/stable/pipelines/#Celestial-systems)) is converted,
 its system as FITS's rules give it, defaults included (`RADESYS = 'FK5'` alone is J2000). A WCS without celestial

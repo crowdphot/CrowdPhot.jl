@@ -37,7 +37,8 @@ that unit, as a job-array task does. `--rerun-stale` and `--keep-stale` choose w
 no longer match the configuration ([stale units](@ref cli_stale)). `--image` takes either the image's 1-based
 index in the run's image list (a value of digits only, as a SLURM `--array=1-100` gives) or its name (anything
 else). The index counts the whole list, so `--image 7` is the list's seventh image even when a stage leaves some
-images out.
+images out. To run without any network access (on compute nodes, after downloading a run's references), set the
+environment variable `CROWDPHOT_OFFLINE=1` ([Working offline](@ref reference_data_offline)).
 
 `--task i/n` makes the process task `i` of `n` tasks that divide a stage between them, with `i` from 1 to `n`. In
 `photometry image` and `merge`, whose units are independent images and cells, task `i` takes the units `i`, `i + n`,
@@ -167,8 +168,8 @@ name (`list`), a key of the table that section describes.
 | `run_dir` | required: the run folder, the root of every output ([below](@ref cli_run_folder)) |
 | `backend` | required: where the fits run ([below](@ref cli_backend)). A stage may set its own |
 | `precision` | required: `"float32"` or `"float64"`, the floating-point type of the fits ([below](@ref cli_backend)). A stage may set its own |
-| `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `loader`, how each image's loader is chosen (`"auto"`, the default: by the file's content; or `"roman"` or `"generic_fits"` for every image) ([Images and loaders](@ref cli_images)) |
-| `[images.roman]`, `[images.generic_fits]` | each loader's options, for the images it reads ([Roman](@ref cli_roman_loader), [generic FITS](@ref cli_generic_loader)) |
+| `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `loader`, how each image's loader is chosen (`"auto"`, the default: by the file's content; or a loader's name for every image) ([Images](@ref cli_images)) |
+| `[images.<loader>]` | each loader's options, for the images it reads ([Loaders](@ref cli_loaders)) |
 | `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
 | `[loop]`, `[fit]`, `[detection]` | the fitting options every fitting stage starts from |
 
@@ -266,8 +267,8 @@ A cell's folder is named by its skycell for Roman targets (`merge/cells/270m27x5
 
 ## Images
 
-The run's images, how they are named, and the loaders that read them for every stage are on their own page:
-[Images and loaders](@ref cli_images).
+The run's images and how they are named are on their own page, [Images](@ref cli_images), and the loaders that
+read them for every stage under [Loaders](@ref cli_loaders).
 
 ### [Images as inputs](@id cli_image_inputs)
 
@@ -430,21 +431,21 @@ on the plan's frame (`u`, `v`) and on the sky.
 Each image's loader sets its units, and every record states them in three fields: `flux_unit`, `mag_system`
 and `zeropoint`. Magnitudes are ``m = \mathrm{zeropoint} - 2.5 \log_{10} f``.
 
-- **Roman** (the Roman loader): from the photometric calibration given in the files we derive fluxes in nJy
-  (`flux_unit = "nJy"`) and, by default, AB magnitudes (`mag_system = "AB"`, `zeropoint = 31.4`, since
-  ``2.5 \log_{10}(3631 \times 10^9) = 31.4``). With `[images.roman].mag_system = "vega"`, magnitudes are Vega
-  (`mag_system = "Vega"`, `zeropoint` 31.4 less the band's AB-Vega offset), with the offset read from the CRDS
-  `abvegaoffset` reference file, which the catalog names (`zeropoint_source`).
+- **Calibrated data** (a loader for an observatory, such as Roman's or WFC3/IR's): fluxes in nJy (`flux_unit = "nJy"`)
+  from the files' photometric calibration, and by default AB magnitudes (`mag_system = "AB"`, `zeropoint = 31.4`,
+  since ``2.5 \log_{10}(3631 \times 10^9) = 31.4``). A loader's `mag_system` option chooses another system the
+  observatory publishes a conversion to; the zeropoint's source is in the catalog (`zeropoint_source`). Each loader's
+  section says where its calibration comes from and which systems it offers.
+- **Other data** (the generic FITS loader): fluxes in the images' own data units, such as counts/s (`flux_unit` the
+  file's `BUNIT` if it has one, else `"data"`), and instrumental magnitudes (`mag_system = "instrumental"`), with
+  `zeropoint` from the configuration, 0 by default.
 
 **Magnitude systems.** Fluxes are the physical quantity; magnitudes are a convenience in the system asked for.
 CrowdPhot converts between systems only with an observatory's own published conversion, recorded with the result.
-It chooses no reference spectrum itself, since a "Vega" mag differs by several millimagnitudes depending ln the Vega
+It chooses no reference spectrum itself, since a "Vega" mag differs by several millimagnitudes depending on the Vega
 spectrum used (CALSPEC's has had many versions). There are also non-standard "Vega" definitions, like how JWST's "Vega"
 zeropoints are tied to Sirius. A system the observatory publishes no conversion for is not offered: Roman publishes no
 conversion to ST magnitudes, which need each filter's pivot wavelength.
-- **Other data** (the generic FITS loader): fluxes are in the images' own data units, such as counts/s
-  (`flux_unit` the file's `BUNIT` if it has one, else `"data"`), and magnitudes are instrumental
-  (`mag_system = "instrumental"`), with `zeropoint` from the configuration, 0 by default.
 
 A joint fit shares each band's flux across its images, so the images of a band must be in consistent units. That is
 the user's responsibility for generic data.

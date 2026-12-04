@@ -47,10 +47,11 @@ ImagePSF
 ImagePSFBuildResult
 ```
 
-### Broadening an ePSF
+### Broadening and scaling an ePSF
 
 ```@docs
 broaden
+scale_nodes
 ```
 
 ---

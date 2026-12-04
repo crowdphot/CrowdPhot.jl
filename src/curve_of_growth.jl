@@ -400,7 +400,7 @@ end
 
 Load a reference encircled-energy curve for HST/ACS.
 
-Data are from [Bohlin2016](@citet) for WFC and HRC, and [Avila (2016)](https://www.stsci.edu/files/live/sites/www/files/home/hst/instrumentation/acs/documentation/instrument-science-reports-isrs/_documents/isr1605.pdf) for SBC,
+Data are from [Bohlin2016](@citet) for WFC and HRC, and [Avila2016](@citet) for SBC,
 sourced from the [STScI aperture-correction
 page](https://www.stsci.edu/hst/instrumentation/acs/data-analysis/aperture-corrections).
 
