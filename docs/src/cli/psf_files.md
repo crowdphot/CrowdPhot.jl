@@ -20,7 +20,9 @@ use.
 
 - **Positions.** `DET_YX<i>` is `(y, x)` in 0-based detector pixels, converted when read (for Roman, STPSF's detector
   includes the 4-pixel reference border an L2 image lacks, so L2 pixel = value + 1 − 4). How the positions are matched
-  to the stamps is in [`read_stpsf`](@ref CrowdPhot.PSF.read_stpsf).
+  to the stamps is in [`read_stpsf`](@ref CrowdPhot.PSF.read_stpsf). A PSF file's positions are the detector's full
+  frame: on a subarray (a WFC3/IR one), its loader's `detector_offset` moves them onto the image, and `psf.fits` is
+  written back on the full frame.
 - **Normalization.** A PSF file is used in its own normalization, and CrowdPhot writes an ePSF in the normalization
   its fit started from: a file's own, or stamps summing to the oversampling factor squared, as STPSF grids' do, for
   a model or a bootstrap. A loader's calibration of the PSF for total fluxes (the [WFC3/IR loader](@ref cli_wfc3ir_loader)'s) is

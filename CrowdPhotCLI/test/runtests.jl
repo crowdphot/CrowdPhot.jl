@@ -1057,8 +1057,8 @@ end
 # A synthetic FITS image laid out as HST's: 64 x 64, 9 Gaussian stars of σ = 1 px (as `synthetic_roman`'s), its band,
 # times, instrument and detector in the primary header, the science HDU (SCI) with a TAN WCS, BUNIT and INHERIT = T, and
 # its errors in ERR.
-# `primary`: cards added to the primary header; `dq`: a DQ extension (int16 zeros), as a WFC3/IR _flt file has.
-function synthetic_fits(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, name = "f01_flt", primary = Dict{String, Any}(), dq = false)
+# `primary`, `sci`: cards added to the primary and SCI headers; `dq`: a DQ extension (int16 zeros), as a WFC3/IR _flt file has.
+function synthetic_fits(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, name = "f01_flt", primary = Dict{String, Any}(), sci = Dict{String, Any}(), dq = false)
     stars = [(y, x) for y in (16.3, 32.6, 48.2) for x in (15.7, 31.4, 47.9)]
     sub = ((1:10) .- 5.5) ./ 10
     g(y, x) = sum(exp(-((y + a)^2 + (x + b)^2) / (2σ^2)) for a in sub, b in sub) / (100 * 2π * σ^2)
@@ -1066,14 +1066,14 @@ function synthetic_fits(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10
     err = sqrt.(bkg .+ model)
     data = Float32.(bkg .+ model .+ err .* randn(Random.Xoshiro(2), ny, nx))
     hdr(d) = FITSIO.FITSHeader(collect(keys(d)), collect(values(d)), fill("", length(d)))
-    sci = Dict{String, Any}("CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN", "CRPIX1" => 32.5, "CRPIX2" => 32.5, "CRVAL1" => 268.5, "CRVAL2" => -28.6,
+    sci_hdr = Dict{String, Any}("CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN", "CRPIX1" => 32.5, "CRPIX2" => 32.5, "CRVAL1" => 268.5, "CRVAL2" => -28.6,
                             "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5, "BUNIT" => "ELECTRONS/S", "INHERIT" => true)
     mkpath(joinpath(dir, "data"))
     path = joinpath(dir, "data", name * ".fits")
     FITSIO.FITS(path, "w") do f
         write(f, zeros(Float32, 1); header = hdr(merge(Dict{String, Any}("FILTER" => "F160W", "EXPSTART" => 60000.25, "EXPTIME" => 100.0,
                                                                            "INSTRUME" => "TESTCAM", "DETECTOR" => "D1"), primary)))
-        write(f, permutedims(data); header = hdr(sci), name = "SCI")
+        write(f, permutedims(data); header = hdr(merge(sci_hdr, sci)), name = "SCI")
         write(f, permutedims(Float32.(err)); name = "ERR")
         dq && write(f, zeros(Int16, nx, ny); name = "DQ")
     end
@@ -1163,8 +1163,8 @@ end
     # CrowdPhot's cache, holding STScI's encircled-energy table (the registry's WFC3IR_EE) but no PSF
     cp(joinpath(@__DIR__, "..", "..", "test", "observatories", "data", "ir_ee_corrections.txt"), joinpath(mkpath(joinpath(dir, "cache", "wfc3ir")), "WFC3IR_EE.txt"))
     stage = CrowdPhotCLI.STAGES["photometry image"]
-    function conf(name, extra; run = "run")
-        write(joinpath(dir, "images.txt"), "i01_flt.fits\n")
+    function conf(name, extra; run = "run", images = "i01_flt.fits\n")
+        write(joinpath(dir, "images.txt"), images)
         write(joinpath(dir, name), replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"") * "[loop]\nmax_iter = 2\n" * extra)
         return load_config(joinpath(dir, name))
     end
@@ -1199,6 +1199,18 @@ end
             # each star's flux: its 2000 e-/s in nJy (PHOTFNU), all within 5.5 px, over the encircled energy there
             r = sort(cat.flux_F160W ./ (2000 * 1.5e-7 * 1e9))
             @test length(r) == length(stars) && isapprox(r[5], 1 / ee; rtol = 0.02)
+            # a subarray, 56 x 56 at (8, 4) (y, x) on the 64 x 64 full frame: the PSF file's nodes (full-frame pixels 1 and
+            # 64) moved onto it, and psf.fits written back on the full frame's pixels
+            synthetic_fits(dir; ny = 56, nx = 56, name = "i02_flt", primary = merge(wfc3, Dict{String, Any}("SUBARRAY" => true, "APERTURE" => "IRSUB256")),
+                           sci = Dict{String, Any}("LTV1" => -4.0, "LTV2" => -8.0), dq = true)
+            code, text = capture(() -> run_stage(stage, conf("s.toml", "[photometry.image.psf]\nfile = \"psfs/{band}.fits\"\n"; run = "run_s", images = "i02_flt.fits\n")))
+            @test code == 0 || (println(text); false)
+            out = joinpath(dir, "run_s", "photometry", "image", "i02_flt")
+            written = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"))
+            @test sort(unique(written.grid_y)) == [1, 64] && sort(unique(written.grid_x)) == [1, 64]
+            cat2, meta2 = read_catalog(joinpath(out, "catalog.parquet"))
+            @test TOML.parsefile(joinpath(out, "record.toml"))["image"]["detector_offset"] == [8, 4] && meta2["detector_offset"] == "8 4"
+            @test length(cat2.flux_F160W) == length(stars) && isapprox(sort(cat2.flux_F160W ./ (2000 * 1.5e-7 * 1e9))[5], 1 / ee; rtol = 0.02)
             # the default PSF, offline and not cached: the image fails, naming the file
             code, text = capture(() -> run_stage(stage, conf("d.toml", ""; run = "run_d")))
             @test code == 1 && occursin("the reference file STDPSF_WFC3IR_F160W (STDPSF_WFC3IR_F160W.fits) is not in CrowdPhot's cache, and CROWDPHOT_OFFLINE forbids downloading it", text)

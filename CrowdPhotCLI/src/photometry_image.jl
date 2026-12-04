@@ -477,6 +477,7 @@ function image_stage_run(ctx, u, dir)
             context, refs = nothing, Dict{String, String}()
             img = load_generic_image(s.generic, im.path, rs)
         end
+        offset = get(img, :detector_offset, (0, 0))       # a subarray's place on the full frame (y, x)
         # the start: the model, the PSF file, or the CRDS ePSF (a generic image has one of the first two: resolve_images!)
         if model !== nothing
             path, format, psf = "", "model", model.psf
@@ -493,6 +494,8 @@ function image_stage_run(ctx, u, dir)
             psf = read_psf_file(path, format, p; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0)
             what = pf === nothing ? "ePSF $(basename(path)) (CRDS context $context)" : "PSF $(basename(path)) ($format)"
         end
+        # a PSF file's nodes are on the full frame: on a subarray, the image's pixels are fewer by its offset
+        psf = shift_nodes(psf, .-offset)
         σ = rs.broaden
         σ == (0.0, 0.0) || (psf = CrowdPhot.PSF.broaden(psf, σ))
     end
@@ -571,7 +574,8 @@ function image_stage_run(ctx, u, dir)
                               (something(get(img, :zeropoint_source, nothing), "") == "" ? () : ("zeropoint_source" => img.zeropoint_source,))...,
                               (pc === nothing ? () : ("psf_calibration" => "each PSF node scaled to $(pc.encircled_energy) within $(pc.radius) px, the encircled energy there of $(pc.table)" *
                                                                          (haskey(img, :reference_set) ? " (reference set $(img.reference_set))" : ""),))...,
-                              (haskey(img, :pixel_area_map) ? ("pixel_area_map" => img.pixel_area_map,) : ())...))
+                              (haskey(img, :pixel_area_map) ? ("pixel_area_map" => img.pixel_area_map,) : ())...,
+                              (offset == (0, 0) ? () : ("detector_offset" => join(offset, " "),))...))
     write_catalog(joinpath(dir, "history.parquet"), history_columns(R.history))
     refined = o.psf_refine !== nothing
     refined && write_refine_files(dir, R)
@@ -594,12 +598,12 @@ function image_stage_run(ctx, u, dir)
     # refinement makes a constant start (an ImagePSF) a grid of one node at (0, 0): written, as the start, at the center
     psf isa CrowdPhot.PSF.ImagePSF && final isa CrowdPhot.PSF.GriddedPSFModel && length(final.psfs) == 1 && (final = only(final.psfs))
     # psf.fits in the normalization the fit started from: the calibration undone, node by node, so that any later fit
-    # calibrates it as it would its own start
-    written = pc === nothing ? final : CrowdPhot.PSF.scale_nodes(final, inv.(pc.node_scale))
+    # calibrates it as it would its own start; and on the full frame's pixels, as PSF files are
+    written = shift_nodes(pc === nothing ? final : CrowdPhot.PSF.scale_nodes(final, inv.(pc.node_scale)), offset)
     kw = (; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0, window = refined ? something(o.psf_refine.window, o.fit.fit_rad) : 0,
           instrument = roman ? "WFI" : card("INSTRUME"), detector = something(detector, roman ? "" : card("DETECTOR")), filter = img.band)
     # a PSF the same everywhere (a model's, or a bootstrap's without nodes) is a grid of one node at the image's center
-    written isa CrowdPhot.PSF.ImagePSF ? write_stpsf(joinpath(dir, "psf.fits"), written; position = ((size(img.data, 1) + 1) / 2, (size(img.data, 2) + 1) / 2), kw...) :
+    written isa CrowdPhot.PSF.ImagePSF ? write_stpsf(joinpath(dir, "psf.fits"), written; position = ((size(img.data, 1) + 1) / 2, (size(img.data, 2) + 1) / 2) .+ offset, kw...) :
                                         write_stpsf(joinpath(dir, "psf.fits"), written; kw...)
     @info "  wrote $(length(R.catalog)) sources in $(round(time() - t_write; digits = 1)) s"
     # the CRDS references, when any was used
@@ -617,7 +621,8 @@ function image_stage_run(ctx, u, dir)
         "image" => Dict{String, Any}("name" => im.name, "loader" => loader, "band" => img.band, "detector" => something(detector, ""),
                                      "epoch" => img.epoch, "pixel_origin" => origin, "size" => [size(img.data)...], "flux_unit" => img.flux_unit,
                                      "mag_system" => img.mag_system, "zeropoint" => img.zeropoint, "jy_per_unit" => something(get(img, :jy_per_unit, nothing), NaN),
-                                     (haskey(img, :pixel_area_map) ? ("pixel_area_map" => img.pixel_area_map,) : ())...),
+                                     (haskey(img, :pixel_area_map) ? ("pixel_area_map" => img.pixel_area_map,) : ())...,
+                                     (offset == (0, 0) ? () : ("detector_offset" => [offset...],))...),
         "psf_start" => start,
         (boot === nothing ? () : ("bootstrap" => boot,))...,
         (pc === nothing ? () : ("psf_calibration" => Dict{String, Any}(

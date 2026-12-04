@@ -9,7 +9,7 @@ module CrowdPhotCLI
 using CrowdPhot
 using CrowdPhot: write_catalog, read_catalog      # their methods: CrowdPhot's Parquet2 extension, loaded with Parquet2 and Tables below
 using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetectionOptions, PSFRefineOptions, image_positions, read_options, options_table, check_options, option_subtables
-using CrowdPhot.PSF: write_stpsf
+using CrowdPhot.PSF: write_stpsf, shift_nodes
 using CrowdPhot.Astrometry: AstrometryOptions, GaiaDR3Reference, fit_image_astrometry, corrected_to_sky, write_astrometry
 using CRDSClient: CRDSError, CRDSOfflineError, CRDSLookupError, get_references, flatten_header, resolve_context, default_mode
 using CrowdPhot.Sky: SkyArea, SkyCone, SkyPolygon, footprint_polygon, healpix_cover, query_gaia_dr3, gaia_pixel, gaia_source_range, gaia_source_ranges, tap_request, sky_errors

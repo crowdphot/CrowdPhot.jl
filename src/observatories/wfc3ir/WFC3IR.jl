@@ -86,12 +86,12 @@ end
 """
     load_image(path; dq_flags = DEFAULT_DQ_FLAGS, mag_system = :ab, reference_set = nothing, offline = CrowdPhot._offline()) -> NamedTuple
 
-Read a full-frame WFC3/IR calibrated exposure (`_flt.fits`) and calibrate it.  calwf3's flat field makes the sky
+Read a WFC3/IR calibrated exposure (`_flt.fits`), full-frame or a subarray, and calibrate it.  calwf3's flat field makes the sky
 uniform, which leaves a star's counts depending on the area of the pixels it falls on (up to 4% for WFC3/IR), so the
 data and errors are multiplied by STScI's pixel area map, after which the published zeropoints apply (STScI, "Pixel
 Area Maps", https://www.stsci.edu/hst/instrumentation/wfc3/data-analysis/pixel-area-maps; ISR WFC3-2010-08).  The map is the reference set's, fetched as any reference file (`offline`, by default
-whether `CROWDPHOT_OFFLINE` is set; [`ReferenceData.reference_file`](@ref CrowdPhot.ReferenceData.reference_file)).  A subarray exposure is an error:
-neither the map nor the PSFs' positions are placed on a subarray yet.
+whether `CROWDPHOT_OFFLINE` is set; [`ReferenceData.reference_file`](@ref CrowdPhot.ReferenceData.reference_file)), and a
+subarray takes its own region of it, placed by the `SCI` header's `LTV1` and `LTV2`.
 
 - `dq_flags`: the [`DQ_FLAGS`](@ref) names that mask a pixel, by default [`DEFAULT_DQ_FLAGS`](@ref) (`SOFTERR`,
   `DATALOST`, `DETECTORPROB`, `SATPIXEL`, `BADZERO`, `HOTPIX`, `UNSTABLE`, and `BADBIAS`).
@@ -114,6 +114,9 @@ Returns every field of [`load_metadata`](@ref), read by the same code, and:
   `1 / (PHOTFNU * 1e9)`; `zeropoint` 31.4 for AB, `31.4 - (ABMAG - VEGAMAG)` for Vega, and for ST
   `1.4 - 2.5 log10(PHOTFLAM / PHOTFNU)`;
 - `jy_per_unit`: `PHOTFNU`, Jy per e⁻/s;
+- `detector_offset`: `(y, x)`, the full frame's pixels before the image's first (`-LTV2`, `-LTV1`): `(0, 0)` for a
+  full-frame exposure, `(379, 379)` for an IRSUB256 subarray.  A PSF in the full frame's pixels (J. Anderson's STDPSFs,
+  say) is placed on the image by subtracting it from its nodes' positions;
 - `reference_set`: the set's name; `pixel_area_map`: the map's registry name; and `zeropoint_source`: where a Vega
   zeropoint's offset came from (`nothing` for AB and ST).
 
@@ -137,8 +140,6 @@ function load_image(path::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, mag_syste
         md.band === nothing && throw(ArgumentError("$path has no band: its header has no FILTER"))
         md.to_sky === nothing && throw(ArgumentError("$path has no WCS in its SCI extension"))
         hdr = md.meta
-        get(hdr, "SUBARRAY", false) === true &&
-            throw(ArgumentError("$path is a subarray exposure ($(get(hdr, "APERTURE", "?"))), which the WFC3/IR loader does not read yet: its pixel area map and PSFs are the full frame's"))
         _warn_quality(hdr, path)
         unit = strip(string(get(hdr, "BUNIT", "")))
         uppercase(unit) == "ELECTRONS/S" || throw(ArgumentError("$path: its SCI is in $(repr(unit)), not ELECTRONS/S; is it a calwf3 _flt file?"))
@@ -149,7 +150,13 @@ function load_image(path::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, mag_syste
         pam_name = set.entries.pixel_area_map
         pam_path = ReferenceData.reference_file(pam_name; loader = :wfc3ir, offline)
         pam = FITSIO.FITS(g -> permutedims(GenericFITS._read_image(GenericFITS._science_hdu(g, nothing, pam_path))), pam_path)
-        size(pam) == size(data) || throw(DimensionMismatch("$path's SCI is $(size(data, 1)) x $(size(data, 2)), and the pixel area map $pam_name is $(size(pam, 1)) x $(size(pam, 2))"))
+        get(hdr, "SUBARRAY", false) === true || size(pam) == size(data) ||
+            throw(DimensionMismatch("$path's SCI is $(size(data, 1)) x $(size(data, 2)), and the pixel area map $pam_name is $(size(pam, 1)) x $(size(pam, 2))"))
+        offset = _detector_offset(hdr, path)
+        rows, cols = offset[1] .+ (1:size(data, 1)), offset[2] .+ (1:size(data, 2))
+        (last(rows) <= size(pam, 1) && last(cols) <= size(pam, 2)) ||
+            throw(DimensionMismatch("$path's SCI is $(size(data, 1)) x $(size(data, 2)) at $offset (y, x) in the full frame, beyond the pixel area map $pam_name, $(size(pam, 1)) x $(size(pam, 2))"))
+        pam = pam[rows, cols]
         data .*= pam
         err .*= pam
         dq = BitMatrix([((round(Int, d) % UInt16) & mask) != 0 for d in plane("DQ")])     # an int16 DQ's 32768 is negative
@@ -173,8 +180,19 @@ function load_image(path::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, mag_syste
         end
         msys = mag_system === :ab ? "AB" : mag_system === :st ? "ST" : "Vega"
         return merge(md, (; data, err, dq, weight, flux_unit = "nJy", mag_system = msys, zeropoint, flux_scale = 1 / (photfnu * 1e9),
-                          jy_per_unit = photfnu, reference_set = set_name, pixel_area_map = pam_name, zeropoint_source = source))
+                          jy_per_unit = photfnu, reference_set = set_name, pixel_area_map = pam_name, zeropoint_source = source,
+                          detector_offset = offset))
     end
+end
+
+# The full frame's pixels (y, x) before a subarray's first, from the SCI header's LTV2 and LTV1 (calwf3 writes the
+# offset from the full frame's first pixel, 0 for a full-frame exposure); a binned or fractional offset is an error.
+function _detector_offset(hdr, path)
+    ltv(k) = Float64(get(hdr, k, 0.0))
+    all(k -> Float64(get(hdr, k, 1.0)) == 1, ("LTM1_1", "LTM2_2")) || throw(ArgumentError("$path: LTM1_1 and LTM2_2 are not 1, a binned image, which the WFC3/IR loader does not read"))
+    y, x = -ltv("LTV2"), -ltv("LTV1")
+    (isinteger(y) && isinteger(x) && y >= 0 && x >= 0) || throw(ArgumentError("$path: LTV1 = $(-x), LTV2 = $(-y) do not place it on the full frame's pixels"))
+    return (Int(y), Int(x))
 end
 
 # A warning when the header reports a problem with the exposure: an EXPFLAG other than NORMAL, or a QUALITY flag, with

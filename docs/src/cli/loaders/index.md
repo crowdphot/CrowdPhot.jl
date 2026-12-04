@@ -55,6 +55,7 @@ which loader read it:
 | `flux_unit`, `mag_system`, `zeropoint` | the units of the fluxes a fit of the image gives ([Units](@ref cli)); `load_image` only, since they can depend on its options (the Roman loader's `area`) |
 | `flux_scale` | `load_image` only: the image's data units per unit of `flux_unit` (`JointImage`'s `flux_scale`) |
 | `meta` | the file's own metadata (the ASDF `meta` tree, or the science HDU's header) |
+| `detector_offset` | optional, `load_image` only: `(y, x)`, the detector's full-frame pixels before the image's first, for a subarray; a PSF file's node positions are on the full frame, and a stage moves them onto the image by it |
 
 A loader may return more, documented on its page.
 

@@ -510,7 +510,8 @@ The catalog has no sky position through the file's WCS beside the corrected one:
 
 **The catalog's metadata.** The file's key-value metadata holds `band`, `flux_unit`, `mag_system`, `zeropoint`,
 `pixel_origin`, `epoch` (the image's, [its loader's](@ref cli_images_epoch)), `sky_map` (the map `ra, dec` came from: the reference table's name, such as `"gaia_dr3"`, or `"wcs"`), the image's name and the format
-version, as strings (Parquet's metadata values are strings), so the
+version, and the loader's own where it has them (the WFC3/IR loader's `pixel_area_map` and `psf_calibration`, and for
+a subarray its `detector_offset`, `"y x"`), as strings (Parquet's metadata values are strings), so the
 file says what it holds without its record. The same values are also written in the forms astropy and pandas read
 on their own: `table_meta_yaml` (astropy: each column's unit, and the values as the table's `meta`) and
 `PANDAS_ATTRS` (pandas: the values as `DataFrame.attrs`). The record remains the full statement.

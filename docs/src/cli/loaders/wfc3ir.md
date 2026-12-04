@@ -3,14 +3,15 @@ CurrentModule = CrowdPhot.WFC3IR
 ```
 # [HST WFC3/IR](@id cli_wfc3ir_loader)
 
-The WFC3/IR loader reads a calibrated, full-frame HST WFC3/IR exposure, an `_flt.fits` file from calwf3. It takes the
+The WFC3/IR loader reads a calibrated HST WFC3/IR exposure, full-frame or a subarray, an `_flt.fits` file from calwf3. It takes the
 data (e⁻/s) and errors from the `SCI` and `ERR` extensions, the WCS from `SCI` (TAN with SIP distortion), and the band
 and times from the primary header, which `SCI` inherits; its epoch is `EXPSTART` (an MJD, UTC) plus half of `EXPTIME`.
 Weights are `1 / ERR²`, and zero where the `DQ` flags a pixel or its data or error is not usable. An exposure whose
 header reports a problem (an `EXPFLAG` other than `NORMAL`, or a `QUALITY` flag such as `GSFAIL`, a failed guide-star
 acquisition) is read with a warning quoting the header's comments, which the image's record keeps: its stars may be
-trailed. A subarray exposure is an error for now, since the pixel area map and the PSFs' positions are the full
-frame's. The loader is the `CrowdPhot.WFC3IR` submodule. Its default PSFs (J. Anderson's STDPSFs) and its calibration
+trailed. A subarray takes its region of the pixel area map, and a PSF given on the full frame's pixels (the STDPSFs,
+and every PSF file) is moved onto it, both placed by the `SCI` header's `LTV1` and `LTV2`; the image's record and catalog
+give its place (`detector_offset`, `y x`). The loader is the `CrowdPhot.WFC3IR` submodule. Its default PSFs (J. Anderson's STDPSFs) and its calibration
 files (STScI's pixel area map, encircled energies, and zeropoints) come from CrowdPhot's
 [reference data](@ref reference_data).
 
@@ -115,6 +116,31 @@ defines them as image statistics, the minimum and maximum of the good pixels, be
 signal-to-noise statistics. The good pixels are those without a bit of `SDQFLAGS`, "serious data quality flags",
 which in these files is every bit but 1024: it defines calwf3's statistics, not masking for photometry. The loader
 reads neither.
+
+### Subarrays
+
+Three IRSUB256 exposures (4.2 s, F160W) of NGC 6752's core were compared with full-frame exposures of the same visit
+(HST program 11664; 49 s and 399 s), star by star:
+
+- **The placement is right.** The subarray's stars agree with the full frame's alike across it (its quadrants within
+  0.008 mag of each other, a plane fitted across it under 0.007 mag edge to center). Placing the subarray at the full frame's corner instead would have made its stars 0.035
+  mag fainter, by the pixel area map alone.
+- **The calibrated data agree.** In a 3 px aperture, on each file's data times the area map, the subarray's stars are
+  0.003 ± 0.0015 mag from the 399 s exposures'.
+
+### Bright stars
+
+The same visit's exposures of different depth (the subarrays' 4.2 s, and full-frame 49 s and 399 s) measure the same
+bright stars differently. Fits to stars brighter than about F160W 16 give systematically brighter measurements on
+shorter exposures, subarray or not. The 49 s full-frame exposures measure them 0.011 mag brighter than the 399 s ones
+do, and the subarrays 0.026 mag brighter, with greater differences for brighter stars. The differences stay when the
+subarrays are fitted with a full-frame exposure's refined PSF. These stars' cores saturate partway up the ramp in the
+deeper exposures: nearly every star brighter than 17 in the 399 s exposures, those brighter than about 14.5 in the 49 s
+ones, and in the subarrays only those brighter than about 12.5. Where a core saturates, the same star's light is less
+concentrated (its light within 2 px against within 5 px is 0.9% lower in a 49 s exposure than in the subarrays, and
+0.5% lower in the 399 s exposures than in the 49 s ones), as from the detector's nonlinearity near saturation or a
+brighter-fatter effect, and the fit, which weighs a star's core most, follows it. For these stars the subarrays'
+fluxes, nearly free of saturation, are likely the more accurate measurement.
 
 ### [Repeatability](@id cli_wfc3ir_repeatability)
 

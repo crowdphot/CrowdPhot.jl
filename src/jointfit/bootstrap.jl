@@ -205,7 +205,7 @@ _float64_psf(g::GriddedPSFModel) = GriddedPSFModel(_float64_psf.(g.psfs), Float6
 _stamp_model(p::ImagePSF, im, r1, c1, y, x, f) = ConstructionBase.setproperties(p, (y = y - r1 + 1, x = x - c1 + 1, flux = f, bkg = 0.0))
 function _stamp_model(g::GriddedPSFModel, im, r1, c1, y, x, f)
     dy, dx = im.origin[1] + r1 - 1, im.origin[2] + c1 - 1
-    return GriddedPSFModel(g.psfs, g.grid_y .- dy, g.grid_x .- dx; y = y - r1 + 1, x = x - c1 + 1, flux = f, bkg = 0.0)
+    return ConstructionBase.setproperties(PSF.shift_nodes(g, (-dy, -dx)), (y = y - r1 + 1, x = x - c1 + 1, flux = f, bkg = 0.0))
 end
 
 # A `(ny, nx)` grid of node positions in the parent's pixels, placed as STPSF places a grid's: evenly from the images'

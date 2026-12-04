@@ -86,9 +86,16 @@ const PAM = [1 + 0.02 * (j - 20) / 20 for i in 1:ny, j in 1:nx]
                                                                               "QUALCOM1" => "Guide star acquisition failed.", "QUALCOM2" => "")))
         @test_logs (:warn, r"reports a problem with the exposure \(EXPFLAG = \"INDETERMINATE\", QUALITY = \"GSFAIL\"\): Guide star acquisition failed\.; its stars may be trailed") load_image(gs)
         @test_logs load_image(write_flt(joinpath(dir, "ok.fits"); primary = merge(PRIMARY, Dict("EXPFLAG" => "NORMAL", "QUALITY" => ""))))
-        # a subarray, and an image whose size is not the map's, are errors
-        @test_throws "is a subarray exposure (IRSUB256), which the WFC3/IR loader does not read yet" load_image(write_flt(joinpath(dir, "s.fits");
-            primary = merge(PRIMARY, Dict("SUBARRAY" => true, "APERTURE" => "IRSUB256"))))
+        # a subarray: its region of the map, placed by LTV1 and LTV2 (the full frame's pixels before its first)
+        @test img.detector_offset == (0, 0)
+        sub(name, ltv; n = (10, 20), extra = Dict{String, Any}()) = write_flt(joinpath(dir, name); primary = merge(PRIMARY, Dict("SUBARRAY" => true, "APERTURE" => "IRSUB256")),
+            sci = merge(SCI, Dict{String, Any}("LTV1" => ltv[2], "LTV2" => ltv[1]), extra), data = fill(2.0f0, n), err = fill(0.1f0, n), dq = zeros(Int16, n))
+        s = load_image(sub("s.fits", (-5.0, -12.0)))
+        @test s.detector_offset == (5, 12) && size(s.data) == (10, 20) && s.data ≈ 2 .* PAM[6:15, 13:32] && s.err ≈ 0.1 .* PAM[6:15, 13:32]
+        @test_throws "at (5, 25) (y, x) in the full frame, beyond the pixel area map WFC3IR_PAM, 30 x 40" load_image(sub("s2.fits", (-5.0, -25.0)))
+        @test_throws "LTV1 = -12.5, LTV2 = -5.0 do not place it on the full frame's pixels" load_image(sub("s3.fits", (-5.0, -12.5)))
+        @test_throws "LTM1_1 and LTM2_2 are not 1, a binned image" load_image(sub("s4.fits", (-5.0, -12.0); extra = Dict{String, Any}("LTM1_1" => 0.5, "LTM2_2" => 0.5)))
+        # a full-frame image whose size is not the map's is an error
         @test_throws "and the pixel area map WFC3IR_PAM is 30 x 40" load_image(write_flt(joinpath(dir, "z.fits"); data = fill(2.0f0, 30, 30),
             err = fill(0.1f0, 30, 30), dq = zeros(Int16, 30, 30)))
     end
