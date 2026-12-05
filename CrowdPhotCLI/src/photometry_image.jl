@@ -562,14 +562,17 @@ function image_stage_run(ctx, u, dir)
         psf = B.psf
         ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
     end
-    # the loader's calibration of the PSF the fit starts from (WFC3/IR's: total fluxes); none for other loaders yet
-    cal = CrowdPhot.calibrate_psf(psf, img; loader = Symbol(loader))
+    # the loader's calibration of the PSF the fit starts from, for total fluxes (Roman's, WFC3/IR's; none for a generic
+    # image), unless its table turns it off ([images.<loader>].total_fluxes = false: the PSF's own normalization)
+    calibrate = roman ? r.total_fluxes : wfc3 ? s.wfc3ir.total_fluxes : true
+    cal = calibrate ? CrowdPhot.calibrate_psf(psf, img; loader = Symbol(loader)) : (; psf, calibration = nothing)
+    calibrate || @info "  PSF not calibrated ([images.$loader].total_fluxes = false): fluxes in the PSF's own normalization"
     pc = cal.calibration
     if pc !== nothing
         psf = cal.psf
         ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
         lo, hi = round.(extrema(pc.node_scale); digits = 4)
-        @info "  PSF calibrated for total fluxes: each node scaled to $(round(pc.encircled_energy; digits = 4)) within $(pc.radius) px, $(pc.table)'s " *
+        @info "  PSF calibrated for total fluxes: each node scaled to $(round(pc.encircled_energy; digits = 4)) within $(round(pc.radius; digits = 4))\" on the sky, $(pc.table)'s " *
               "encircled energy there (by $lo to $hi)"
     end
     # the fit's refinement with the band prior, the image's cutoff (asked for by [photometry.image.psf.refine].band_prior)
@@ -611,8 +614,9 @@ function image_stage_run(ctx, u, dir)
                               # a Vega zeropoint's source: the observatory's own AB-Vega offset (none of CrowdPhot's)
                               (haskey(refs, "abvegaoffset") ? ("zeropoint_source" => "the AB-Vega offset of $(basename(refs["abvegaoffset"])), CRDS context $context",) : ())...,
                               (something(get(img, :zeropoint_source, nothing), "") == "" ? () : ("zeropoint_source" => img.zeropoint_source,))...,
-                              (pc === nothing ? () : ("psf_calibration" => "each PSF node scaled to $(pc.encircled_energy) within $(pc.radius) px, the encircled energy there of $(pc.table)" *
+                              (pc === nothing ? () : ("psf_calibration" => "each PSF node scaled to $(pc.encircled_energy) within $(pc.radius)\" of its center on the sky, the encircled energy there of $(pc.table)" *
                                                                          (haskey(img, :reference_set) ? " (reference set $(img.reference_set))" : ""),))...,
+                              (calibrate ? () : ("psf_calibration" => "none ([images.$loader].total_fluxes = false): the fluxes are in the PSF's own normalization",))...,
                               (haskey(img, :pixel_area_map) ? ("pixel_area_map" => img.pixel_area_map,) : ())...,
                               (offset == (0, 0) ? () : ("detector_offset" => join(offset, " "),))...))
     write_catalog(joinpath(dir, "history.parquet"), history_columns(R.history))
@@ -647,7 +651,7 @@ function image_stage_run(ctx, u, dir)
     @info "  wrote $(length(R.catalog)) sources in $(round(time() - t_write; digits = 1)) s"
     # the CRDS references, when any was used
     crds = context === nothing ? nothing : Dict{String, Any}("context" => context, "context_requested" => r.crds_context_requested,
-                                                             (k => basename(refs[k]) for k in ("epsf", "area", "abvegaoffset") if haskey(refs, k))...)
+                                                             (k => basename(refs[k]) for k in ("epsf", "area", "abvegaoffset", "apcorr") if haskey(refs, k))...)
     start = model !== nothing ? Dict{String, Any}("kind" => "model", "profile" => model.profile) :
             pf === nothing && wfc3 ? Dict{String, Any}("kind" => "reference", "entry" => refs["psf"], "reference_set" => s.wfc3ir.reference_set) :
             Dict{String, Any}("kind" => pf === nothing ? "crds" : "file", "file" => pf === nothing ? basename(path) : path)

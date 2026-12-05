@@ -114,15 +114,25 @@ end
     mktempdir() do dir
         cp(ee_file, joinpath(mkpath(joinpath(dir, "wfc3ir")), "WFC3IR_EE.txt"))         # the cache, as reference_file keeps it
         withenv("CROWDPHOT_CACHE_WRITABLE" => dir, "CROWDPHOT_CACHE_READONLY" => nothing) do
-            img = (; band = "F160W", reference_set = "wfc3ir_v1")
-            ee = encircled_energy(ee_file, "F160W", 5.5 * 0.12797)
-            # a flat ePSF of 61 x 61 samples at oversampling 4 (7.5 px from its center to its edge), summing to 1
-            within(d) = sum(d[i, j] for i in 1:61, j in 1:61 if hypot(i - 31, j - 31) <= 22) / 16     # within 5.5 px: 22 samples
+            # an image with WFC3/IR's rectangular pixels on the sky, 0.1209" (y) x 0.1354" (x), the same everywhere
+            sy, sx = 0.1209, 0.1354
+            linear(sy, sx) = (y, x) -> (150.0 + x * sx / 3600, y * sy / 3600)
+            img = (; band = "F160W", reference_set = "wfc3ir_v1", ny = 100, nx = 100, to_sky = linear(sy, sx))
+            @test all(CrowdPhot._pixel_scales(img.to_sky, 30.0, 40.0) .≈ (sy, sx))
+            R = CrowdPhot.WFC3IR.NORM_RADIUS                  # 5.5 px at the pixel-area map's reference scale, 0.128243"
+            @test R ≈ 5.5 * 0.128243
+            ee = encircled_energy(ee_file, "F160W", R)
+            # a flat ePSF of 61 x 61 samples at oversampling 4 (7.5 px from its center to its edge); its light within the
+            # circle of R" on the sky, by exact overlap: the ellipse's area in native px, π R² / (sy sx), times its value
+            within(d) = d[31, 31] * π * R^2 / (sy * sx)
             psf = CrowdPhot.PSF.ImagePSF(fill(1.0, 61, 61); oversampling = 4, normalize = true)
             c = calibrate_psf(psf, img; offline = true)
             @test within(c.psf.data) ≈ ee && only(c.calibration.node_scale) ≈ ee / within(psf.data)
-            @test c.calibration.radius == 5.5 && c.calibration.encircled_energy == ee && c.calibration.table == "WFC3IR_EE"
+            @test c.calibration.radius == R && c.calibration.encircled_energy == ee && c.calibration.table == "WFC3IR_EE"
             @test c.psf.origin == psf.origin && c.psf.oversampling == psf.oversampling
+            # unequal oversampling along x and y: each sample's cell measured on the sky, the same light within the circle
+            ca = calibrate_psf(CrowdPhot.PSF.ImagePSF(fill(1.0, 61, 61); oversampling = (2, 4), normalize = true), img; offline = true)
+            @test CrowdPhot._light_within(ca.psf, R; scale = (sy, sx)) ≈ ee && CrowdPhot._light_within(CrowdPhot.PSF.ImagePSF(fill(1.0, 61, 61); oversampling = (2, 4)), 5.5) ≈ π * 5.5^2
             # undone by the inverse factors
             @test CrowdPhot.PSF.scale_nodes(c.psf, inv.(c.calibration.node_scale)).data ≈ psf.data
             # a grid's nodes, each scaled on its own; the dispatcher calls the loader's calibration, and other loaders have none
@@ -132,10 +142,19 @@ end
             @test all(n -> within(n.data) ≈ ee, cg.psf.psfs) && cg.calibration.node_scale ≈ ee ./ within.(getfield.(nodes, :data)) && cg.psf.grid_x == g.grid_x
             @test CrowdPhot.calibrate_psf(g, img; loader = :generic_fits) == (; psf = g, calibration = nothing)
             @test_throws DimensionMismatch CrowdPhot.PSF.scale_nodes(g, [1.0, 2.0])
-            # a stamp that does not reach the radius
-            @test_throws "the PSF's stamp reaches 2.5 px from its center, less than the 5.5 px" calibrate_psf(CrowdPhot.PSF.ImagePSF(fill(1.0, 21, 21); oversampling = 4), img; offline = true)
+            # pixels that grow along y (0.1209" at y = 0, 1% larger by y = 100): each node measured in its own scales, so
+            # equal nodes at different y get different factors
+            grow = (y, x) -> (150.0 + x * sx / 3600, (sy * y + sy * 0.01 * y^2 / 200) / 3600)
+            g2 = CrowdPhot.PSF.GriddedPSFModel([CrowdPhot.PSF.ImagePSF(fill(1.0, 61, 61); oversampling = 4) for _ in 1:4], [1.0, 1.0, 100.0, 100.0], [1.0, 100.0, 1.0, 100.0])
+            c2 = calibrate_psf(g2, merge(img, (; to_sky = grow)); offline = true)
+            expect = [ee / (π * R^2 / prod(CrowdPhot._pixel_scales(grow, y, x))) for (y, x) in zip(g2.grid_y, g2.grid_x)]
+            @test c2.calibration.node_scale ≈ expect && isapprox(c2.calibration.node_scale[3] / c2.calibration.node_scale[1], 1.01; rtol = 1e-3)
+            # a stamp that does not reach the circle (R / 0.1209" = 5.83 px along y, R / 0.1354" = 5.21 px along x)
+            @test_throws "the PSF's stamp reaches 2.5 x 2.5 px (y x) from its center, less than the 5.83 x 5.21 px of the 0.7053\" circle WFC3/IR's PSFs are calibrated within" calibrate_psf(CrowdPhot.PSF.ImagePSF(fill(1.0, 21, 21); oversampling = 4), img; offline = true)
             # and a stamp large enough whose center is off its middle, so the circle would be clipped on one side
-            @test_throws "the PSF's stamp reaches 2.25 px from its center" calibrate_psf(CrowdPhot.PSF.ImagePSF(fill(1.0, 61, 61); oversampling = 4, origin = (y = 10.0, x = 31.0)), img; offline = true)
+            @test_throws "the PSF's stamp reaches 2.25 x 7.5 px (y x) from its center" calibrate_psf(CrowdPhot.PSF.ImagePSF(fill(1.0, 61, 61); oversampling = 4, origin = (y = 10.0, x = 31.0)), img; offline = true)
+            # a stamp shorter along x than along y holds the circle when each axis reaches its half-width (7.5 x 5.5 px)
+            @test calibrate_psf(CrowdPhot.PSF.ImagePSF(fill(1.0, 61, 45); oversampling = 4), img; offline = true).calibration.radius == R
             # the default PSF is fetched as any reference file: offline, a missing one is an error naming it
             @test_throws "the reference file STDPSF_WFC3IR_F160W (STDPSF_WFC3IR_F160W.fits) is not in CrowdPhot's cache" default_psf("F160W"; offline = true)
             @test_throws "the reference set wfc3ir_v1 has no PSF for the band F126N" default_psf("F126N")

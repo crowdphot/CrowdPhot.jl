@@ -84,8 +84,8 @@ end
 
 # ---- the loaders' options ----
 
-const ROMAN_LOADER_KEYS = ("dq_flags", "bad_pixels", "ramp_weights", "area", "scale_err", "crds_context", "mag_system")
-const WFC3IR_LOADER_KEYS = ("dq_flags", "mag_system", "reference_set")
+const ROMAN_LOADER_KEYS = ("dq_flags", "bad_pixels", "ramp_weights", "area", "scale_err", "crds_context", "mag_system", "total_fluxes")
+const WFC3IR_LOADER_KEYS = ("dq_flags", "mag_system", "reference_set", "total_fluxes")
 const GENERIC_LOADER_KEYS = ("science", "band_key", "time_key", "start_time_key", "exposure_time_key", "saturate_key", "zeropoint", "bad_pixels",
                              "errors")
 
@@ -125,8 +125,10 @@ function roman_loader_settings(cfg::Config)
     mag_system in ("ab", "vega") || cli_error("[images.roman].mag_system must be \"ab\" or \"vega\", not $(repr(mag_system))")
     requested = setting(t, tn, "crds_context", String; default = "file")
     context = requested == "file" || endswith(requested, ".pmap") ? requested : _resolve_context(requested)
+    # total fluxes: the PSF calibrated for them (against CRDS's apcorr); false, the PSF used in its own normalization
     s = (; dq_flags = dq, bad_pixels = setting(t, tn, "bad_pixels", Bool; default = false), ramp_weights = ramp, area,
-         scale_err = setting(t, tn, "scale_err", Bool; default = true), crds_context = context, mag_system)
+         scale_err = setting(t, tn, "scale_err", Bool; default = true), crds_context = context, mag_system,
+         total_fluxes = setting(t, tn, "total_fluxes", Bool; default = true))
     # recorded as the context resolved, so that a date and the context it names are the same options
     return merge(s, (; crds_context_requested = requested)), Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
 end
@@ -150,7 +152,8 @@ function wfc3ir_loader_settings(cfg::Config)
         err isa ArgumentError || rethrow()
         cli_error("[$tn].reference_set: $(err.msg)")
     end
-    s = (; dq_flags = dq, mag_system, reference_set = set)
+    # total fluxes: the PSF calibrated for them (STScI's encircled energies); false, the PSF used in its own normalization
+    s = (; dq_flags = dq, mag_system, reference_set = set, total_fluxes = setting(t, tn, "total_fluxes", Bool; default = true))
     return s, Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
 end
 
@@ -174,18 +177,25 @@ end
     roman_references(r, meta, reftypes) -> (context, refs)
 
 The CRDS context of a Roman image's references (`r.crds_context`, the resolved `[images.roman].crds_context`, or the
-file's own, from its metadata `meta`), and the local paths of its references of `reftypes`, by type, with its area map
-when `r.area` is `"crds"`, and its AB-Vega offsets when `r.mag_system` is `"vega"`; files not yet in the CRDS cache are
-downloaded, unless CROWDPHOT_OFFLINE is set (CRDSClient's `:local` mode), when a file not cached is an error.  With
-no reference to fetch, CRDS is not asked and the context is `nothing`.  A context without one of them (an older one,
-from before the abvegaoffset type) is an error naming it.
+file's own, from its metadata `meta`), and the local paths of its references of `reftypes`, by type, with its
+encircled energies (`apcorr`) when `r.total_fluxes`, to calibrate its PSF for total fluxes, its area map when `r.area` is `"crds"`,
+and its AB-Vega offsets when `r.mag_system` is `"vega"`; files not yet in the CRDS cache are downloaded, unless
+CROWDPHOT_OFFLINE is set (CRDSClient's `:local` mode), when a file not cached is an error.  A context without one of
+them (an older one, from before the abvegaoffset type) is an error naming it, as is a file naming no context of its own
+when `r.crds_context` is `"file"`.  With no reference to fetch, CRDS is not asked and the context is `nothing`.
 """
 function roman_references(r, meta, reftypes)
-    types = collect(reftypes)
+    types = r.total_fluxes ? union(collect(reftypes), ["apcorr"]) : collect(reftypes)
     r.area == "crds" && union!(types, ["area"])
     r.mag_system == "vega" && union!(types, ["abvegaoffset"])
     isempty(types) && return nothing, Dict{String, String}()
-    context = r.crds_context == "file" ? string(meta["ref_file"]["crds"]["context"]) : r.crds_context
+    context = if r.crds_context == "file"
+        c = get(get(get(meta, "ref_file", Dict()), "crds", Dict()), "context", nothing)
+        c === nothing && cli_error("a Roman file's metadata names no CRDS context (meta.ref_file.crds.context): set [images.roman].crds_context")
+        string(c)
+    else
+        r.crds_context
+    end
     try
         return context, CRDS_REFERENCES[](flatten_header(meta; prefix = "ROMAN.META"); context, reftypes = types, mode = crds_mode())
     catch err
@@ -299,7 +309,7 @@ load_generic_image(g, path, r) =
 load_roman_image(r, path, refs) =
     CrowdPhot.load_image(path; loader = :roman, roman = (; dq_flags = Tuple(Symbol.(r.dq_flags)), r.bad_pixels, ramp_weights = Symbol(r.ramp_weights),
                                                          area = r.area == "crds" ? refs["area"] : :wcs, r.scale_err, mag_system = Symbol(r.mag_system),
-                                                         abvegaoffset = get(refs, "abvegaoffset", nothing)))
+                                                         abvegaoffset = get(refs, "abvegaoffset", nothing), apcorr = get(refs, "apcorr", nothing)))
 
 "The WFC3/IR image at `path`, loaded with the options `w` (`wfc3ir_loader_settings`)."
 load_wfc3ir_image(w, path) =

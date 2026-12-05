@@ -509,6 +509,38 @@ end
         @test_throws "Roman publishes no conversion to ST magnitudes" load_image(pathm; mag_system = :st)
         @test_throws "mag_system = :vega needs Roman's AB-Vega offsets" load_image(pathm; mag_system = :vega)
         @test_throws "mag_system = :vega needs calibrated data" load_image(pathm; area = nothing, mag_system = :vega, abvegaoffset = abv)
+        # the encircled energies of a CRDS apcorr file (roman.data, a filter's ee_radii, arcsec, and ee_fractions), here a
+        # Gaussian of σ = 1 native px (0.11"); null for the dispersers
+        apcorr = joinpath(dir, "apcorr.asdf")
+        rad = collect(0.025:0.025:5.0)
+        gauss(r) = 1 .- exp.(-(r ./ 0.11) .^ 2 ./ 2)
+        apentry(r, f) = OrderedDict("ee_radii" => nd(r, "float64"), "ee_fractions" => nd(f, "float64"))
+        save_apcorr(q, entry) = (ASDF.save(q, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("reftype" => "APCORR"),
+                                                                                 "data" => OrderedDict("F146" => entry, "GRISM" => OrderedDict("ee_radii" => nothing))))); q)
+        save_apcorr(apcorr, apentry(rad, gauss(rad)))
+        @test CrowdPhot.Roman.encircled_energy(apcorr, "F146", 0.55) ≈ 1 - exp(-12.5)          # 5 px, a point of the grid
+        @test_throws "gives no encircled energy for \"GRISM\"" CrowdPhot.Roman.encircled_energy(apcorr, "GRISM", 0.5)
+        @test_throws "covers radii 0.025 to 5.0 arcsec, not 6.0" CrowdPhot.Roman.encircled_energy(apcorr, "F146", 6.0)
+        # older files give the radii in pixels: read as arcseconds, too little light within 1"; and a curve that falls
+        pixels = save_apcorr(joinpath(dir, "apcorr_px.asdf"), apentry(rad ./ 0.11, gauss(rad)))
+        @test_throws "its radii are not in arcseconds (older apcorr files give them in pixels)" CrowdPhot.Roman.encircled_energy(pixels, "F146", 0.5)
+        falling = save_apcorr(joinpath(dir, "apcorr_fall.asdf"), apentry(rad, reverse(gauss(rad))))
+        @test_throws "falls with radius" CrowdPhot.Roman.encircled_energy(falling, "F146", 0.5)
+        # load_image passes the file through; calibrate_psf scales each node so its light within the radius is the
+        # encircled energy there (12 px by default), and the dispatcher reaches it by the loader's name
+        @test load_image(pathm; area = area_path, apcorr).apcorr == apcorr && load_image(pathm; area = area_path).apcorr === nothing
+        psf = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 4.0, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 4)
+        # an image of square 0.11" pixels (to_sky, by which each node's pixel scales are measured)
+        img = (; band = "F146", apcorr, ny = 64, nx = 64, to_sky = (y, x) -> (10.0 + x * 0.11 / 3600, y * 0.11 / 3600))
+        c = CrowdPhot.Roman.calibrate_psf(psf, img)
+        @test c.calibration.radius ≈ 1.32 && c.calibration.table == "apcorr.asdf" && c.calibration.encircled_energy ≈ CrowdPhot.Roman.encircled_energy(apcorr, "F146", 1.32)
+        c2 = CrowdPhot.Roman.calibrate_psf(psf, img; radius = 0.22)       # 2 px, where the PSF, broader than the curve's, holds less
+        @test CrowdPhot._light_within(c2.psf, 0.22; scale = (0.11, 0.11)) ≈ c2.calibration.encircled_energy && only(c2.calibration.node_scale) > 1
+        @test CrowdPhot.PSF.scale_nodes(c2.psf, inv.(c2.calibration.node_scale)).data ≈ psf.data
+        @test CrowdPhot.calibrate_psf(psf, img; loader = :roman).calibration.table == "apcorr.asdf"
+        small = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2.0, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 4)
+        @test_throws "less than the 12.0 x 12.0 px of the 1.32\" circle Roman's WFI's PSFs are calibrated within; a bootstrap's needs a larger size" CrowdPhot.Roman.calibrate_psf(small, img)
+        @test_throws "needs the CRDS apcorr reference file" CrowdPhot.Roman.calibrate_psf(psf, (; band = "F146"))
         @test l2m.name == "l2_meta" && isnan(l2m.epoch) && l2m.observer === nothing      # no end time, no ephemeris
         # the epoch, halfway between start and end (UTC), and Roman's position from the ephemeris, carried to the epoch
         t0, t1 = "2026-09-29T19:58:33.129", "2026-09-29T19:59:42.703"

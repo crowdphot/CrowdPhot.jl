@@ -460,7 +460,7 @@ they read STPSF's own:
 - `WINDOW` is the half-width (native pixels) of the part of each stamp the refinement fitted; outside it, the stamp
   is the PSF the fit started from. Without refinement, `WINDOW` is 0.
 - Each stamp is in the normalization the fit started from ([PSF files](@ref cli_psf_files)), so the file can start
-  another fit as it is. For a loader that calibrates its PSF for total fluxes ([WFC3/IR](@ref cli_wfc3ir_loader)),
+  another fit as it is. For a loader that calibrates its PSF for total fluxes (e.g., [Roman](@ref cli_roman_loader)),
   multiply each node by the record's `psf_calibration.node_scale` to get the PSF the catalog's fluxes were measured
   with.
 - Further HDUs may follow the primary one; the readers above read only the primary HDU.

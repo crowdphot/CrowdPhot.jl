@@ -24,6 +24,7 @@ The loader's options are the `[images.wfc3ir]` table:
 | `dq_flags` | `["SOFTERR", "DATALOST", "DETECTORPROB", "SATPIXEL", "BADZERO", "HOTPIX", "UNSTABLE", "BADBIAS"]` | the DQ bits that mask a pixel, by the names calwf3's source gives them (below) |
 | `mag_system` | `"ab"` | the magnitudes' system: `"ab"`, `"vega"`, or `"st"` ([Units](@ref cli)) |
 | `reference_set` | the newest | the [reference set](@ref reference_data) of the PSFs, encircled energies, and zeropoints (`"wfc3ir_v1"`) |
+| `total_fluxes` | `true` | fluxes returned are calibrated totals: the PSF a fit starts from is calibrated with STScI's encircled energies (below); `false` uses the PSF in its own normalization |
 
 ## How it works
 
@@ -56,19 +57,18 @@ Vega magnitudes take the band's AB-Vega offset from STScI's published zeropoints
 names (`zeropoint_source`). The time dependence scales each filter's throughput by one factor, so the offset does not
 change with the date.
 
-**Total fluxes.** A PSF fit measures the light that the PSF holds, which for a PSF normalized over its stamp is
-less than the star's total. The fits of WFC3/IR images give total fluxes: before the fit, whatever PSF it starts from
-is scaled, node by node, so that its light within 5.5 px of its center is the fraction of a star's light STScI's
-encircled-energy table puts there [Hartig2009](@cite).
-J. Anderson's STDPSFs are normalized within the same radius (each
-node sums to 1 within 5.5 px), so for them the scaling is the encircled energy alone. The PSF is fitted to the image
-near the star's center, so only its shape within that radius matters: its outer wings do not reach the totals. The
-image's record
-(`psf_calibration`) and the catalog's metadata give the radius, the encircled energy, and each node's factor; PSF
-refinement keeps its own window's sums rather than the circle's, and the record gives the factor that would calibrate
-each refined node anew (`node_scale_after_refinement`, within 0.1% of 1 on real data). The written `psf.fits` is in the
-normalization the fit started from, the calibration undone, so that a later fit starting from it calibrates it the
-same way.
+**Total fluxes.** A PSF fit measures the light the PSF holds. Most library PSFs are *not* normalized such that a PSF fit
+with that model will give a true, total flux. Our implementation uses reference data to calibrate the fluxes so that
+they are returned as totals when `total_fluxes = true` (the default). In this mode, the PSF a fit starts from is scaled,
+node by node, so that its light within 0.705″ of its center on the sky (about 5.5 px) is the fraction of a star's light
+STScI's encircled-energy table puts there for the image's band [Hartig2009](@cite) ([`calibrate_psf`](@ref)). A PSF that
+does not reach that circle is an error: a model or a bootstrap needs a `size` of at least about 5.5 px divided by its
+FWHM. The totals are only as accurate as STScI's table beyond 0.705″. With `total_fluxes = false`, a PSF is used in its
+own normalization, as for a PSF a user has already calibrated. When `total_fluxes = true`, the record holds the radius
+(arcsec), the encircled energy, and each node's multiplicative factor (`psf_calibration`). PSF refinement keeps its own
+window's sums rather than the circle's, so the record also gives the factor that would calibrate each refined node anew
+(`node_scale_after_refinement`, within 0.1% of 1 on real data). The written `psf.fits` is in the normalization the fit
+started from, the calibration undone.
 
 The image's starting PSF is chosen by the stage that fits it, `[photometry.image.psf]`
 ([The starting PSF](@ref cli_starting_psf)); by default it is the reference set's PSF for the image's band, J.
@@ -173,7 +173,7 @@ im.data, im.weight              # e-/s times the pixel area map, and inverse var
 im.flux_scale, im.zeropoint     # e-/s per nJy (from PHOTFNU), and the Vega zeropoint of nJy
 psf = CrowdPhot.PSF.read_stdpsf(WFC3IR.default_psf(im.band).path)
 cal = WFC3IR.calibrate_psf(psf, im)
-cal.psf                         # each node scaled to STScI's encircled energy within 5.5 px: fits with it give total fluxes
+cal.psf                         # each node scaled to STScI's encircled energy within 0.705″: fits with it give total fluxes
 cal.calibration.node_scale      # each node's factor
 ```
 

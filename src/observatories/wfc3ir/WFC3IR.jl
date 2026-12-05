@@ -10,11 +10,10 @@ provides `recognizes`, `load_metadata` and `load_image`, which are not exported:
 module WFC3IR
 
 import FITSIO
-using ..CrowdPhot: image_name, _offline
+using ..CrowdPhot: image_name, _offline, _calibrate_nodes
 import ..CrowdPhot.GenericFITS
 import ..CrowdPhot.PSF
 import ..CrowdPhot.ReferenceData
-import ..CrowdPhot.Joint
 
 """
     DQ_FLAGS
@@ -263,47 +262,39 @@ function encircled_energy(path::AbstractString, band::AbstractString, radius::Re
     return (1 - t) * ee[k] + t * ee[k + 1]
 end
 
-# The radius (native px) within which a PSF is normalized for total fluxes: J. Anderson's WFC3/IR STDPSFs sum to 1
-# within it, node by node, and on dithered exposures the fluxes so normalized do not depend on where a star falls
-# (experiments: wfc3ir_photometric_checks, checks 3 and 4), where those normalized within the fit stamp's 3.95 px did
-const NORM_RADIUS = 5.5
-# arcsec per pixel: the geometric mean of the two axes (0.13541" x 0.12095", the FLTs' WCS at the detector's center)
-const MEAN_PIXEL_SCALE = 0.12797
-
-# A node's light within `r` native px of its center, in units of the star's flux (oversampling is (x, y), origin the
-# center's sample).
-_within(n, r) = sum(n.data[i, j] for i in axes(n.data, 1), j in axes(n.data, 2)
-                    if hypot((i - n.origin.y) / n.oversampling[2], (j - n.origin.x) / n.oversampling[1]) <= r; init = 0.0) / prod(n.oversampling)
+# arcsec per native px at the pixel-area map's reference pixel (557, 557): the square root of its area, the IDCTAB's
+# SCALE, to whose area the map normalizes the data (STScI, "Pixel Area Maps"; ISR WFC3-2010-08)
+const REFERENCE_PIXEL_SCALE = 0.128243
+# The radius (arcsec, on the sky) within which a PSF is normalized for total fluxes: 5.5 px at the reference scale, the
+# radius J. Anderson's WFC3/IR STDPSFs are normalized within (each node sums to 1 within 5.5 px); on dithered exposures
+# the fluxes so normalized do not depend on where a star falls (experiments: wfc3ir_photometric_checks, checks 3 and 4),
+# where those normalized within the fit stamp's 3.95 px did
+const NORM_RADIUS = 5.5 * REFERENCE_PIXEL_SCALE
 
 """
-    calibrate_psf(psf, img; radius = 5.5, reference_set = img.reference_set, offline = CrowdPhot._offline())
+    calibrate_psf(psf, img; radius = 0.7053, reference_set = img.reference_set, offline = CrowdPhot._offline())
         -> (; psf, calibration)
 
 `psf` (an `ImagePSF`, or a `GriddedPSFModel` of them) normalized so that a flux fitted with it on the image `img` (as
-[`load_image`](@ref) returns it; its `band` is used) is the star's total flux: each node scaled so that its light
-within `radius` native px of its center is STScI's encircled energy there for the band (the reference set's table,
-[`encircled_energy`](@ref), at `radius` times the pixels' mean scale, 0.12797").  Only the PSF's shape within the
-radius matters, so its outer wings (J. Anderson's STDPSFs hold about 4% less light beyond 5.5 px than STScI's table)
-do not reach the totals.  The default radius is the one J. Anderson's STDPSFs are normalized within: each of their
-nodes sums to 1 there, so only the encircled energy changes them.
+[`load_image`](@ref) returns it; its `band`, size and `to_sky` are used) is the star's total flux: each node scaled so
+that its light within `radius` arcsec of its center on the sky is STScI's encircled energy there for the band (the
+reference set's table, [`encircled_energy`](@ref)).  STScI's encircled energies are for circles on the sky, so each
+node is measured in its own pixel scales, from `img.to_sky` at the node's position: WFC3/IR's pixels differ in x and
+y, and in size across the field.  Only the PSF's shape within the radius matters, so its outer wings (J. Anderson's
+STDPSFs hold about 4% less light beyond 5.5 px than STScI's table) do not reach the totals.  The default radius is 5.5
+px at the pixel-area map's reference scale (0.128243"), the radius J. Anderson's STDPSFs are normalized within.
 
-`calibration` records what was done: `radius`, `encircled_energy`, `table` (the table's registry name), and
+`calibration` records what was done: `radius` (arcsec), `encircled_energy`, `table` (the table's registry name), and
 `node_scale`, each node's factor, which `PSF.scale_nodes(psf, inv.(node_scale))` undoes.  A PSF whose stamp does not
-reach `radius` from its center (a bootstrap's of too small a `size`) is an error.
+reach the circle (a bootstrap's of too small a `size`) is an error.
 """
 function calibrate_psf(psf, img; radius::Real = NORM_RADIUS, reference_set::Union{Nothing, AbstractString} = img.reference_set,
                        offline::Bool = _offline())
-    nodes = psf isa PSF.GriddedPSFModel ? psf.psfs : [psf]
-    reach = Joint._psf_reach(psf)          # from each node's origin to its stamp's nearest edge, as the fitter measures it
-    reach >= radius || throw(ArgumentError("the PSF's stamp reaches $(round(reach; digits = 2)) px from its center, less than the $radius px " *
-                                           "WFC3/IR's PSFs are calibrated within; a bootstrap's needs a larger size"))
-    sums = [_within(n, radius) for n in nodes]
-    all(s -> isfinite(s) && s > 0, sums) || throw(ArgumentError("the PSF's light within $radius px of its center is not positive at every node"))
     _, set = ReferenceData.reference_set(:wfc3ir, reference_set)
     table = set.entries.encircled_energy
-    ee = encircled_energy(ReferenceData.reference_file(table; loader = :wfc3ir, offline), img.band, radius * MEAN_PIXEL_SCALE)
-    node_scale = ee ./ sums
-    return (; psf = PSF.scale_nodes(psf, node_scale), calibration = (; radius = Float64(radius), encircled_energy = ee, table, node_scale))
+    ee = encircled_energy(ReferenceData.reference_file(table; loader = :wfc3ir, offline), img.band, radius)
+    c = _calibrate_nodes(psf, img, radius, ee; instrument = "WFC3/IR")
+    return (; psf = c.psf, calibration = (; radius = Float64(radius), encircled_energy = ee, table, c.node_scale))
 end
 
 @static if VERSION >= v"1.11.0-DEV.469"

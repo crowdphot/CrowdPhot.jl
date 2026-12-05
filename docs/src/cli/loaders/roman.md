@@ -21,7 +21,8 @@ The loader's options are the `[images.roman]` table:
 | `area` | `"wcs"` | the pixel area map: `"wcs"` computes it from the file's GWCS (each pixel's solid angle over the file's nominal pixel area); `"crds"` takes the CRDS area reference file, rescaled to the file's nominal pixel area |
 | `scale_err` | `true` | weights ``1/(\sigma \cdot \mathrm{PAM})^2``, as the data are multiplied by the pixel area map |
 | `mag_system` | `"ab"` | the magnitudes' system: `"ab"`, or `"vega"`, with Roman's own AB-Vega offsets from the CRDS `abvegaoffset` reference file (the zeropoint is 31.4 less the band's offset; an older context without that reference type is an error naming it). Roman publishes no ST conversion, so `"st"` is an error ([Units](@ref cli)) |
-| `crds_context` | `"file"` | the CRDS context of the ePSF and, with `area = "crds"`, the area map (with `mag_system = "vega"`, the AB-Vega offsets): `"file"`, each file's own context from its metadata; a context's file name (`"roman_0093.pmap"`); a date, `"2026-11-30"` (UTC, a time may follow: `"2026-11-30T12:00"`), for the context current then; or `"latest"` for the newest context. A date or `"latest"` is recorded as the context it resolves to when a command starts. *A past date or a file name is the recommended choice*: it keeps a long run's references if CRDS publishes a new context and prevents completed stages from being flagged as stale after a context update. With `"latest"`, or a date to come, every finished image becomes stale whenever CRDS publishes a new context, which it does often, even when that image's ePSF and area map (the only parts we use) are unchanged |
+| `total_fluxes` | `true` | fluxes returned are calibrated totals: the PSF a fit starts from is calibrated with the CRDS `apcorr` file's encircled energies (below); `false` uses the PSF in its own normalization, and does not ask CRDS for `apcorr` |
+| `crds_context` | `"file"` | the CRDS context used to resolve necessary references (e.g., the ePSFs, encircled energies (`apcorr`), area maps, and AB-Vega offsets, when required); `"file"`, uses each file's own context from its metadata; a context's file name (`"roman_0093.pmap"`); a date, `"2026-11-30"` (UTC, a time may follow: `"2026-11-30T12:00"`), for the context current then; or `"latest"` for the newest context. A date or `"latest"` is recorded as the context it resolves to when a command starts. *A past date or a file name is the recommended choice*: it keeps a long run's references if CRDS publishes a new context and prevents completed stages from being flagged as stale after a context update. With `"latest"`, or a date to come, every finished image becomes stale whenever CRDS publishes a new context, which it does often, even when that image's references (the only parts we use) are unchanged |
 
 The two `area` choices agree in shape to a few parts in a million, and in level to a few parts in ten thousand on
 real data. Each image's record names the choice, and with `"crds"` the map's file.
@@ -29,6 +30,18 @@ real data. Each image's record names the choice, and with `"crds"` the map's fil
 The image's starting PSF is chosen by the stage that fits it, `[photometry.image.psf]`
 ([The starting PSF](@ref cli_starting_psf)); by default it is the image's CRDS ePSF. Its cutoff for the band prior is
 its filter's, from Roman's aperture, its pixel scale, and the filter's short-wavelength edge ([Roman tools](@ref roman)).
+
+**Total fluxes.** A PSF fit measures the light the PSF holds. Most library PSFs are *not* normalized such that a PSF fit
+with that model will give a true, total flux. Our implementation uses reference data to calibrate the fluxes so that
+they are returned as totals when `total_fluxes = true` (the default). In this mode, the PSF a fit starts from is scaled,
+node by node, so that its light within 1.32″ of its center on the sky (about 12 px) is the fraction of a star's light
+the CRDS `apcorr` file puts there for the image's band ([`calibrate_psf`](@ref)). A PSF that does not reach that circle
+is an error: a model or a bootstrap needs a `size` of at least about 12 px divided by its FWHM. The totals are only as
+accurate as the `apcorr` curve beyond 1.32″, and each file's description says how its curve was made. With `total_fluxes
+= false`, a PSF is used in its own normalization, as for a PSF a user has already calibrated. When `total_fluxes =
+true`, the record holds the radius (arcsec), the encircled energy, and each node's multiplicative factor
+(`psf_calibration`), and the record names the `apcorr` file among the CRDS references. The written `psf.fits` is in the
+normalization the fit started from, the calibration undone.
 
 ## Reading Level 2 data in Julia
 
@@ -150,6 +163,8 @@ load_metadata
 recognizes
 jansky_per_flux_unit
 abvega_offset
+encircled_energy
+calibrate_psf
 DQ_FLAGS
 dq_mask_value
 parse_dq_mask

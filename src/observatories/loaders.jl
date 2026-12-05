@@ -52,7 +52,7 @@ end
 `psf` normalized so that a flux fitted with it on the image `img` (a loader's `load_image` result) is the star's total
 flux, by the calibration of the loader `loader` (a name, as [`image_loader`](@ref) gives it): its module's
 `calibrate_psf(psf, img)` (`WFC3IR.calibrate_psf`, say), with `calibration` recording what it did.  A loader without
-one (the generic FITS loader's fluxes are the PSF's, Roman's not yet) returns `psf` as it is, and `calibration =
+one (the generic FITS loader's fluxes are the PSF's) returns `psf` as it is, and `calibration =
 nothing`.  Every fitting stage calls it on the PSF it starts from.
 """
 function calibrate_psf(psf, img; loader::Symbol)

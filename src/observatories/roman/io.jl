@@ -36,7 +36,7 @@ const DEFAULT_DQ_FLAGS = (:DO_NOT_USE, :NO_LIN_CORR, :HOT)
 
 """
     load_image(fname; dq_flags = DEFAULT_DQ_FLAGS, bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip,
-            area = :wcs, scale_err = true, mag_system = :ab, abvegaoffset = nothing) -> NamedTuple
+            area = :wcs, scale_err = true, mag_system = :ab, abvegaoffset = nothing, apcorr = nothing) -> NamedTuple
 
 Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photometry.
 
@@ -76,6 +76,8 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photom
   - `:vega` needs `abvegaoffset`, the path of the CRDS `abvegaoffset` reference file, Roman's own AB-Vega offsets
     ([`abvega_offset`](@ref)).
   - `:st` is an error: Roman publishes no ST conversion, and CrowdPhot converts only with the observatory's own.
+- `apcorr`: the path of the CRDS `apcorr` reference file, the encircled energies [`calibrate_psf`](@ref) calibrates a
+  PSF with for total fluxes; returned as it is.
 
 # Returns
 Every field of [`load_metadata`](@ref), read by the same code (among them `ny`, `nx` and `wcs`, beside those below),
@@ -111,6 +113,7 @@ and the pixels:
   [`bad_pixel_mask`](@ref) added; otherwise `nothing`.
 - `n_uniform`: with `ramp_weights = :uniform`, `(; n_jump, n_replaced)`: the JUMP_DET pixels and those
   that kept their optimal value; otherwise `nothing`.
+- `apcorr`: the `apcorr` given, or `nothing`.
 
 A file without a band (`meta.instrument.optical_element`) or a GWCS (`meta.wcs`) is an error, as every fit needs them;
 [`load_metadata`](@ref) reads such a file.  `detector` and `start_time` are `nothing`, and `epoch` `NaN`, when the file
@@ -124,7 +127,7 @@ lacks them (a synthetic file, say).
 """
 function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixels::Bool = false, ramp_weights::Symbol = :optimal,
                  uniform_jumps::Symbol = :clip, area::Union{Nothing, AbstractString, AbstractMatrix{<:Real}, Symbol} = :wcs, scale_err::Bool = true,
-                 mag_system::Symbol = :ab, abvegaoffset::Union{Nothing, AbstractString} = nothing)
+                 mag_system::Symbol = :ab, abvegaoffset::Union{Nothing, AbstractString} = nothing, apcorr::Union{Nothing, AbstractString} = nothing)
     ramp_weights in (:optimal, :uniform) || throw(ArgumentError("ramp_weights must be :optimal or :uniform, got :$ramp_weights"))
     mag_system === :st && throw(ArgumentError("Roman publishes no conversion to ST magnitudes (they need each filter's pivot wavelength), so mag_system = :st is not supported; :ab or :vega"))
     mag_system in (:ab, :vega) || throw(ArgumentError("mag_system must be :ab or :vega, got :$mag_system"))
@@ -188,7 +191,7 @@ function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixe
                                              mag_system === :vega ? ("nJy", "Vega", 31.4 - abvega_offset(abvegaoffset, md.band), 1 / (jy_per_unit * 1e9)) :
                                              ("nJy", "AB", 31.4, 1 / (jy_per_unit * 1e9))
     return merge(md, (; data = image_data, dq, err, var_poisson, weight, flux_unit, mag_system = msys, zeropoint, flux_scale, jy_per_unit, n_bad,
-                      n_uniform))   # the metadata, and the pixels
+                      n_uniform, apcorr))   # the metadata, and the pixels
 end
 
 # The loader's name before the common loader API (`load_image` in every loader module).

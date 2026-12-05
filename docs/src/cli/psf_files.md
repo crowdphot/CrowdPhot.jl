@@ -25,7 +25,7 @@ use.
   written back on the full frame.
 - **Normalization.** A PSF file is used in its own normalization, and CrowdPhot writes an ePSF in the normalization
   its fit started from: a file's own, or stamps summing to the oversampling factor squared, as STPSF grids' do, for
-  a model or a bootstrap. A loader's calibration of the PSF for total fluxes (the [WFC3/IR loader](@ref cli_wfc3ir_loader)'s) is
+  a model or a bootstrap. A loader's calibration of the PSF for total fluxes (e.g., the [Roman loader](@ref cli_roman_loader)'s) is
   applied when a fit starts, and undone before the file is written.
 - **An STPSF grid is used as it is.** STPSF builds each node from one of `calc_psf`'s images, chosen when the grid is
   made (with distortion or without; its header's `DISTORT` says which), convolves it with the detector's pixel
