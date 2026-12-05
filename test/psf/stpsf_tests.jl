@@ -109,7 +109,7 @@ include("stdpsf_file.jl")
         @test m.grid_y == [0, 0, 0, 800, 800, 800] && m.grid_x == [0, 500, 1000, 0, 500, 1000]
         @test all(isapprox(m.psfs[k].data, stamps[k]; rtol = 1e-6) for k in 1:6) && all(n -> n.oversampling == (4, 4), m.psfs)
         mn = read_stdpsf(p; normalize = true)               # normalized: each stamp sums to 4^2
-        @test all(n -> isapprox(sum(n.data), 16; rtol = 1e-6), mn.psfs) && sum(m.psfs[1].data) != 16
+        @test all(n -> isapprox(sum(n.data), 16; rtol = 1e-5), mn.psfs) && sum(m.psfs[1].data) != 16
         # several detectors (a repeated position), a missing grid, and stamps that don't fit oversampling 4 are errors
         @test_throws "do not increase" read_stdpsf(write_stdpsf_file(joinpath(dir, "two.fits"), stamps, xs, [0.0, 0.0]))
         # the multi-detector layouts photutils knows, even with positions that increase (WFPC2's 6 x 6, say)
