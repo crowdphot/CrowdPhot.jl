@@ -36,7 +36,7 @@ const DEFAULT_DQ_FLAGS = (:DO_NOT_USE, :NO_LIN_CORR, :HOT)
 
 """
     load_image(fname; dq_flags = DEFAULT_DQ_FLAGS, bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip,
-            area = :wcs, scale_err = true) -> NamedTuple
+            area = :wcs, scale_err = true, mag_system = :ab, abvegaoffset = nothing, apcorr = nothing) -> NamedTuple
 
 Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photometry.
 
@@ -72,6 +72,12 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photom
   (`jy_per_unit` is `nothing`).
 - `scale_err`: unless `area = nothing`, multiply the errors by the area map too (and `var_poisson` by its square), so that they stay
   the errors of `data`.
+- `mag_system`: the magnitudes' system for calibrated data, `:ab` (the default) or `:vega`.
+  - `:vega` needs `abvegaoffset`, the path of the CRDS `abvegaoffset` reference file, Roman's own AB-Vega offsets
+    ([`abvega_offset`](@ref)).
+  - `:st` is an error: Roman publishes no ST conversion, and CrowdPhot converts only with the observatory's own.
+- `apcorr`: the path of the CRDS `apcorr` reference file, the encircled energies [`calibrate_psf`](@ref) calibrates a
+  PSF with for total fluxes; returned as it is.
 
 # Returns
 Every field of [`load_metadata`](@ref), read by the same code (among them `ny`, `nx` and `wcs`, beside those below),
@@ -93,9 +99,13 @@ and the pixels:
 - `to_sky`: the map `(y, x) -> (ra, dec)` of the file's GWCS (1-based pixels, degrees), as in
   [`load_metadata`](@ref).
 - `flux_unit`, `mag_system`, `zeropoint`, `flux_scale`: the units of the fluxes a fit of `data` gives
-  (docs/src/cli/index.md, Units).  With `jy_per_unit`: `"nJy"`, `"AB"`, `31.4` (2.5 log10 of 3631 Jy in nJy)
-  and `flux_scale` the data units per nJy, `1 / (jy_per_unit * 1e9)`, the `flux_scale` of a `JointImage`.
-  Without: the file's own unit (`"MJy/sr"` after romancal's flux step, else `"DN/s"`), `"instrumental"`, `0` and `1`.
+  (docs/src/cli/index.md, Units).  For calibrated data (with `jy_per_unit`):
+  - `flux_unit` is `"nJy"`, and `flux_scale` the data units per nJy, `1 / (jy_per_unit * 1e9)`, the `flux_scale` of a
+    `JointImage`;
+  - with `mag_system = :ab`, `mag_system` is `"AB"` and `zeropoint` is `31.4`, 2.5 log10 of 3631 Jy in nJy;
+  - with `mag_system = :vega`, `mag_system` is `"Vega"` and `zeropoint` is `31.4` less the band's AB-Vega offset.
+  For uncalibrated data: the file's own unit (`"MJy/sr"` after romancal's flux step, else `"DN/s"`),
+  `"instrumental"`, `0` and `1`.
 - `jy_per_unit::Union{Nothing, Float64}`: unless `area = nothing`, Jy per unit of `data` ([`jansky_per_flux_unit`](@ref));
   otherwise `nothing`, as that factor holds only for data multiplied by the area map.  Also `nothing` for a file
   without its photometric calibration (`meta.photometry` missing or null), whose fluxes stay in data units.
@@ -103,6 +113,7 @@ and the pixels:
   [`bad_pixel_mask`](@ref) added; otherwise `nothing`.
 - `n_uniform`: with `ramp_weights = :uniform`, `(; n_jump, n_replaced)`: the JUMP_DET pixels and those
   that kept their optimal value; otherwise `nothing`.
+- `apcorr`: the `apcorr` given, or `nothing`.
 
 A file without a band (`meta.instrument.optical_element`) or a GWCS (`meta.wcs`) is an error, as every fit needs them;
 [`load_metadata`](@ref) reads such a file.  `detector` and `start_time` are `nothing`, and `epoch` `NaN`, when the file
@@ -115,8 +126,13 @@ lacks them (a synthetic file, say).
     `(y, x)` convention.
 """
 function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixels::Bool = false, ramp_weights::Symbol = :optimal,
-                 uniform_jumps::Symbol = :clip, area::Union{Nothing, AbstractString, AbstractMatrix{<:Real}, Symbol} = :wcs, scale_err::Bool = true)
+                 uniform_jumps::Symbol = :clip, area::Union{Nothing, AbstractString, AbstractMatrix{<:Real}, Symbol} = :wcs, scale_err::Bool = true,
+                 mag_system::Symbol = :ab, abvegaoffset::Union{Nothing, AbstractString} = nothing, apcorr::Union{Nothing, AbstractString} = nothing)
     ramp_weights in (:optimal, :uniform) || throw(ArgumentError("ramp_weights must be :optimal or :uniform, got :$ramp_weights"))
+    mag_system === :st && throw(ArgumentError("Roman publishes no conversion to ST magnitudes (they need each filter's pivot wavelength), so mag_system = :st is not supported; :ab or :vega"))
+    mag_system in (:ab, :vega) || throw(ArgumentError("mag_system must be :ab or :vega, got :$mag_system"))
+    mag_system === :vega && abvegaoffset === nothing &&
+        throw(ArgumentError("mag_system = :vega needs Roman's AB-Vega offsets: abvegaoffset, the path of the CRDS abvegaoffset reference file"))
     area isa Symbol && area !== :wcs && throw(ArgumentError("area must be nothing, a path, a matrix or :wcs, not :$area"))
     afr = _roman_tree(_load_asdf(fname), fname)
     md = _metadata(afr, fname)
@@ -168,11 +184,14 @@ function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixe
     unusable = .!usable.(dq, image_data, err, weight)
     weight[unusable] .= 0
     image_data[unusable] .= 0              # an unusable pixel carries no information, and its value stays finite
-    # the units (docs/src/cli/index.md, Units): nJy and AB magnitudes when calibrated, else the file's own
-    flux_unit, mag_system, zeropoint, flux_scale = jy_per_unit === nothing ? (_flux_step_complete(meta) ? "MJy/sr" : "DN/s", "instrumental", 0.0, 1.0) :
-                                                   ("nJy", "AB", 31.4, 1 / (jy_per_unit * 1e9))
-    return merge(md, (; data = image_data, dq, err, var_poisson, weight, flux_unit, mag_system, zeropoint, flux_scale, jy_per_unit, n_bad,
-                      n_uniform))   # the metadata, and the pixels
+    # the units (docs/src/cli/index.md, Units): nJy, and AB or Vega magnitudes, when calibrated; else the file's own
+    jy_per_unit === nothing && mag_system === :vega &&
+        throw(ArgumentError("$fname: mag_system = :vega needs calibrated data, and this file's are not (area = nothing, or no photometric calibration)"))
+    flux_unit, msys, zeropoint, flux_scale = jy_per_unit === nothing ? (_flux_step_complete(meta) ? "MJy/sr" : "DN/s", "instrumental", 0.0, 1.0) :
+                                             mag_system === :vega ? ("nJy", "Vega", 31.4 - abvega_offset(abvegaoffset, md.band), 1 / (jy_per_unit * 1e9)) :
+                                             ("nJy", "AB", 31.4, 1 / (jy_per_unit * 1e9))
+    return merge(md, (; data = image_data, dq, err, var_poisson, weight, flux_unit, mag_system = msys, zeropoint, flux_scale, jy_per_unit, n_bad,
+                      n_uniform, apcorr))   # the metadata, and the pixels
 end
 
 # The loader's name before the common loader API (`load_image` in every loader module).
@@ -378,12 +397,12 @@ end
 `data`, a matrix in CrowdPhot's `(y, x)` order, as an ASDF file in a Roman L2 file's layout, so that code written for
 L2 files finds its parts: the array at `roman/data` (Float32, in the file's Python order, as [`load_image`](@ref) reads
 it), the GWCS `wcs` (an L2 file's `meta.wcs`, as [`load_metadata`](@ref) returns it in `meta`) at `roman/meta/wcs`,
-and `meta` at `roman/meta/crowdphot`.
+and `meta` at `roman/meta/crowdphot`, with CrowdPhot's `version` added, which says what made the file.
 """
 function write_image(path::AbstractString, data::AbstractMatrix; wcs = nothing, meta::AbstractDict = Dict{String, Any}())
     a = permutedims(Float32.(data))
     nd = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), "float32", nothing)
-    m = Dict{String, Any}("crowdphot" => meta)
+    m = Dict{String, Any}("crowdphot" => merge(Dict{String, Any}(meta), Dict{String, Any}("version" => string(pkgversion(parentmodule(@__MODULE__))))))
     wcs === nothing || (m["wcs"] = wcs)
     ASDF.save(path, Dict("roman" => Dict("meta" => m, "data" => nd)))
     return path

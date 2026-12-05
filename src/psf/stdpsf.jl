@@ -27,17 +27,19 @@ function is_stdpsf(path::AbstractString)
 end
 
 """
-    read_stdpsf(path; normalize = true) -> GriddedPSFModel
+    read_stdpsf(path; normalize = false) -> GriddedPSFModel
 
 An STDPSF file (STScI's standard-format ePSF, made by J. Anderson's codes) as a `GriddedPSFModel` of
 [`ImagePSF`](@ref) nodes.  The header has no oversampling: it is 4, as in every STDPSF file, and photutils' reader
 assumes the same.  The nodes are the `NXPSFS x NYPSFS` grid of the x positions `IPSFX01...` and the y positions
 `JPSFY01...`, 1-based pixels of the image (as photutils reads them), the stamps in order of y, then x, x fastest.
 
-`normalize = true` scales each stamp to sum to the oversampling factor squared, as CrowdPhot's and STPSF's ePSFs do,
-so a flux fitted with it is the flux within the stamp.  The files' own normalizations differ: Roman's and ACS/WFC's
-hold unit flux within 5.5 native pixels of the star (a few percent more in the whole stamp, more in redder filters),
-ACS/HRC's about unit flux in the whole stamp; `normalize = false` keeps them as they are.  Each stamp is centered as
+The stamps are kept in the file's normalization (`normalize = false`, the default), so a flux fitted with them is in the file's
+own normalization, which differs between files: Roman's, ACS/WFC's and WFC3/IR's hold unit flux within 5.5 native
+pixels of the star (a few percent more in the whole stamp, more in redder filters), ACS/HRC's about unit flux in the
+whole stamp.  A loader's calibration of the PSF for total fluxes (`CrowdPhot.calibrate_psf`) sets its own.
+`normalize = true` scales each stamp to sum to the oversampling factor squared, as STPSF's ePSFs do, so a flux fitted
+with it is the flux within the stamp.  Each stamp is centered as
 its maker defines the center, on its central sample: a star at pixel phase 0.5 puts equal flux in the two pixels
 either side.
 
@@ -45,7 +47,7 @@ Files that hold several detectors (HST's ACS/WFC, WFC3/UVIS and WFPC2, and JWST'
 not read: an error says so.  They are told apart as photutils' reader tells them, by their number of stamps (36, 56,
 90 or 200), and by node positions that repeat or are listed in other keys.
 """
-function read_stdpsf(path::AbstractString; normalize::Bool = true)
+function read_stdpsf(path::AbstractString; normalize::Bool = false)
     FITSIO.FITS(path) do f
         h = _upper_header(FITSIO.read_header(f[1]))
         (haskey(h, "NXPSFS") && haskey(h, "NYPSFS")) || throw(ArgumentError("$path: no NXPSFS and NYPSFS in the primary header: not an STDPSF file"))

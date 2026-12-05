@@ -1,4 +1,4 @@
-# What every loader module shares (docs/src/cli/images.md): an image's name, and its times as Modified Julian Dates in
+# What every loader module shares (docs/src/cli/images.md, docs/src/cli/loaders/index.md): an image's name, and its times as Modified Julian Dates in
 # UTC from the time scale the file states, by ERFA's (and astropy's) conventions.
 
 """
@@ -98,3 +98,57 @@ end
 
 # A DateTime of a parsed time, to the millisecond; a time during a leap second (which DateTime cannot hold) as 23:59:59.999.
 _datetime(t) = Dates.DateTime(t.date) + Dates.Millisecond(min(t.ms, 86_399_999))
+
+# A loader's PSF calibration for total fluxes (`calibrate_psf`): each node of `psf` (an `ImagePSF`, or a
+# `GriddedPSFModel` of them) scaled so that its light within `radius` arcsec of its center on the sky is `ee`, the
+# fraction of a star's light the observatory's encircled-energy curve puts there.  The curves are for circles on the sky
+# (as on distortion-free images), so each node is measured in its own pixel scales on the image `img` (`_pixel_scales`
+# from `img.to_sky`, at the node's position; a constant PSF at the image's center): on an image whose pixels differ in
+# x and y, and in size across the field, a circle on the sky is a different ellipse in pixels at each node.  Returns
+# the scaled PSF and each node's factor.  A PSF whose stamp does not reach the circle (a bootstrap's of too small a
+# `size`) is an error, naming `instrument`.
+function _calibrate_nodes(psf, img, radius, ee; instrument)
+    nodes, ys, xs = psf isa PSF.GriddedPSFModel ? (psf.psfs, psf.grid_y, psf.grid_x) : ([psf], [(img.ny + 1) / 2], [(img.nx + 1) / 2])
+    scales = [_pixel_scales(img.to_sky, y, x) for (y, x) in zip(ys, xs)]
+    # each node's stamp must hold the circle: along y and along x, its reach (from its origin to its nearest edge along
+    # that axis, as Joint._psf_reach measures it) at least the circle's half-width there in native px
+    for (n, (sy, sx)) in zip(nodes, scales)
+        ry, rx = _axis_reach(n)
+        (ry >= radius / sy && rx >= radius / sx) ||
+            throw(ArgumentError("the PSF's stamp reaches $(round(ry; digits = 2)) x $(round(rx; digits = 2)) px (y x) from its center, less than the " *
+                                "$(round(radius / sy; digits = 2)) x $(round(radius / sx; digits = 2)) px of the $(round(radius; digits = 4))\" circle " *
+                                "$instrument's PSFs are calibrated within; a bootstrap's needs a larger size"))
+    end
+    sums = [_light_within(n, radius; scale) for (n, scale) in zip(nodes, scales)]
+    all(s -> isfinite(s) && s > 0, sums) || throw(ArgumentError("the PSF's light within $radius\" of its center is not positive at every node"))
+    node_scale = ee ./ sums
+    return (; psf = PSF.scale_nodes(psf, node_scale), node_scale)
+end
+
+# A node's reach (native px) from its origin to its stamp's nearest edge, along y and along x
+_axis_reach(n) = (min(n.origin.y - 1, size(n.data, 1) - n.origin.y) / n.oversampling[2], min(n.origin.x - 1, size(n.data, 2) - n.origin.x) / n.oversampling[1])
+
+# The sky's arcsec per native px along y and along x at the image's pixel (y, x), from its map `to_sky(y, x) -> (ra,
+# dec)` (degrees) by central differences.  The pixels' small skew is left out: each is taken as a rectangle on the sky.
+function _pixel_scales(to_sky, y, x)
+    # the separation of two nearby points (degrees), its RA difference taken across 0/360
+    arcsec(a, b) = 3600 * hypot(((b[1] - a[1] + 540) % 360 - 180) * cosd((a[2] + b[2]) / 2), b[2] - a[2])
+    return (arcsec(to_sky(y - 0.5, x), to_sky(y + 0.5, x)), arcsec(to_sky(y, x - 0.5), to_sky(y, x + 0.5)))
+end
+
+# A node's light within `r` of its center, in units of the star's flux: each sample's value times the area of its
+# cell, 1 / oversampling native px along each axis about the sample, within the circle, by exact overlap (apertures.jl's).
+# `scale` is (y, x) the size of a native px in `r`'s units: (1, 1) for `r` in native px, the pixel scales for `r` in
+# arcsec, so that a circle on the sky is measured in pixels of any shape.
+function _light_within(n, r; scale = (1.0, 1.0))
+    osx, osy = n.oversampling
+    sy, sx = scale
+    oy, ox = n.origin.y, n.origin.x
+    # only the samples whose cells can reach the circle
+    ry, rx = r / sy, r / sx                # the circle's half-widths in native px
+    is = max(firstindex(n.data, 1), floor(Int, oy - ry * osy - 1)):min(lastindex(n.data, 1), ceil(Int, oy + ry * osy + 1))
+    js = max(firstindex(n.data, 2), floor(Int, ox - rx * osx - 1)):min(lastindex(n.data, 2), ceil(Int, ox + rx * osx + 1))
+    area = sum(n.data[i, j] * _circular_overlap_single_exact((j - ox - 0.5) * sx / osx, (i - oy - 0.5) * sy / osy, (j - ox + 0.5) * sx / osx,
+                                                              (i - oy + 0.5) * sy / osy, r) for j in js, i in is; init = 0.0)
+    return area / (sx * sy)                # the cells' areas back in native px², in which the samples integrate to the flux
+end

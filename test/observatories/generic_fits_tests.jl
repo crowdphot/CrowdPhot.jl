@@ -1,6 +1,6 @@
 using Test
 import CrowdPhot
-using CrowdPhot.GenericFITS: load_image, load_metadata
+using CrowdPhot.GenericFITS: load_image, load_metadata, has_hdu, write_image
 import FITSIO
 using StableRNGs: StableRNG
 using Statistics: median
@@ -66,6 +66,35 @@ meas(gain = "GAIN") = (; source = :measured, gain_key = gain)
         im = CrowdPhot.load_image(p; generic_fits = o)
         @test im.flux_unit == "e-/s" && im.mag_system == "instrumental" && im.zeropoint == 25.0 && im.flux_scale == 1.0
         @test CrowdPhot.load_metadata(p; generic_fits = o).epoch == im.epoch
+        # INHERIT = T, as HST's files: the band, times and gain in the primary header, the extension's own cards first,
+        # the primary's structure not inherited; without INHERIT, the extension's header alone
+        function mef(path, inherit)
+            FITSIO.FITS(path, "w") do f
+                write(f, zeros(Float32, 1); header = fhdr(Dict{String, Any}("FILTER" => "F160W", "EXPSTART" => 58369.5, "EXPTIME" => 120.0,
+                                                                          "GAIN" => 2.5, "BUNIT" => "COUNTS", "LONPOLE" => 0.0)))
+                write(f, permutedims(img); header = fhdr(merge(tan(), Dict{String, Any}("INHERIT" => inherit, "BUNIT" => "ELECTRONS/S"))), name = "SCI")
+            end
+            return path
+        end
+        h = load_metadata(mef(joinpath(dir, "mef.fits"), true); science = "SCI", start_time_key = "EXPSTART", exposure_time_key = "EXPTIME")
+        @test h.band == "F160W" && h.meta["BUNIT"] == "ELECTRONS/S" && h.meta["NAXIS1"] == nx && h.meta["GAIN"] == 2.5 && !haskey(h.meta, "LONPOLE")
+        @test abs(h.epoch - CrowdPhot._utc_mjd(58369.5 + 60 / 86400, "utc")) * 86400 < 1e-5 && all(h.to_sky((ny + 1) / 2, (nx + 1) / 2) .≈ (268.5, -28.6))
+        hi = load_image(joinpath(dir, "mef.fits"); science = "SCI", errors = meas())
+        @test hi.gain == 2.5 && hi.flux_unit == "ELECTRONS/S" && hi.flux_unit isa String && hi.band isa String
+        n = load_metadata(mef(joinpath(dir, "mef_no.fits"), false); science = "SCI")
+        @test n.band === nothing && !haskey(n.meta, "EXPTIME")
+        @test has_hdu(joinpath(dir, "mef.fits"), "sci") && !has_hdu(joinpath(dir, "mef.fits"), "ERR") && has_hdu(joinpath(dir, "mef.fits"), 2) && !has_hdu(joinpath(dir, "mef.fits"), 3)
+        # an array written with an image's WCS (a SIP distortion's among it) lines up with the image; the other cards
+        # are the caller's, and the image's other keywords are not copied
+        sip = merge(tan(), Dict{String, Any}("CTYPE1" => "RA---TAN-SIP", "CTYPE2" => "DEC--TAN-SIP", "A_ORDER" => 2, "B_ORDER" => 2, "A_2_0" => 1e-5,
+                                             "B_0_2" => -2e-5, "FILTER" => "R"))
+        w = write_fits(joinpath(dir, "sip.fits"), ("SCI", img, sip))
+        mw = load_metadata(w)
+        r = write_image(joinpath(dir, "product.fits"), fill(1.0, ny, nx); header = mw.meta, meta = Dict{String, Any}("PRODUCT" => "model", "PIXORIG" => 1))
+        mr = load_metadata(r)
+        @test (mr.ny, mr.nx) == (ny, nx) && all(mr.to_sky(y, x) == mw.to_sky(y, x) for (y, x) in ((1.0, 1.0), (ny, nx), (12.3, 40.7)))
+        @test mr.meta["PRODUCT"] == "model" && mr.meta["PIXORIG"] == 1 && mr.band === nothing
+        @test mr.meta["ORIGIN"] == "CrowdPhot" && mr.meta["CRPHTVER"] == string(pkgversion(CrowdPhot))
     end
 end
 

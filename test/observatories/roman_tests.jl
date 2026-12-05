@@ -1,5 +1,5 @@
 import CrowdPhot
-using CrowdPhot.Roman: crds_gridded_epsf, load_image, load_metadata, load_l2, load_area, DQ_FLAGS, dq_mask_value,
+using CrowdPhot.Roman: crds_gridded_epsf, is_crds_epsf, load_image, load_metadata, load_l2, load_area, DQ_FLAGS, dq_mask_value,
     parse_dq_mask, bad_pixel_mask, jansky_per_flux_unit, uniform_delta
 using CrowdPhot.PSF: GriddedPSFModel, ImagePSF, pixel_response_kernel
 using ASDF
@@ -25,14 +25,15 @@ function _write_synthetic_epsf(dir, data::Array{Float32, 5}; pixel_x, pixel_y,
                                spectral_type = ["A0V", "G2V"], defocus = [0], oversample = 2, name = "synthetic_epsf.asdf")
     lbh = ASDF.LazyBlockHeaders()
     nd = ASDF.NDArray(lbh, nothing, data, reverse(collect(size(data))), "float32", nothing)
-    tree = OrderedDict("roman" => OrderedDict(
+    # tagged as CRDS tags its ePSF files
+    tree = OrderedDict("roman" => ASDF.TaggedMapping("asdf://stsci.edu/datamodels/roman/tags/reference_files/epsf-1.0.0", OrderedDict(
         "meta" => OrderedDict(
             "pixel_x" => pixel_x, "pixel_y" => pixel_y,
             "oversample" => oversample, "spectral_type" => spectral_type,
             "defocus" => defocus,
         ),
         "psf" => nd,
-    ))
+    )))
     path = joinpath(dir, name)
     ASDF.save(path, tree)
     return path
@@ -99,6 +100,12 @@ end
             bad_path = joinpath(dir, "bad.asdf")
             ASDF.save(bad_path, bad_tree)
             @test_throws "does not contain a top-level \"roman\" key" crds_gridded_epsf(bad_path)
+
+            # detected by the `roman` node's tag: not an untagged tree, a file of no `roman` node, or a missing file
+            @test is_crds_epsf(path)
+            untagged = joinpath(dir, "untagged.asdf")
+            ASDF.save(untagged, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("oversample" => 2))))
+            @test !is_crds_epsf(untagged) && !is_crds_epsf(bad_path) && !is_crds_epsf(joinpath(dir, "missing.asdf"))
         end
     end
 
@@ -355,6 +362,7 @@ end
                                           wcs = md.meta["wcs"], meta = Dict("product" => "residual", "pixel_origin" => 0))
         back = load_metadata(out)
         @test (back.ny, back.nx) == (3, 4) && back.to_sky(2.0, 2.5) == md.to_sky(2.0, 2.5) && back.meta["crowdphot"]["product"] == "residual"
+        @test back.meta["crowdphot"]["version"] == string(pkgversion(CrowdPhot))         # what made the file
         a = permutedims(ASDF.load(out; extensions = true)["roman"]["data"][])
         @test eltype(a) == Float32 && isequal(a, Float32[1 2 NaN 4; 5 6 7 8; 9 10 11 12])
         # a file without a band or a GWCS: load_metadata reads it, and load_image, which every fit needs them for, does not
@@ -488,6 +496,51 @@ end
         @test (l2m.flux_unit, l2m.mag_system, l2m.zeropoint) == ("nJy", "AB", 31.4) && l2m.flux_scale ≈ 1 / (l2m.jy_per_unit * 1e9)
         l2u = load_image(pathm; area = nothing)
         @test (l2u.flux_unit, l2u.mag_system, l2u.zeropoint, l2u.flux_scale) == ("DN/s", "instrumental", 0.0, 1.0)
+        # Vega magnitudes, with the observatory's AB-Vega offset from a CRDS abvegaoffset file (as CRDS lays it out:
+        # roman.data, a filter's entry {abvega_offset}, null for the dispersers); ST is not published, so not offered
+        abv = joinpath(dir, "abvegaoffset.asdf")
+        ASDF.save(abv, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("reftype" => "ABVEGAOFFSET"),
+                                                          "data" => OrderedDict("F146" => OrderedDict("abvega_offset" => 1.03271),
+                                                                                "GRISM" => OrderedDict("abvega_offset" => nothing)))))
+        @test CrowdPhot.Roman.abvega_offset(abv, :F146) == 1.03271
+        @test_throws "gives no AB-Vega offset for \"GRISM\"" CrowdPhot.Roman.abvega_offset(abv, "GRISM")
+        l2v = load_image(pathm; area = area_path, mag_system = :vega, abvegaoffset = abv)
+        @test (l2v.flux_unit, l2v.mag_system) == ("nJy", "Vega") && l2v.zeropoint ≈ 31.4 - 1.03271 && l2v.flux_scale == l2m.flux_scale
+        @test_throws "Roman publishes no conversion to ST magnitudes" load_image(pathm; mag_system = :st)
+        @test_throws "mag_system = :vega needs Roman's AB-Vega offsets" load_image(pathm; mag_system = :vega)
+        @test_throws "mag_system = :vega needs calibrated data" load_image(pathm; area = nothing, mag_system = :vega, abvegaoffset = abv)
+        # the encircled energies of a CRDS apcorr file (roman.data, a filter's ee_radii, arcsec, and ee_fractions), here a
+        # Gaussian of σ = 1 native px (0.11"); null for the dispersers
+        apcorr = joinpath(dir, "apcorr.asdf")
+        rad = collect(0.025:0.025:5.0)
+        gauss(r) = 1 .- exp.(-(r ./ 0.11) .^ 2 ./ 2)
+        apentry(r, f) = OrderedDict("ee_radii" => nd(r, "float64"), "ee_fractions" => nd(f, "float64"))
+        save_apcorr(q, entry) = (ASDF.save(q, OrderedDict("roman" => OrderedDict("meta" => OrderedDict("reftype" => "APCORR"),
+                                                                                 "data" => OrderedDict("F146" => entry, "GRISM" => OrderedDict("ee_radii" => nothing))))); q)
+        save_apcorr(apcorr, apentry(rad, gauss(rad)))
+        @test CrowdPhot.Roman.encircled_energy(apcorr, "F146", 0.55) ≈ 1 - exp(-12.5)          # 5 px, a point of the grid
+        @test_throws "gives no encircled energy for \"GRISM\"" CrowdPhot.Roman.encircled_energy(apcorr, "GRISM", 0.5)
+        @test_throws "covers radii 0.025 to 5.0 arcsec, not 6.0" CrowdPhot.Roman.encircled_energy(apcorr, "F146", 6.0)
+        # older files give the radii in pixels: read as arcseconds, too little light within 1"; and a curve that falls
+        pixels = save_apcorr(joinpath(dir, "apcorr_px.asdf"), apentry(rad ./ 0.11, gauss(rad)))
+        @test_throws "its radii are not in arcseconds (older apcorr files give them in pixels)" CrowdPhot.Roman.encircled_energy(pixels, "F146", 0.5)
+        falling = save_apcorr(joinpath(dir, "apcorr_fall.asdf"), apentry(rad, reverse(gauss(rad))))
+        @test_throws "falls with radius" CrowdPhot.Roman.encircled_energy(falling, "F146", 0.5)
+        # load_image passes the file through; calibrate_psf scales each node so its light within the radius is the
+        # encircled energy there (12 px by default), and the dispatcher reaches it by the loader's name
+        @test load_image(pathm; area = area_path, apcorr).apcorr == apcorr && load_image(pathm; area = area_path).apcorr === nothing
+        psf = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 4.0, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 4)
+        # an image of square 0.11" pixels (to_sky, by which each node's pixel scales are measured)
+        img = (; band = "F146", apcorr, ny = 64, nx = 64, to_sky = (y, x) -> (10.0 + x * 0.11 / 3600, y * 0.11 / 3600))
+        c = CrowdPhot.Roman.calibrate_psf(psf, img)
+        @test c.calibration.radius ≈ 1.32 && c.calibration.table == "apcorr.asdf" && c.calibration.encircled_energy ≈ CrowdPhot.Roman.encircled_energy(apcorr, "F146", 1.32)
+        c2 = CrowdPhot.Roman.calibrate_psf(psf, img; radius = 0.22)       # 2 px, where the PSF, broader than the curve's, holds less
+        @test CrowdPhot._light_within(c2.psf, 0.22; scale = (0.11, 0.11)) ≈ c2.calibration.encircled_energy && only(c2.calibration.node_scale) > 1
+        @test CrowdPhot.PSF.scale_nodes(c2.psf, inv.(c2.calibration.node_scale)).data ≈ psf.data
+        @test CrowdPhot.calibrate_psf(psf, img; loader = :roman).calibration.table == "apcorr.asdf"
+        small = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2.0, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 4)
+        @test_throws "less than the 12.0 x 12.0 px of the 1.32\" circle Roman's WFI's PSFs are calibrated within; a bootstrap's needs a larger size" CrowdPhot.Roman.calibrate_psf(small, img)
+        @test_throws "needs the CRDS apcorr reference file" CrowdPhot.Roman.calibrate_psf(psf, (; band = "F146"))
         @test l2m.name == "l2_meta" && isnan(l2m.epoch) && l2m.observer === nothing      # no end time, no ephemeris
         # the epoch, halfway between start and end (UTC), and Roman's position from the ephemeris, carried to the epoch
         t0, t1 = "2026-09-29T19:58:33.129", "2026-09-29T19:59:42.703"

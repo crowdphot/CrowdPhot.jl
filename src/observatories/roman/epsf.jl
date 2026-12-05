@@ -6,6 +6,23 @@ and so the node positions of CRDS's ePSF files, are 0-based pixels of the detect
 const REFERENCE_BORDER = 4
 
 """
+    is_crds_epsf(path) -> Bool
+
+Whether `path` is a Roman CRDS ePSF reference file: an ASDF file whose `roman` node is tagged as an ePSF reference
+(`asdf://stsci.edu/datamodels/roman/tags/reference_files/epsf-<version>`), as CRDS delivers them.  Only the file's tree
+is read, not its arrays.  An L2 image also has a `roman` node, with another tag, and is not one.
+"""
+function is_crds_epsf(path::AbstractString)
+    isfile(path) && open(io -> String(read(io, 5)) == "#ASDF", path) || return false
+    r = try
+        get(_load_asdf(path).metadata, "roman", nothing)
+    catch
+        return false
+    end
+    return r isa ASDF.TaggedMapping && occursin("/reference_files/epsf-", r.tag)
+end
+
+"""
     crds_gridded_epsf(path; defocus=0, spectral_type="G2V", psf_subtype="psf",
                       origin=nothing, normalize=false,
                       pixel_integration=:exact) -> GriddedPSFModel

@@ -149,7 +149,7 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
         product_eltype::Type{<:AbstractFloat} = Float32, exclude = (), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, columns = ())
     isempty(fps) && throw(ArgumentError("no images"))
     prods = _check_run_args(options, products, coadd_options)
-    request = _catalog_request(columns, options)
+    request = catalog_request(columns, options)
     # the background and coadd options in their schemas' order and types, by the reader a plan file is read with,
     # so the two can't differ
     copts = _options_from(_COADD_OPTIONS, coadd_options, "coadd_options."; strict = true)

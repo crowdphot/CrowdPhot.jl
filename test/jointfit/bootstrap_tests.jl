@@ -39,6 +39,10 @@ catalog(; u, v, flux, snr = fill(500.0, length(u)), sharpness = ones(length(u)),
     # S/N, edge (the padded cutout's exact floor/ceil bounds) and validity
     snr = fill(500.0, n); snr[2] = 50.0
     @test !(2 in J.psf_star_candidates(catalog(; u, v, flux = fill(1e5, n), snr), F.imgs, maps, :A; R, Rp).chosen)
+    # snr_max leaves out the brighter stars (saturated ones, say), counted after the S/N cut
+    snr[3] = 2000.0
+    s2 = J.psf_star_candidates(catalog(; u, v, flux = fill(1e5, n), snr), F.imgs, maps, :A; R, Rp, snr_max = 1000)
+    @test !(2 in s2.chosen) && !(3 in s2.chosen) && 4 in s2.chosen && s2.counts.snr == n - 2
     for (y0, keep) in ((Float64(Rp + 1), true), (Rp + 0.5, false))       # floor(y - Rp) must be >= 1
         p = uv(y0, 60.0); cc = catalog(; u = [p[1]], v = [p[2]], flux = [1e5])
         @test (1 in J.psf_star_candidates(cc, F.imgs, maps, :A; R, Rp).chosen) == keep

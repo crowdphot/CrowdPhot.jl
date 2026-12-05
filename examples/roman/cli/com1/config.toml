@@ -51,7 +51,7 @@ model_error = 0.055             # the PSF model's error, as a fraction of the si
 [photometry.image]
 products = ["residual", "model"]   # per-image arrays beside the catalog, for 01_photometry_image_residuals.py
 
-[photometry.image.psf_refine]   # refine each image's ePSF during its fit
+[photometry.image.psf.refine]   # refine each image's ePSF during its fit
 reserve_frac = 0.15             # hold out 15% of the PSF stars to check the refined ePSF on
 snr_min = 20.0                  # the PSF stars: S/N at least this...
 snr_max = inf                   # ...and at most this (a finite value leaves out the brightest, if they fit worse)

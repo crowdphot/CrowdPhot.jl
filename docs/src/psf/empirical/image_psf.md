@@ -47,10 +47,12 @@ ImagePSF
 ImagePSFBuildResult
 ```
 
-### Broadening an ePSF
+### Broadening, scaling, and moving an ePSF
 
 ```@docs
 broaden
+scale_nodes
+shift_nodes
 ```
 
 ---

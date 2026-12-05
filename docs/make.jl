@@ -33,13 +33,18 @@ makedocs(;
         "Getting Started" => [
             "Pixel Coordinate Conventions" => "pixel_conventions.md",
             "Reproducibility" => "reproducibility.md",
-        ],
-        "Tutorials" => [
-            "HST ACS DRC" => "tutorials/HST-DRC.md",
+            "Reference Data" => "reference_data.md",
         ],
         "Command-Line Interface" => [
             "Overview" => "cli/index.md",
-            "Images and loaders" => "cli/images.md",
+            "Images" => "cli/images.md",
+            "Loaders" => [
+                "Overview" => "cli/loaders/index.md",
+                "Roman" => "cli/loaders/roman.md",
+                "HST WFC3/IR" => "cli/loaders/wfc3ir.md",
+                "Generic FITS" => "cli/loaders/generic_fits.md",
+            ],
+            "PSF files" => "cli/psf_files.md",
             "Astrometry" => "cli/astrometry.md",
             "query" => "cli/query.md",
             "photometry image" => "cli/photometry_image.md",
@@ -50,6 +55,9 @@ makedocs(;
             "Overview" => "joint/index.md",
             "PSF Bootstrap" => "joint/bootstrap.md",
             "Joint Output" => "joint/output.md",
+        ],
+        "Tutorials" => [
+            "HST ACS DRC" => "tutorials/HST-DRC.md",
         ],
         "Background Estimation" => "background.md",
         "Detection" => "detection.md",
@@ -72,9 +80,7 @@ makedocs(;
             "Curves of Growth" => "photometry/curve_of_growth.md",
         ],
         "Observatories" => [
-            "Roman" => "observatories/roman.md",
-            "Generic FITS" => "observatories/generic_fits.md",
-            "Choosing a Loader" => "observatories/loaders.md",
+            "Roman Tools" => "observatories/roman.md",
         ],
         "Levenberg-Marquardt Fitter" => "lm_fitter.md",
         "Simulation" => "simulation.md",

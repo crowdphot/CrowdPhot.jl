@@ -107,6 +107,7 @@ _kind(::Type{Int}) = "an integer"
 _kind(::Type{Float64}) = "a number"
 _kind(::Type{Vector{String}}) = "an array of strings"
 _kind(::Type{Union{String, Vector{String}}}) = "a string or an array of strings"
+_kind(::Type{Union{String, Int}}) = "an HDU's name or number (from 1), or a file's path"
 
 _as(::Type{String}, v) = v isa String ? v : nothing
 _as(::Type{Bool}, v) = v isa Bool ? v : nothing
@@ -114,6 +115,7 @@ _as(::Type{Int}, v) = v isa Integer && !(v isa Bool) ? Int(v) : nothing
 _as(::Type{Float64}, v) = v isa Real && !(v isa Bool) ? Float64(v) : nothing
 _as(::Type{Vector{String}}, v) = v isa AbstractVector && all(x -> x isa String, v) ? String.(v) : nothing
 _as(::Type{Union{String, Vector{String}}}, v) = v isa String ? v : _as(Vector{String}, v)
+_as(::Type{Union{String, Int}}, v) = v isa String ? v : v isa Integer && !(v isa Bool) && v >= 1 ? Int(v) : nothing
 
 """
     setting(t, table, key, T; default = nothing, required = false)
@@ -185,7 +187,7 @@ end
 # The tables of fitting options every fitting stage starts from, and the option type each mirrors.  `[loop]` is
 # `JointLoopOptions` without its `fit`, `detection` and `psf_refine`, which have tables of their own.
 const FIT_TABLES = ("loop" => JointLoopOptions, "fit" => JointFitOptions, "detection" => JointDetectionOptions)
-const LOOP_ELSEWHERE = ("fit" => "[fit]", "detection" => "[detection]", "psf_refine" => "the stage's psf_refine table")
+const LOOP_ELSEWHERE = ("fit" => "[fit]", "detection" => "[detection]", "psf_refine" => "the stage's [<stage>.psf.refine] table")
 
 # The keys of each table that are tables of options (merged key by key across tables), as opposed to options whose
 # value is a table (`band_weights`, an estimator with parameters), which a stage's table replaces whole.
@@ -242,10 +244,11 @@ end
 
 The fitting options of the stage whose table is `stage_table` (`""`: the run-wide ones alone): the `JointLoopOptions` from the option types'
 defaults, then the top-level `[loop]`, `[fit]` and `[detection]`, then the stage's own `[<stage>.loop]`, ... over
-single keys.  With `psf_refine`, the stage's `[<stage>.psf_refine]` table turns PSF refinement on.  `record` is the
-options as the stage records them: every one, defaults included, by table (`loop`, `fit`, `detection`, and
-`<stage>.psf_refine`, `"nothing"` when off), without the keys the chosen mode ignores (each of which, if written in
-the file, gives a warning).
+single keys.  With `psf_refine`, the stage's `[<stage>.psf.refine]` table turns PSF refinement on: `PSFRefineOptions`'
+keys but `band_limit` (the PSF's cutoff is `[<stage>.psf].band_limit`), and `band_prior`, which the stage reads to apply
+that cutoff (its `band_limit` per image).  `record` is the options as the stage records them: every one, defaults
+included, by table (`loop`, `fit`, `detection`, and `<stage>.psf.refine`, `"nothing"` when off, with `band_prior`),
+without the keys the chosen mode ignores (each of which, if written in the file, gives a warning).
 """
 function fitting_options(cfg::Config, stage_table::AbstractString; psf_refine::Bool = false)
     merged = Dict{String, Any}()
@@ -269,9 +272,18 @@ function fitting_options(cfg::Config, stage_table::AbstractString; psf_refine::B
     full = merged["loop"]
     full["fit"] = merged["fit"]
     full["detection"] = merged["detection"]
+    band_prior = false
     if psf_refine
-        pr = subtable(cfg, "$stage_table.psf_refine")
-        pr === nothing || (check_keys(pr, "$stage_table.psf_refine", string.(fieldnames(PSFRefineOptions))); _read_options(PSFRefineOptions, pr, "$stage_table.psf_refine"))
+        subtable(cfg, "$stage_table.psf_refine") === nothing || cli_error("[$stage_table.psf_refine] is now [$stage_table.psf.refine]")
+        tn = "$stage_table.psf.refine"
+        pr = subtable(cfg, tn)
+        if pr !== nothing
+            haskey(pr, "band_limit") && cli_error("$(keyname(tn, "band_limit")): the PSF's cutoff is [$stage_table.psf].band_limit; band_prior = true applies it in this refinement")
+            check_keys(pr, tn, (string.(fieldnames(PSFRefineOptions))..., "band_prior"))
+            band_prior = setting(pr, tn, "band_prior", Bool; default = false)
+            pr = Dict{String, Any}(k => v for (k, v) in pr if k != "band_prior")
+            _read_options(PSFRefineOptions, pr, tn)
+        end
         full["psf_refine"] = pr === nothing ? "nothing" : pr
     end
     options = _read_options(JointLoopOptions, full, "loop")
@@ -285,7 +297,10 @@ function fitting_options(cfg::Config, stage_table::AbstractString; psf_refine::B
     rec = options_table(options)
     record = Dict{String, Any}("loop" => Dict{String, Any}(k => v for (k, v) in rec if k ∉ ("fit", "detection", "psf_refine")),
                                "fit" => rec["fit"], "detection" => rec["detection"])
-    psf_refine && (record["$stage_table.psf_refine"] = rec["psf_refine"])
+    if psf_refine
+        r = rec["psf_refine"]
+        record["$stage_table.psf.refine"] = r isa AbstractDict ? merge(Dict{String, Any}(r), Dict{String, Any}("band_prior" => band_prior)) : r
+    end
     for r in IGNORED_KEYS
         r.ignored(options) || continue
         delete!(record[r.table], r.key)

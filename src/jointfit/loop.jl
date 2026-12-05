@@ -540,7 +540,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     o.psf_refine !== nothing && o.psf_refine.star_selection === :flagged && !warm &&
         throw(ArgumentError("psf_refine star_selection = :flagged needs an initial_catalog with a psf_star column"))
     products = _check_run_args(o, products, coadd_options)
-    request = _catalog_request(columns, o)
+    request = catalog_request(columns, o)
     _check_epochs(images, request)
     t_setup = @elapsed begin
         sc = JointScene(images, frame; backend, T)
@@ -793,7 +793,7 @@ end
 """
 The terminal pass (background, refit, no detection or pruning), finalize (with the background covariance and PSF-model
 error when `background_covariance` is on) and the requested products; the sources kept; and the background covariance's summary (`nothing` when
-off).  `request`: the optional catalog statistics (`_catalog_request`).
+off).  `request`: the optional catalog statistics (`catalog_request`).
 """
 function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, products, coadd_options, product_eltype, request; irow = nothing,
         fixuv = nothing)

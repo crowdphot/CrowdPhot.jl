@@ -1,10 +1,8 @@
 # [`photometry image`](@id cli_photometry_image)
 
 !!! warning "Partly implemented"
-    The contract of the first stage, being built to. So far every image starts from its Roman CRDS ePSF and writes
-    `catalog.parquet`, `psf.fits`, `history.parquet`, and its record, and with a Gaia DR3 reference fits its
-    astrometry (`astrometry.toml`), its PSF refinement's files, and its products (for Roman images); the other starts,
-    the other references, and `columns` are not built yet. Items marked **Open** are not decided.
+    The contract of the first stage, being built to. Not built yet: astrometric references other than Gaia DR3.
+    Items marked **Open** are not decided.
 
 ```
 crowdphot photometry image <config.toml> [--image k]
@@ -16,10 +14,10 @@ sky, for users who want single-image photometry only. The same outputs are what 
 
 ## What it does, per image
 
-1. **Load** the image with the run's loader ([Images and loaders](@ref cli_images)): data, weights, masks and
+1. **Load** the image with the run's loader ([Loaders](@ref cli_loaders)): data, weights, masks and
    pixel-to-sky map.
-2. **The starting PSF** (`[photometry.image.psf]`): the image's CRDS ePSF for Roman, a PSF file, or an analytic
-   profile tabulated as an ePSF.
+2. **The starting PSF** (`[photometry.image.psf]`): its loader's default PSF, a PSF file, or an analytic profile
+   tabulated as an ePSF.
 3. **Fit** with the joint fitter on this one image (`fit_joint_multipass`), with PSF refinement when the
    configuration asks for it.
 4. **Astrometry**, when the [reference](@ref cli_astrometry_reference) is a catalog: its stars (for Gaia, carried to
@@ -197,7 +195,11 @@ columns = ["qfit"]
 [photometry.image.psf]          # the PSF the fit starts from
 file = "psf_f158.fits"
 
-[photometry.image.psf_refine]   # PSF refinement, this stage only
+[photometry.image.psf.bootstrap]   # build the ePSF from the stars, starting from the PSF above
+oversampling = 4
+size = 9
+
+[photometry.image.psf.refine]   # PSF refinement during the fit, this stage only
 reserve_frac = 0.15
 
 [photometry.image.astrometry]   # the per-image astrometric fit
@@ -209,11 +211,12 @@ max_order = 3
 | `products` | none | per-image arrays to write ([below](@ref cli_photometry_image_products)): `residual`, `model`, `background`, `rms` |
 | `columns` | none | catalog statistics to add to the default ones, by name ([below](@ref cli_photometry_image_columns)) |
 | `backend`, `precision` | the run's | override the run-wide ones ([Backend and precision](@ref cli_backend)) |
-| `[photometry.image.psf]` | Roman: the CRDS ePSF | the PSF the fit starts from ([below](@ref cli_starting_psf)) |
+| `[photometry.image.psf]` | the loader's default PSF | the PSF the fit starts from ([below](@ref cli_starting_psf)) |
+| `[photometry.image.psf.bootstrap]` | off | build the ePSF from the image's stars, starting from that PSF; adding the table turns it on ([below](@ref cli_bootstrap)) |
 | `[photometry.image.loop]` | | overrides `[loop]` (`JointLoopOptions`, including its `background` table); its `background_covariance` is off by default, as `JointLoopOptions`' |
 | `[photometry.image.fit]` | | overrides `[fit]` (`JointFitOptions`) |
 | `[photometry.image.detection]` | | overrides `[detection]` (`JointDetectionOptions`) |
-| `[photometry.image.psf_refine]` | off | PSF refinement (`PSFRefineOptions`), configured here only, adding the table turns it on |
+| `[photometry.image.psf.refine]` | off | PSF refinement during the fit (`PSFRefineOptions`, but `band_limit`; with `band_prior`), configured here only, adding the table turns it on ([below](@ref cli_psf_refine)) |
 | `[photometry.image.astrometry]` | | the per-image astrometric fit (below); it runs only when the [reference](@ref cli_astrometry_reference) is a catalog |
 
 ### [The starting PSF](@id cli_starting_psf)
@@ -225,24 +228,30 @@ with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
 |:--|:--|:--|
 | `file` | none | the PSF files, in a [PSF format](@ref cli_psf_files): a path, which may name each image's own file (below), or a table of paths by band (`{F606W = "...", F814W = "..."}`) |
 | `format` | detected | overrides the detected format of `file` |
-| `model` | none | an analytic profile to tabulate as an ePSF (below): `{profile = "CircularMoffatPSF", fwhm = 4.2, beta = 2.8}` |
+| `model` | none | an analytic profile to tabulate as an ePSF (below): `{profile = "CircularMoffatPSF", fwhm = 4.2, beta = 2.8}`, with its tabulation's `oversampling` and `size` |
 | `broaden` | `0` | a Gaussian convolved into the starting PSF: σ (native px), `[σy, σx]`, or a table of either by band (below) |
-| `oversampling`, `size`, `nodes` | `oversampling` and `size` required with the bootstrap | the ePSF `model` is tabulated on, `size` in FWHM; the bootstrap's sampling and half-width (below) |
-| `bootstrap` | `"empirical"` with `model`, else `"none"` | build the start from the stars a first pass finds (below) |
+| `band_limit` | the loader's, if it has one | the PSF's optical cutoff (cycles per native pixel): a number, a table by band, or `"none"` (below) |
 | `spectral_type` | `"G2V"` | Roman, CRDS ePSF: its spectral type |
 | `defocus` | `0` | Roman, CRDS ePSF: its defocus (waves; `0` is in focus) |
 | `ipc` | `true` | Roman, CRDS ePSF: with interpixel capacitance (`psf`), or without (`psf_noipc`) |
 | `pixel_integration` | `"exact"` | Roman, an older CRDS file whose stamps are optical PSFs: the pixel response integrated `"exact"`ly, or as `"box"`, which reproduces romancal |
 
-Set at most one of `file` and `model`. With neither, a Roman image starts from its CRDS ePSF (the keys marked Roman
-choose which), and a generic image is an error. A PSF from a file is used as the file gives it.
+Set at most one of `file` and `model`. With neither, an image starts from its loader's default PSF, which its
+loader's page ([Loaders](@ref cli_loaders)) describes (for Roman, the keys marked Roman choose which
+CRDS ePSF); an image whose loader has none (a generic FITS image) is an error. A PSF from a file is used as the
+file gives it.
+
+**A table by band** need not name every band: an image whose band it lacks starts from its loader's default, and the
+stage says so for each such image. A key that names none of the run's bands is an error, so a misspelled band is not
+silently replaced by the default.
 
 **A PSF file per image.** A path in `file` may contain `{name}`, replaced by each image's name, and `{band}`, by its
 band; for Roman images, also `{detector}`, by its detector (`WFI02`, say). So
 `file = "other_run/photometry/image/{name}/psf.fits"` starts each image from the ePSF another run refined for it,
 and `file = "psfs/{band}_{detector}.fits"` gives each Roman detector and band its own file. Every image's file must
-exist; one missing is an error naming it, before any image is fitted. Each file's content hash is in the image's
-record, so changing a file makes that image's output stale.
+exist; one missing is an error naming it, and so is a file in no known format, before any image is fitted. Each
+file's content hash is among the image's inputs in its record, so changing a file, or the file `file` names for an
+image, makes that image's output stale, and no other image's.
 
 **An analytic start** (`model`) suits data without a published PSF, such as ground-based images. `profile` is one of
 CrowdPhot's analytic PSF types, by its Julia name: `CircularGaussianPSF`, `GaussianPSF`, `CircularMoffatPSF`,
@@ -258,31 +267,18 @@ profile's keys, and the third the type's parameters they become and how.
 | `MoffatPSF` | `y_fwhm`, `x_fwhm`, `theta`, `beta` | `y_α`, `x_α` (each as `α` above), `theta`, ``\beta`` |
 | `AiryPSF` | `fwhm` | `radius` ``\approx \mathrm{fwhm} / 0.8437`` (the first dark ring) |
 
-The conversions from a FWHM belong to the types themselves: their keyword constructors will accept `fwhm` (or
-`y_fwhm`, `x_fwhm`) in place of their width parameter, and the configuration's keys are passed to them.
+The conversions from a FWHM belong to the types themselves: their keyword constructors accept `fwhm` (or `y_fwhm`,
+`x_fwhm`) in place of their width parameter, and the configuration's keys are passed to them; `theta` (degrees)
+defaults to 0.
 The profile is not fitted: it is tabulated once as an ePSF, integrated over the detector's pixels, and from then on
 is an ePSF like one read from a file. Its only purpose is to be close enough to the real PSF for the first detection
 pass to find good stars; PSF refinement then makes the PSF.
 
-- `oversampling`: the ePSF's oversampling. Required with the bootstrap (the default with `model`): undersampled
-  space data want 4, well-sampled ground data 2 or less (at 4 the stars are split over 16 sub-pixel phases for
-  nothing). With `bootstrap = "none"`, `4` by default.
-- `size`: the half-width of the stamps in units of the model's FWHM (the larger of `y_fwhm` and `x_fwhm` for an
-  elliptical one), `ceil(size × FWHM)` native px, the stamps `2 ceil(size × FWHM) + 1` native pixels across; for the
-  bootstrap, the half-width of the ePSF it builds, which carries the PSF's wings. Required with the bootstrap, since
-  the right value differs about twofold between data: about 9 for a space PSF with diffraction wings (12 px at
-  Roman's F146 and F158), about 4 for a seeing-limited one (a Moffat with beta 3 leaves 0.3% of its light beyond 4
-  FWHM). Too small loses the light beyond the stamp: the ePSF is normalized within it, so every flux comes out low by
-  about that light, silently (about 8% for Roman at 4 FWHM). As in DAOPHOT, whose PSF RADIUS sets the extent of its
-  empirical PSF, it should reach somewhat beyond the visible extent of the brightest stars of interest. With
-  `bootstrap = "none"`, `4` by default. In Julia, the bootstrap's [`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf)
-  takes it as `size_fwhm`.
-- `nodes` (default `[1, 1]`): the grid of ePSF nodes over the image, `[ny, nx]`, for a PSF that varies. The nodes
-  are placed as STPSF places a grid's, evenly from the image's first pixel to its last in each direction, so a grid
-  of CrowdPhot's looks like one of STPSF's; a single node sits at the image's center. The bootstrap builds one ePSF;
-  with more nodes, every node starts as that ePSF and the fit's refinement corrects each one within its window, where
-  most of a PSF's spatial variation lies (on Roman's CRDS grids about four fifths of it, in all but the reddest band),
-  while the wings stay common to the nodes.
+The model's own `oversampling` (default 4) and `size` (default 4) set its tabulation: the ePSF's oversampling, and
+the half-width of its stamp in units of the model's FWHM (the larger of `y_fwhm` and `x_fwhm` for an elliptical one),
+`ceil(size × FWHM)` native px. With the bootstrap, the model only has to find the stars, and the bootstrap's own
+`oversampling` and `size` set the ePSF it builds ([below](@ref cli_bootstrap)). Without it, the tabulated model is
+the PSF, a single node at the image's center.
 
 The analytic profiles are also available in Julia, tabulated with [`CrowdPhot.PSF.tabulate_epsf`](@ref).
 
@@ -300,15 +296,69 @@ Broadening a PSF that a run has already refined (a `file` naming another run's `
 typically undesirable. Each image's σ is in its record, so changing `broaden` makes stale only the images whose σ it changes.
 In Julia, the same is [`CrowdPhot.PSF.broaden`](@ref)`(psf, σ)`, with `σ` a number or `(σy, σx)`.
 
-**`bootstrap`**. `"empirical"`, the default with `model`: the starting PSF only finds the stars. The stage
-calls [`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf) on the image, then runs its own fit, with its passes and
-refinement, from the ePSF it returns. The bootstrap:
+**The PSF's cutoff** (`band_limit`): the highest spatial frequency an optical PSF has, `D θ / λ` cycles per native
+pixel for the aperture's diameter `D`, the pixel scale `θ` in radians, and the filter's short-wavelength edge `λ`.
+In an undersampled image it lies above the pixel grid's Nyquist frequency, within the reach of an oversampled ePSF,
+and a prior that the ePSF has no power beyond it removes noise and the per-phase grid of sparsely constrained samples.
+It is a number, a table of numbers by band (a band the table lacks goes without; a key that names none of the run's
+bands is an error), or `"none"`. Without it, an image has its loader's cutoff for its filter, when the loader gives
+one (its page under [Loaders](@ref cli_loaders) says), and otherwise none. The bootstrap uses it; the fit's refinement uses it only with `band_prior = true`
+([below](@ref cli_psf_refine)).
+
+### [The bootstrap](@id cli_bootstrap)
+
+The `[photometry.image.psf.bootstrap]` table, when present, builds the ePSF from the image's own stars, starting from
+the PSF of `[photometry.image.psf]` (a file, a model, or the loader's default, broadened if asked), which then only has
+to find the stars. The stage calls [`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf) on the image ([PSF
+Bootstrap](@ref joint_bootstrap)), then runs its own fit, with its passes and refinement, from the ePSF it returns.
+Without the table, the start goes straight into the fit and refinement (with `model`, the tabulated profile itself is
+the PSF). Its keys are `bootstrap_psf`'s, and those of the refinement steps it runs, all in the one table:
+
+| Key | Default | Meaning |
+|:--|:--|:--|
+| `oversampling` | required | the built ePSF's oversampling: undersampled space data want 4, well-sampled ground data 2 or less (at 4 the stars are split over 16 sub-pixel phases for nothing) |
+| `size` | required | the built ePSF's half-width in units of the start's FWHM (below); `bootstrap_psf`'s `size_fwhm` |
+| `nodes` | `[1, 1]` | the grid of ePSF nodes over the image, `[ny, nx]`, for a PSF that varies (below) |
+| `snr_min`, `snr_max` | `100`, no limit | the PSF stars' S/N: above `snr_min`, at most `snr_max` (to leave out stars bright enough to saturate, say) |
+| `iso_ratio`, `iso_pad` | `30`, `1.5` | isolation: no source within the stamp's half-width plus `iso_pad` px brighter than `1 / iso_ratio` of the star |
+| `k_mad`, `locus_window` | `3`, `25` | the stellar-locus cuts: `k_mad` robust sigma from the running median of the `locus_window` stars nearest in magnitude |
+| `redetect` | `true` | the second detection pass with the median ePSF (step 4 below) |
+| `smooth` | `"auto"` | the builder's smoothing: chosen on held-out stars, or `true`, `false` |
+| `steps`, `step_tol` | `15`, `1e-3` | the refinement steps: at most `steps`, stopping once one changes the PSF by at most `step_tol` of its peak |
+| `band_prior_width` | `1e-4` | the band prior's width, as a fraction of the peak per Fourier coefficient (with a `band_limit`) |
+| `reserve_frac`, `seed` | `0`, `1` | the fraction of the PSF stars held out to score the build, and the seed that draws them |
+| `check_constant` | `false` | with `nodes`, also build a constant ePSF and compare the two on the reserved stars (needs `reserve_frac` > 0) |
+| `start_fwhm` | measured | the start's FWHM (native px), when measuring it from the start (`core_fwhm`) is wrong |
+| `cg_iterations`, `cg_tol` | `1000`, `1e-4` | the refinement's conjugate-gradient solve |
+| `prior_width`, `node_prior_width`, `prior_floor`, `huber_z`, `model_error`, `reject_z`, `irls`, `max_step`, `star_nsigma`, `star_max_remove`, `max_masked` | the bootstrap's | the refinement steps' `PSFRefineOptions` (its priors, robust weights and rejection); only those written are passed, over the bootstrap's own settings |
+
+The other `PSFRefineOptions` keys are the bootstrap's to set (`window`, `gauge`, `passes`, `reserve_seed`,
+`max_stars`, `star_selection`; `band_limit` is `[photometry.image.psf]`'s), and naming one is an error that says
+so. The table as written is among the recorded options, so a change makes every image stale; each image's record
+holds the bootstrap's report.
+
+- `size`: `ceil(size × FWHM)` native px, the stamps `2 ceil(size × FWHM) + 1` native pixels across, the half-width of
+  the ePSF the bootstrap builds, which carries the PSF's wings. Required, since the right value differs about twofold
+  between data: about 9 for a space PSF with diffraction wings (12 px at Roman's F146 and F158), about 4 for a
+  seeing-limited one (a Moffat with beta 3 leaves 0.3% of its light beyond 4 FWHM). Too small loses the light beyond
+  the stamp: the ePSF is normalized within it, so every flux comes out low by about that light, silently (about 8% for
+  Roman at 4 FWHM). As in DAOPHOT, whose PSF RADIUS sets the extent of its empirical PSF, it should reach somewhat
+  beyond the visible extent of the brightest stars of interest.
+- `nodes`: the nodes are placed as STPSF places a grid's, evenly from the image's first pixel to its last in each
+  direction, so a grid of CrowdPhot's looks like one of STPSF's; a single node sits at the image's center. With more
+  than one, the bootstrap builds each node: every node starts as the median ePSF, and the refinement steps fit them
+  together, each from the stars near it, with a wider prior for each node's departure from the median (the whole
+  spatial variation, not only a reference's error). At an even oversampling the nodes share one center
+  ([PSF Bootstrap](@ref joint_bootstrap)); at an odd one they may drift apart by tens of mpx, and the bootstrap warns.
+
+The bootstrap:
 1. runs one detection pass of the joint fitter with the starting PSF and no refinement, whose catalog gives each
    source's S/N and its quality and shape statistics;
-2. chooses the PSF stars: S/N above 100, a cutout of the stamp's size inside the image with at most a quarter of
-   the pixels within the stamp masked (a detector's bad-pixel mask leaves few stamps entirely clean), and isolated
-   (no source within the stamp's half-width plus 1.5 px brighter than a thirtieth of the star; fainter neighbors are
-   allowed, so thousands of bright stars still pass on a confusion-limited Roman detector); then not outliers from the stellar locus in sharpness (low), the reduced χ² `chisq` (high, in log), or
+2. chooses the PSF stars: S/N above `snr_min` (100) and at most `snr_max` (no limit), a cutout of the stamp's size inside
+   the image with at most a quarter of the pixels within the stamp masked (`max_masked`; a detector's bad-pixel mask leaves
+   few stamps entirely clean), and isolated (no source within the stamp's half-width plus 1.5 px brighter than a
+   thirtieth of the star; fainter neighbors are allowed, so thousands of bright stars still pass on a confusion-limited
+   Roman detector); then not outliers from the stellar locus in sharpness (low), the reduced χ² `chisq` (high, in log), or
    `compactness_core` (low), each 3 robust sigma from the running median of the 25 candidates nearest in magnitude.
    The statistics are measured against the start, so the locus trends with magnitude; on a sparse Roman detector these
    cuts removed the galaxies and fragments of bright stars among the candidates;
@@ -325,10 +375,10 @@ refinement, from the ePSF it returns. The bootstrap:
    ePSF it is in the model instead, and the star statistics are measured against a closer PSF;
 5. refines that median ePSF in a series of fits warm-started from the second detection pass's catalog, every source rendered
    to the stamp's half-width so that the stars' neighbors are subtracted to their wings, each fit with one step of the
-   PSF refinement in builder mode on the PSF stars (its window the stamp's half-width; for a Roman image, a prior that
-   the PSF has no power beyond the filter's optical cutoff, `D θ / λ` cycles per pixel for the aperture's diameter
-   `D`, the pixel scale `θ` in radians and the filter's short-wavelength edge `λ`, which removes the noise and the
-   per-phase grid of the sparsely constrained samples; other images go without it). Each fit
+   PSF refinement in builder mode on the PSF stars (its window the stamp's half-width; with the image's `band_limit`,
+   a prior that the PSF has no power beyond the filter's optical cutoff, `D θ / λ` cycles per pixel for the
+   aperture's diameter `D`, the pixel scale `θ` in radians and the filter's short-wavelength edge `λ`, which removes
+   the noise and the per-phase grid of the sparsely constrained samples; an image without one goes without it). Each fit
    starts from the last one's catalog and PSF and re-estimates the background with them: the wings and a background
    mesh near the stamp's size are degenerate, and with the background held, the light the median ePSF's wings lack
    stays in it. The fits stop once one changes the PSF by at most 1e-3 of its peak within the stamp, after at most 15.
@@ -337,9 +387,7 @@ refinement, from the ePSF it returns. The bootstrap:
 The bootstrap reports its star counts after each cut, the smoothing choice, the refinement's steps, and the PSF stars'
 reduced χ² in the refined fit, as DAOPHOT reports a PSF's fit. The builder's smoothing kernel spans 5 cells of the
 oversampled grid, so 5 / oversampling native pixels: on Roman's F158 (FWHM 1.3 px) it helped a noisy stack at
-oversampling 4, did nothing for a good one, and biased the core at 2. `"none"`, the default with `file` or a Roman CRDS
-ePSF: the starting PSF goes straight into the fit and refinement. With `model`, `"none"` uses the analytic profile
-itself as the PSF.
+oversampling 4, did nothing for a good one, and biased the core at 2.
 
 The builder needs enough bright stars on every sub-pixel phase of the ePSF's oversampling: its error is roughly
 20% / sqrt(stars per phase). With fewer than about 15 usable stars per phase (60 at oversampling 2, 240 at 4), the
@@ -351,7 +399,16 @@ sparse one, its missing wing light detected as spurious sources), while the boot
 PSF (Σ|fitted - true| / Σ true) with unbiased fluxes, the same as the builder alone; refinement's default priors
 served (wider ones changed nothing), and its steps settled within 1-3 passes.
 
-**The refinement window** (`[photometry.image.psf_refine].window`) defaults to `fit_rad`, whatever the start: the
+### [Refinement during the fit](@id cli_psf_refine)
+
+`[photometry.image.psf.refine]`, when present, refines the ePSF during the fit's passes, from the stars of its own
+catalog in its S/N range (`snr_min`, `snr_max`, defaults 20 and no limit), whether or not the bootstrap ran. Its keys are
+`PSFRefineOptions`', but `band_limit`: the cutoff is `[photometry.image.psf].band_limit`, and `band_prior = true`
+(default `false`) applies it here. It is off by default because the prior works on the refinement's window, by
+default `fit_rad`, and where the PSF is still bright at the window's edge it suppresses real corrections (on tests,
+held-out χ² several times worse); it suits a window wide enough that the PSF has faded at its edge.
+
+**The refinement window** (`[photometry.image.psf.refine].window`) defaults to `fit_rad`, whatever the start: the
 built ePSF (half-width `size`) carries the wings, and refinement corrects it only within the window during the fit.
 Refinement keeps each sub-pixel phase's light within its window, so a start whose light within the window is wrong
 keeps that error; a bootstrapped start had it right (within 0.7%), and the `fit_rad` window gave unbiased fluxes
@@ -369,7 +426,7 @@ flux).
 In a confusion-limited field the bootstrap can fail. At a stamp half-width of 12 px, the isolation cut left about 16
 stars on the most crowded Roman field tried, and the light of the neighbors beyond the isolation radius averaged into
 a floor in the median ePSF that the refinement keeps. The stage warns below 15 cutouts per sub-pixel phase but does
-not detect this; such a field should start from a good ePSF (a file or Roman's CRDS ePSF) with `bootstrap = "none"`.
+not detect this; such a field should start from a good ePSF (a file or Roman's CRDS ePSF) without the bootstrap.
 
 ### The per-image astrometric fit
 
@@ -400,10 +457,13 @@ they read STPSF's own:
   cube of one node, not a 2-D image, which some readers misread.
 - Its header holds `OVERSAMP`, `NUM_PSFS`, and per node `DET_YX<i>`, the node's `(y, x)` position in 0-based detector
   pixels, STPSF's convention whatever the image's `pixel_origin`; and `INSTRUME`, `DETECTOR` and `FILTER` as STPSF
-  writes them, with CrowdPhot's version.
+  writes them, with `ORIGIN = 'CrowdPhot'` and CrowdPhot's version (`CRPHTVER`).
 - `WINDOW` is the half-width (native pixels) of the part of each stamp the refinement fitted; outside it, the stamp
   is the PSF the fit started from. Without refinement, `WINDOW` is 0.
-- Each stamp sums to the oversampling factor squared, as STPSF grids do.
+- Each stamp is in the normalization the fit started from ([PSF files](@ref cli_psf_files)), so the file can start
+  another fit as it is. For a loader that calibrates its PSF for total fluxes (e.g., [Roman](@ref cli_roman_loader)),
+  multiply each node by the record's `psf_calibration.node_scale` to get the PSF the catalog's fluxes were measured
+  with.
 - Further HDUs may follow the primary one; the readers above read only the primary HDU.
 
 The PSF the fit started from is not repeated here: the record names it. photutils reads the file with
@@ -451,24 +511,32 @@ The catalog has no sky position through the file's WCS beside the corrected one:
 
 **The catalog's metadata.** The file's key-value metadata holds `band`, `flux_unit`, `mag_system`, `zeropoint`,
 `pixel_origin`, `epoch` (the image's, [its loader's](@ref cli_images_epoch)), `sky_map` (the map `ra, dec` came from: the reference table's name, such as `"gaia_dr3"`, or `"wcs"`), the image's name and the format
-version, as strings (Parquet's metadata values are strings), so the
+version, and the loader's own where it has them (the WFC3/IR loader's `pixel_area_map` and `psf_calibration`, and for
+a subarray its `detector_offset`, `"y x"`), as strings (Parquet's metadata values are strings), so the
 file says what it holds without its record. The same values are also written in the forms astropy and pandas read
 on their own: `table_meta_yaml` (astropy: each column's unit, and the values as the table's `meta`) and
 `PANDAS_ATTRS` (pandas: the values as `DataFrame.attrs`). The record remains the full statement.
 
 ### [Further statistics: `columns`](@id cli_photometry_image_columns)
 
-`columns` adds statistics to the catalog's default ones by name: those of [Joint Output](@ref joint_output), which
-says how each is measured. A per-band statistic gives one column per band, and a statistic with an error also gives
-its error. With `background_covariance`, `bkg_err_ratio` (the flux error over the one without the background
-covariance) and `bkg_shift` (the flux change it made, in units of the final error) are available this way. An unknown
-name is an error. Each stage has its own `columns`; there is no run-wide one, since the statistics that make sense
-differ between stages.
+`columns` adds statistics to the catalog's default columns by name; see [Joint Output](@ref joint_output) for
+descriptions of the available statistics.
+The defaults (`chisq_<band>`, `npix_<band>`, `crowding_<band>`, `spread_model`, and
+`sharpness`) are always returned. Statistics with error estimates also
+gives their error (e.g., `spread_model_err`). A per-band variant such as `spread_model_b` gives `spread_model_<band>` beside the pooled
+`spread_model`; this is the same value in the `photometry image` stage, so it fits only a single image at a time,
+so it adds no additional information, but the `<band>`
+suffix may be useful so that catalogs of different bands can be joined more easily. With
+`background_covariance` enabled, `bkg_err_ratio` (the flux error over the one without the background covariance) and
+`bkg_shift` (the flux change it made, in units of the final error) are available this way. 
+Each stage has its own `columns`; there is no run-wide shared option, since the statistics
+that make sense differ between stages. A change of `columns` makes the finished images stale.
 
 With one image, some statistics have nothing to compare: `flux_chi2_<band>` (the band's images' fluxes about their
 mean) and `shift_chi2` (the bands' positions about the shared one) would always be `NaN`, so the catalog leaves them
-out. `flux_forced` (each image's own flux, the catalog's here) and `epoch` (the image's, in the metadata) are errors in
-`columns`.
+out, and naming them is an error. So is naming `flux_forced` (each image's own flux, but here there is only one image) or
+`position_steps` (each image's own position step). `epoch` gives the image's epoch on every row, which the catalog's
+metadata already holds once: it is allowed, with a warning, and an image without an epoch is then an error.
 
 ### [The PSF refinement's files](@id cli_photometry_image_refine)
 
@@ -494,9 +562,11 @@ in the image file's format with the image file's own WCS:
 - for an ASDF image (Roman), `<product>.asdf`: the array at `roman/data` and the image's GWCS at `roman/meta/wcs`,
   the paths of a Roman L2 file, so that code written for L2 files finds them.
 
-Either file also names the image, the product, its unit, and the `pixel_origin` (in the FITS header, or under
+Either file also names the image, the product, its unit, the `pixel_origin`, and the CrowdPhot version that made it (in the FITS header, or under
 `roman/meta/crowdphot`). In an ASDF product, `roman/meta/crowdphot` holds those and nothing else: `image` (its name),
-`product`, `pixel_origin`, and `unit`. FITS products come with the generic FITS loader (not built yet). The WCS is the file's own, without
+`product`, `pixel_origin`, `unit`, and `version` (CrowdPhot's, which made the file). In a FITS product they are the
+cards `IMAGE`, `PRODUCT`, `PIXORIG`, `BUNIT`, and `CRPHTVER`, with `ORIGIN = 'CrowdPhot'`, beside the image's WCS keywords
+(the FITS WCS standard's and SIP's). The WCS is the file's own, without
 the astrometric correction, so a product lines up with the image it came from, as a frame locked on image
 coordinates or on the WCS in an image viewer. CrowdPhot writes no corrected WCS: the correction is the data in
 `astrometry.toml`.

@@ -65,7 +65,7 @@ end
             hdr = FITSIO.read_header(h[1])
             @test size(h[1]) == (45, 45, 4) && hdr["OVERSAMP"] == 4 && hdr["NUM_PSFS"] == 4 && hdr["WINDOW"] == 3.0
             @test [hdr["DET_YX$i"] for i in 0:3] == ["(1003.0, 503.0)", "(1003.0, 3503.0)", "(3003.0, 503.0)", "(3003.0, 3503.0)"]
-            @test (hdr["INSTRUME"], hdr["DETECTOR"], hdr["FILTER"]) == ("WFI", "SCA02", "F158") && haskey(hdr, "CRPHTVER")
+            @test (hdr["INSTRUME"], hdr["DETECTOR"], hdr["FILTER"]) == ("WFI", "SCA02", "F158") && haskey(hdr, "CRPHTVER") && hdr["ORIGIN"] == "CrowdPhot"
             # key i is slice i: the (y = 1000, x = 3500) node is slice 2, the 2.8-px one
             @test permutedims(read(h[1])[:, :, 2]) == stamp(2.8)
         end
@@ -94,13 +94,7 @@ end
 
 # An STDPSF file as Anderson's codes write it: a cube of stamps, x fastest in FITS, on a grid listed in IPSFX01... and
 # JPSFY01... padded with 9999, some keys in mixed case (NXPSFs), no oversampling in the header (it is 4).
-function write_stdpsf_file(path, stamps, xs, ys; keys_case = "NXPSFs")
-    cube = stack(permutedims.(stamps))                     # FITS's axis 1 is the stamp's x
-    names = vcat([keys_case, replace(keys_case, "X" => "Y")], ["IPSFX" * lpad(i, 2, '0') for i in 1:10], ["JPSFY" * lpad(i, 2, '0') for i in 1:10])
-    vals = vcat(Any[length(xs), length(ys)], [i <= length(xs) ? xs[i] : 9999 for i in 1:10], [i <= length(ys) ? ys[i] : 9999 for i in 1:10])
-    FITSIO.FITS(f -> write(f, Float32.(cube); header = FITSIO.FITSHeader(names, vals, fill("", length(names)))), path, "w")
-    return path
-end
+include("stdpsf_file.jl")
 
 @testset "STDPSF files" begin
     mktempdir() do dir
@@ -111,10 +105,10 @@ end
         stamps = [(S = stamp(w; n = 21); S[14, 11] *= 2; S) for w in widths]      # stamp k: the node (ys[(k - 1) ÷ 3 + 1], xs[(k - 1) % 3 + 1])
         p = write_stdpsf_file(joinpath(dir, "STDPSF_TEST.fits"), stamps, xs, ys)
         @test is_stdpsf(p) && !is_stpsf(p) && !is_stdpsf(joinpath(dir, "missing.fits"))
-        m = read_stdpsf(p; normalize = false)
+        m = read_stdpsf(p)                                  # the stamps as the file has them (the default)
         @test m.grid_y == [0, 0, 0, 800, 800, 800] && m.grid_x == [0, 500, 1000, 0, 500, 1000]
         @test all(isapprox(m.psfs[k].data, stamps[k]; rtol = 1e-6) for k in 1:6) && all(n -> n.oversampling == (4, 4), m.psfs)
-        mn = read_stdpsf(p)                                 # normalized: each stamp sums to 4^2
+        mn = read_stdpsf(p; normalize = true)               # normalized: each stamp sums to 4^2
         @test all(n -> isapprox(sum(n.data), 16; rtol = 1e-6), mn.psfs) && sum(m.psfs[1].data) != 16
         # several detectors (a repeated position), a missing grid, and stamps that don't fit oversampling 4 are errors
         @test_throws "do not increase" read_stdpsf(write_stdpsf_file(joinpath(dir, "two.fits"), stamps, xs, [0.0, 0.0]))
