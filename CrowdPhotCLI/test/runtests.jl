@@ -1319,8 +1319,10 @@ end
         rb = TOML.parsefile(joinpath(out("run_broaden"), "record.toml"))
         @test rb["inputs"]["psf broaden"] == "σy 0.3, σx 0.3" && rb["psf_start"]["broaden"] == [0.3, 0.3] && !haskey(rb["options"]["photometry.image.psf"], "broaden")
         @test_throws "input psf broaden: changed" run_stage(stage, conf("broaden.toml", model * "broaden = {F146 = [0.4, 0.3]}\n"; run = "run_broaden"))
-        # the bootstrap from the model, its PSF stars capped by snr_max; its report in the record
+        # the bootstrap from the model, its PSF stars capped by snr_max, with its own render rule and masked fraction; its
+        # report in the record
         boot = model * "[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nsteps = 2\nsnr_max = 1e6\nprior_width = 0.2\n" *
+               "max_masked = 0.3\nmodel_rad = \"auto\"\nmodel_rad_nsigma = 0.25\n" *
                "[photometry.image.psf.refine]\nreserve_frac = 0.2\n"
         code, text = capture(() -> run_stage(stage, conf("boot.toml", boot; run = "run_boot")))
         @test code == 0 || (println(text); false)
@@ -1330,7 +1332,8 @@ end
         @test rboot["bootstrap"]["stars"]["chosen"] >= 2 && rboot["bootstrap"]["oversampling"] == 2 && rboot["bootstrap"]["refine_steps"] >= 1
         # the bootstrap's constant ePSF, refined in the fit, written at the image's center
         @test CrowdPhot.PSF.read_stpsf(joinpath(out("run_boot"), "psf.fits"); border = 4).grid_y == [32.5]
-        @test rboot["options"]["photometry.image.psf"]["bootstrap"] == Dict("oversampling" => 2, "size" => 3, "steps" => 2, "snr_max" => 1.0e6, "prior_width" => 0.2)
+        @test rboot["options"]["photometry.image.psf"]["bootstrap"] == Dict("oversampling" => 2, "size" => 3, "steps" => 2, "snr_max" => 1.0e6, "prior_width" => 0.2,
+                                                                         "max_masked" => 0.3, "model_rad" => "auto", "model_rad_nsigma" => 0.25)
         # before any work: the configuration's errors
         for (extra, msg) in (("[photometry.image.psf]\nmodel = {profile = \"Gauss\", fwhm = 2.0}\n", "[photometry.image.psf.model].profile must be one of"),
                              ("[photometry.image.psf]\nmodel = {profile = \"CircularMoffatPSF\", fwhm = 2.0}\n", "[photometry.image.psf.model].beta is required"),
@@ -1338,6 +1341,9 @@ end
                              ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\ngauge = \"moment\"\n", "[photometry.image.psf.bootstrap].gauge: the bootstrap sets it itself"),
                              ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\ncheck_constant = true\n", "it needs nodes with more than one node"),
                              ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nsnr_min = 500\nsnr_max = 200\n", "snr_max must be above snr_min"),
+                             ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nmodel_rad = \"big\"\n", "model_rad must be \"auto\" or a positive number of native px"),
+                             ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nmax_masked = 1.0\n", "max_masked must be in [0, 1)"),
+                             ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nmodel_rad_nsigma = inf\n", "model_rad_nsigma must be a finite positive number"),
                              ("[photometry.image.psf]\nbroaden = {F062 = 0.2}\n", "[photometry.image.psf].broaden: no image of the run is in band F062"),
                              ("[photometry.image.psf]\nband_limit = -1\n", "band_limit must be a cutoff in cycles per native pixel"),
                              ("[photometry.image.psf]\nband_limit = \"none\"\n[photometry.image.psf.refine]\nband_prior = true\n", "band_limit = \"none\" turns it off"),

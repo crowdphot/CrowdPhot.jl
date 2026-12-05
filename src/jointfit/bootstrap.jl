@@ -254,7 +254,7 @@ _start_fwhm(p) = throw(ArgumentError("bootstrap_psf cannot measure the FWHM of a
     bootstrap_psf(images, frame; size_fwhm, oversampling, options = JointLoopOptions(), start_fwhm = nothing,
                   band_limit = nothing, band_prior_width = 1e-4, steps = 15, step_tol = 1e-3, smooth = :auto, reserve_frac = 0.0, seed = 1,
                   snr_min = 100, snr_max = Inf, iso_ratio = 30, iso_pad = 1.5, k_mad = 3, locus_window = 25, max_masked = 0.25, cg_iterations = 1000,
-                  cg_tol = 1e-4,
+                  cg_tol = 1e-4, model_rad = :auto, model_rad_nsigma = 0.5,
                   redetect = true, nodes = nothing, check_constant = false, refine_kw = (;), backend, T) -> (; psf, report)
 
 Build an ePSF from the stars of `images` (`JointImage`s of one band and one detector, whose PSF in their own pixels
@@ -267,13 +267,21 @@ seeing-limited one).  Its table holds what the refinement fitted: the samples wi
 renderer's cubic stencil reaches when rendering pixels near `R`, `2 · oversampling · R + 5` per side (101 at `R = 12`,
 `oversampling = 4`). The builder fits that table itself, so the result renders as it was fitted.
 
+`model_rad` and `model_rad_nsigma` size each source's render box in the redetection pass and the builder (steps 4 and
+5), as `JointFitOptions`' keys of those names do, capped at `R`: `:auto` (the default) renders a source out to where
+its light falls below `model_rad_nsigma` times the image's noise, so faint sources get small boxes and bright ones reach
+`R` (the builder twice as fast as with every box at `R`, the ePSF the same within the noise on Roman's F146); a number
+fixes the box.  They are the bootstrap's own: `options.fit`'s are the main fit's and are not used for these passes.
+
 The procedure:
-1. A detection pass of [`fit_joint_multipass`](@ref) with `options` (one pass, no refinement).
+1. A detection pass of [`fit_joint_multipass`](@ref) with `options` (one pass, no refinement), its fit and detection
+   settings as given.
 2. The PSF stars are selected with S/N above `snr_min` and at most `snr_max` (to leave out stars bright enough to be
    saturated or nonlinear, say; brighter stars still count as neighbors in the isolation cut), a cutout of the stamp's
    size inside an image with at most the fraction `max_masked` of its pixels within `R` unusable (a detector's static
-   bad-pixel mask leaves few large boxes entirely clean; the default, 0.25, is the refinement's own limit, and leaves each
-   star at least three quarters of its box to fit),
+   bad-pixel mask leaves few large boxes entirely clean; the default, 0.25, leaves each star at least three quarters of
+   its box to fit; the refinement drops a star from a step by the same fraction, counted over its stamps' pixels in
+   every image),
    no source within `R + iso_pad` px brighter than `1/iso_ratio` of the star, and on the stellar locus in sharpness,
    `chisq` (the reduced χ²) and `compactness_core` (`k_mad` robust sigma of the running median of the `locus_window` stars nearest
    in magnitude).
@@ -281,13 +289,14 @@ The procedure:
    pass's background, with no per-star sky.  `smooth = :auto` chooses whether to smooth it on held-out stars (seeded
    halves: one builds a smoothed and an unsmoothed ePSF, the other scores them), and builds from every star; with
    fewer than four stars it smooths at oversampling 4 and above. `true` and `false` fix the choice.
-4. With `redetect`, a second detection pass with the median ePSF, every source rendered to `R`: the start's missing
+4. With `redetect`, a second detection pass with the median ePSF, every source rendered within `R` by the bootstrap's
+   `model_rad` and `model_rad_nsigma` (below): the start's missing
    structure (e.g., a Gaussian start lacks diffraction features) is then in the model, enabling better detection and
    more robust statistics to define the stellar locus. Steps 2 and 3 are
    repeated on its catalog and background: the star statistics are measured against the median ePSF, the reserve is
    drawn again, and the median is rebuilt with the new reserve masked.
 5. Up to `steps` fits are warm-started from that catalog (`initial_catalog`; without `redetect`, the first pass's), the first with the median
-   ePSF and each later one from the last one's catalog and PSF, every source rendered to `R`, each with one step of the
+   ePSF and each later one from the last one's catalog and PSF, every source rendered as in step 4, each with one step of the
    PSF refinement in builder mode on the PSF stars: a window to `R` and, with a `band_limit`, the band prior of width
    `band_prior_width` on the PSF above the band (see [`PSFRefineOptions`](@ref)). The band limit is the optics' cutoff
    in cycles per native pixel, `D θ / λ` for an aperture of diameter `D`, a pixel scale `θ` in radians, and the band's
@@ -364,7 +373,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
         band_limit::Union{Nothing, Real} = nothing, band_prior_width::Real = 1e-4,
         steps::Integer = 15, step_tol::Union{Nothing, Real} = 1e-3, smooth::Union{Symbol, Bool} = :auto, reserve_frac::Real = 0.0,
         seed::Integer = 1, snr_min::Real = 100, snr_max::Real = Inf, iso_ratio::Real = 30, iso_pad::Real = 1.5, k_mad::Real = 3,
-        locus_window::Integer = 25, max_masked::Real = 0.25,
+        locus_window::Integer = 25, max_masked::Real = 0.25, model_rad::Union{Symbol, Real} = :auto, model_rad_nsigma::Real = 0.5,
         cg_iterations::Integer = 1000, cg_tol::Real = 1e-4, redetect::Bool = true, nodes::Union{Nothing, NTuple{2, Integer}} = nothing,
         check_constant::Bool = false, refine_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
     isempty(images) && throw(ArgumentError("bootstrap_psf needs at least one image"))
@@ -378,6 +387,9 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     0 <= reserve_frac < 1 || throw(ArgumentError("reserve_frac must be in [0, 1), got $reserve_frac"))
     smooth isa Bool || smooth === :auto || throw(ArgumentError("smooth must be :auto, true or false, got $(repr(smooth))"))
     snr_max > snr_min || throw(ArgumentError("snr_max must be above snr_min, got snr_min = $snr_min and snr_max = $snr_max"))
+    model_rad === :auto || (model_rad isa Real && isfinite(model_rad) && model_rad > 0) ||
+        throw(ArgumentError("model_rad must be :auto or a finite positive number of native px, got $(repr(model_rad))"))
+    isfinite(model_rad_nsigma) && model_rad_nsigma > 0 || throw(ArgumentError("model_rad_nsigma must be finite and > 0, got $model_rad_nsigma"))
     start = images[1].psf
     nodes === nothing && start isa GriddedPSFModel && length(start.psfs) > 1 &&
         @warn "bootstrap_psf builds one constant ePSF: the start's $(length(start.psfs)) nodes (its spatial variation) are not kept"
@@ -386,6 +398,9 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     os = Int(oversampling); f = options.fit
     R = ceil(Int, size_fwhm * fw); Rp = R + ceil(Int, 2 / os)        # the window's 2-sample stencil reach in the table
     R >= f.fit_rad || throw(ArgumentError("size_fwhm = $size_fwhm gives a stamp half-width of $R px, below fit_rad = $(f.fit_rad) px"))
+    # the redetection's and the builder's render boxes: the bootstrap's own rule within R, not the caller's (`options.fit`
+    # is the main fit's)
+    rfit = _with(f; model_rad = model_rad isa Real ? Float64(model_rad) : model_rad, model_rad_nsigma = Float64(model_rad_nsigma), model_rad_max = R)
     # 1. the detection pass
     o1 = _with(options; max_iter = 1, psf_refine = nothing, detect = true)
     t_detect1 = @elapsed (R1 = fit_joint_multipass(images, frame; options = o1, columns = (:compactness_core,), products = (:background,), backend, T))
@@ -441,7 +456,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
                 catalog = Rd.catalog)
     end
     t_choose1 = @elapsed (ch1 = choose(R1, ""))
-    # 4. with `redetect`, a second detection pass with the median reference, every source rendered to R: the start's
+    # 4. with `redetect`, a second detection pass with the median reference, every source rendered within R: the start's
     # missing structure (a Gaussian start's diffraction features) is then in the model, not the residual, where a deep
     # detection takes it for sources that the builder would fit and the ePSF lose. The PSF stars, the reserve and the
     # median are chosen again from it: S/N, isolation and the locus statistics are measured against the better PSF,
@@ -449,7 +464,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     ch = ch1; t_detect2 = 0.0; t_choose2 = 0.0
     if redetect
         imgs_r = [JointImage(im.data, im.weight, ch1.ref, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
-        o1r = _with(o1; fit = _with(f; model_rad = Float64(R), model_rad_max = R))
+        o1r = _with(o1; fit = rfit)
         t_detect2 = @elapsed (Rr = fit_joint_multipass(imgs_r, frame; options = o1r, columns = (:compactness_core,), products = (:background,), backend, T))
         t_choose2 = @elapsed (ch = choose(Rr, " in the second detection pass"))
     end
@@ -489,7 +504,8 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
                                     band_limit = band_limit === nothing ? nothing : Float64(band_limit),
                                     band_prior_width = Float64(band_prior_width), steps = 1,
                                     step_tol = step_tol === nothing ? nothing : Float64(step_tol), passes = 1:steps, snr_min = 0.0, snr_max = Inf,
-                                    max_stars = typemax(Int), cg_iterations, cg_tol = Float64(cg_tol), nkw..., refine_kw...)
+                                    max_stars = typemax(Int), cg_iterations, cg_tol = Float64(cg_tol), max_masked = Float64(max_masked), nkw...,
+                                    refine_kw...)
     ro = refopts(node_kw, multi)
     # Each step is one pass (the background of data - model, the fit, one refinement step), so that the background is
     # re-estimated with the last step's PSF and fluxes: the wings and a background mesh near the stamp's size are
@@ -497,7 +513,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     # wrong wings, even from the true PSF when the fluxes are the start's. One run, so the refinement's priors and its
     # correction stay anchored to the median reference; without detection, the run ends at the pass within step_tol
     o2 = _with(options; detect = false, max_iter = steps, initial_fixed_positions = false, initial_prune = false, psf_refine = ro,
-               fit = _with(f; model_rad = Float64(R), model_rad_max = R))
+               fit = rfit)
     # with `nodes`, every node starts as the median reference; the refinement fits the nodes jointly, each star's model
     # the bilinear blend of its corner nodes (the GriddedPSFModel's own evaluation)
     ref2 = grid === nothing ? ref : GriddedPSFModel(fill(ref, length(grid[1])), grid[1], grid[2])

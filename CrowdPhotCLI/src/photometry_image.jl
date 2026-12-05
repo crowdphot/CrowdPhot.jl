@@ -23,9 +23,10 @@ const MODEL_PROFILES = Dict("CircularGaussianPSF" => ("fwhm",), "GaussianPSF" =>
 # [photometry.image.psf.bootstrap]: bootstrap_psf's keywords (`size` is its `size_fwhm`) and the builder's refinement's
 # (its `refine_kw`, PSFRefineOptions' keys the bootstrap leaves to the user)
 const BOOTSTRAP_KEYS = ("oversampling", "size", "nodes", "start_fwhm", "band_prior_width", "steps", "step_tol", "smooth", "reserve_frac", "seed",
-                        "snr_min", "snr_max", "iso_ratio", "iso_pad", "k_mad", "locus_window", "cg_iterations", "cg_tol", "redetect", "check_constant")
+                        "snr_min", "snr_max", "iso_ratio", "iso_pad", "k_mad", "locus_window", "max_masked", "model_rad", "model_rad_nsigma",
+                        "cg_iterations", "cg_tol", "redetect", "check_constant")
 const BOOTSTRAP_REFINE_KEYS = ("prior_width", "node_prior_width", "prior_floor", "huber_z", "model_error", "reject_z", "irls", "max_step",
-                               "star_nsigma", "star_max_remove", "max_masked")
+                               "star_nsigma", "star_max_remove")
 # PSFRefineOptions' keys that the bootstrap sets itself, and why or where instead
 const BOOTSTRAP_OWNED = Dict("gauge" => "the bootstrap chooses it (:equal_split for nodes at an even oversampling, else :phase_sums)",
                              "window" => "the bootstrap refines the whole stamp, of half-width size x FWHM",
@@ -147,8 +148,16 @@ function bootstrap_setting(cfg::Config)
     os >= 1 || cli_error("[$tn].oversampling must be at least 1, not $os")
     sz > 0 || cli_error("[$tn].size must be positive (the ePSF's half-width in FWHM), not $sz")
     push!(kw, :oversampling => os, :size_fwhm => sz)
-    for k in ("start_fwhm", "band_prior_width", "step_tol", "reserve_frac", "snr_min", "snr_max", "iso_ratio", "iso_pad", "k_mad", "cg_tol")
+    for k in ("start_fwhm", "band_prior_width", "step_tol", "reserve_frac", "snr_min", "snr_max", "iso_ratio", "iso_pad", "k_mad", "cg_tol",
+              "max_masked", "model_rad_nsigma")
         num(k, Float64)
+    end
+    # model_rad: "auto" or a number of native px, the bootstrap's own render rule (not [fit]'s, the main fit's)
+    if haskey(t, "model_rad")
+        v = t["model_rad"]
+        (v == "auto" || (v isa Real && !(v isa Bool) && isfinite(v) && v > 0)) ||
+            cli_error("[$tn].model_rad must be \"auto\" or a positive number of native px, not $(repr(v))")
+        push!(kw, :model_rad => v == "auto" ? :auto : Float64(v))
     end
     for k in ("steps", "seed", "locus_window", "cg_iterations")
         num(k, Int)
@@ -172,6 +181,10 @@ function bootstrap_setting(cfg::Config)
     d = Dict{Symbol, Any}(kw)
     rf = get(d, :reserve_frac, 0.0)
     0 <= rf < 1 || cli_error("[$tn].reserve_frac must be in [0, 1), not $rf")
+    mm = get(d, :max_masked, 0.25)
+    0 <= mm < 1 || cli_error("[$tn].max_masked must be in [0, 1), not $mm")
+    ns = get(d, :model_rad_nsigma, 0.5)
+    isfinite(ns) && ns > 0 || cli_error("[$tn].model_rad_nsigma must be a finite positive number, not $ns")
     get(d, :snr_max, Inf) > get(d, :snr_min, 100.0) || cli_error("[$tn].snr_max must be above snr_min")
     if get(d, :check_constant, false)
         (nodes !== nothing && prod(nodes) > 1) || cli_error("[$tn].check_constant compares a build with nodes against a constant one: it needs nodes with more than one node")

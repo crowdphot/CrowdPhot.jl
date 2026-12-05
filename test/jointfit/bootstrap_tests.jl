@@ -186,10 +186,14 @@ end
 @testset "bootstrap_psf: overrides, smoothing, small sets" begin
     F = boot_field()
     kw = (; size_fwhm = 4.0, oversampling = 4, start_fwhm = 2.0, step_tol = 1e-3)
-    # S3: base options that would cap the boxes below R or skip and narrow the refinement are overridden
-    base = JointLoopOptions(fit = JointFitOptions(model_rad_max = 4), psf_refine = PSFRefineOptions(passes = 2:2, snr_max = 30.0, max_stars = 1))
+    # S3: base options that would cap the boxes below R or skip and narrow the refinement are overridden: the render
+    # boxes are the bootstrap's own (here fixed at R, every PSF star's stamp whole), not options.fit's
+    base = JointLoopOptions(fit = JointFitOptions(model_rad = 2.0, model_rad_max = 4), psf_refine = PSFRefineOptions(passes = 2:2, snr_max = 30.0, max_stars = 1))
+    rR = bootstrap_psf(F.imgs, F.frame; kw..., options = base, model_rad = 1e3)
+    @test rR.report.stars.refined == rR.report.stars.build && all(s -> s.n_short == 0, rR.report.refine[1].steps)
+    # the default, :auto: faint PSF stars' stamps may stop short of R, and every PSF star is still refined
     r = bootstrap_psf(F.imgs, F.frame; kw..., options = base)
-    @test r.report.stars.refined == r.report.stars.build && all(s -> s.n_short == 0, r.report.refine[1].steps)
+    @test r.report.stars.refined == r.report.stars.build
     # refine_kw setting steps > 1 within a pass: every pass's records are kept (copilot's case)
     @test length(bootstrap_psf(F.imgs, F.frame; kw..., steps = 1, step_tol = nothing, refine_kw = (; steps = 2)).report.refine[1].steps) == 2
     # the result and its reference hold what was fitted: R and the cubic stencil's 2 samples beyond it (the median
@@ -305,6 +309,9 @@ end
     @test_throws "size_fwhm must be finite and > 0" bootstrap_psf(F.imgs, F.frame; size_fwhm = -1.0, oversampling = 4)
     @test_throws "reserve_frac must be in [0, 1)" bootstrap_psf(F.imgs, F.frame; size_fwhm = 4.0, oversampling = 4, reserve_frac = 1.0)
     @test_throws "smooth must be :auto, true or false" bootstrap_psf(F.imgs, F.frame; size_fwhm = 4.0, oversampling = 4, smooth = :yes)
+    @test_throws "model_rad must be :auto or a finite positive number" bootstrap_psf(F.imgs, F.frame; size_fwhm = 4.0, oversampling = 4, model_rad = :fixed)
+    @test_throws "model_rad must be :auto or a finite positive number" bootstrap_psf(F.imgs, F.frame; size_fwhm = 4.0, oversampling = 4, model_rad = 0)
+    @test_throws "model_rad_nsigma must be finite and > 0" bootstrap_psf(F.imgs, F.frame; size_fwhm = 4.0, oversampling = 4, model_rad_nsigma = 0)
     mixed = [F.imgs[1], JointImage(F.imgs[1].data, F.imgs[1].weight, F.imgs[1].psf, F.imgs[1].to_sky; band = :B)]
     @test_throws "builds one ePSF from images of one band" bootstrap_psf(mixed, F.frame; size_fwhm = 4.0, oversampling = 4)
     # a gridded start with several nodes is built into one constant ePSF, with a warning

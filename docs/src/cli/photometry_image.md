@@ -322,6 +322,8 @@ the PSF). Its keys are `bootstrap_psf`'s, and those of the refinement steps it r
 | `snr_min`, `snr_max` | `100`, no limit | the PSF stars' S/N: above `snr_min`, at most `snr_max` (to leave out stars bright enough to saturate, say) |
 | `iso_ratio`, `iso_pad` | `30`, `1.5` | isolation: no source within the stamp's half-width plus `iso_pad` px brighter than `1 / iso_ratio` of the star |
 | `k_mad`, `locus_window` | `3`, `25` | the stellar-locus cuts: `k_mad` robust sigma from the running median of the `locus_window` stars nearest in magnitude |
+| `max_masked` | `0.25` | the largest fraction of a PSF star's stamp that may be masked: in choosing the stars (at least one image's cutout) and in the refinement steps (over the star's pixels in every image) |
+| `model_rad`, `model_rad_nsigma` | `"auto"`, `0.5` | how far each source is rendered in the second detection pass and the refinement fits (steps 4 and 5 below), up to the stamp's half-width: `"auto"` to where its light falls below `model_rad_nsigma` times the image's noise, or a number of native px. The bootstrap's own: `[fit]`'s keys of these names are the main fit's |
 | `redetect` | `true` | the second detection pass with the median ePSF (step 4 below) |
 | `smooth` | `"auto"` | the builder's smoothing: chosen on held-out stars, or `true`, `false` |
 | `steps`, `step_tol` | `15`, `1e-3` | the refinement steps: at most `steps`, stopping once one changes the PSF by at most `step_tol` of its peak |
@@ -330,7 +332,7 @@ the PSF). Its keys are `bootstrap_psf`'s, and those of the refinement steps it r
 | `check_constant` | `false` | with `nodes`, also build a constant ePSF and compare the two on the reserved stars (needs `reserve_frac` > 0) |
 | `start_fwhm` | measured | the start's FWHM (native px), when measuring it from the start (`core_fwhm`) is wrong |
 | `cg_iterations`, `cg_tol` | `1000`, `1e-4` | the refinement's conjugate-gradient solve |
-| `prior_width`, `node_prior_width`, `prior_floor`, `huber_z`, `model_error`, `reject_z`, `irls`, `max_step`, `star_nsigma`, `star_max_remove`, `max_masked` | the bootstrap's | the refinement steps' `PSFRefineOptions` (its priors, robust weights and rejection); only those written are passed, over the bootstrap's own settings |
+| `prior_width`, `node_prior_width`, `prior_floor`, `huber_z`, `model_error`, `reject_z`, `irls`, `max_step`, `star_nsigma`, `star_max_remove` | the bootstrap's | the refinement steps' `PSFRefineOptions` (its priors, robust weights and rejection); only those written are passed, over the bootstrap's own settings |
 
 The other `PSFRefineOptions` keys are the bootstrap's to set (`window`, `gauge`, `passes`, `reserve_seed`,
 `max_stars`, `star_selection`; `band_limit` is `[photometry.image.psf]`'s), and naming one is an error that says
@@ -352,8 +354,9 @@ holds the bootstrap's report.
   ([PSF Bootstrap](@ref joint_bootstrap)); at an odd one they may drift apart by tens of mpx, and the bootstrap warns.
 
 The bootstrap:
-1. runs one detection pass of the joint fitter with the starting PSF and no refinement, whose catalog gives each
-   source's S/N and its quality and shape statistics;
+1. runs one detection pass of the joint fitter with the starting PSF and no refinement (with the stage's fitting
+   options, `[fit]` and `[detection]` included), whose catalog gives each source's S/N and its quality and shape
+   statistics;
 2. chooses the PSF stars: S/N above `snr_min` (100) and at most `snr_max` (no limit), a cutout of the stamp's size inside
    the image with at most a quarter of the pixels within the stamp masked (`max_masked`; a detector's bad-pixel mask leaves
    few stamps entirely clean), and isolated (no source within the stamp's half-width plus 1.5 px brighter than a
@@ -368,13 +371,13 @@ The bootstrap:
    wings, by up to 16% of the flux in a confusion-limited field). Whether to smooth it is chosen on held-out stars:
    the stars are split in seeded halves, one half builds a smoothed and an unsmoothed ePSF, the other half's fits score
    them, and the better choice builds the median ePSF from all the stars;
-4. runs a second detection pass with that median ePSF, every source rendered to the stamp's half-width, and repeats
+4. runs a second detection pass with that median ePSF, every source rendered by `model_rad` within the stamp's half-width, and repeats
    steps 2 and 3 on its catalog and background (the held-out stars drawn again). The starting PSF lacks structure the
    stars have, such as a Roman PSF's diffraction features, and a deep detection takes that structure for faint
    sources around every bright star, whose fitted fluxes would then take its light out of the ePSF; with the median
    ePSF it is in the model instead, and the star statistics are measured against a closer PSF;
 5. refines that median ePSF in a series of fits warm-started from the second detection pass's catalog, every source rendered
-   to the stamp's half-width so that the stars' neighbors are subtracted to their wings, each fit with one step of the
+   as in step 4, so that the stars' bright neighbors are subtracted to their wings, each fit with one step of the
    PSF refinement in builder mode on the PSF stars (its window the stamp's half-width; with the image's `band_limit`,
    a prior that the PSF has no power beyond the filter's optical cutoff, `D θ / λ` cycles per pixel for the
    aperture's diameter `D`, the pixel scale `θ` in radians and the filter's short-wavelength edge `λ`, which removes
