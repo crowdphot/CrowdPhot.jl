@@ -1,8 +1,8 @@
 # [`photometry image`](@id cli_photometry_image)
 
 !!! warning "Partly implemented"
-    The contract of the first stage, being built to. Not built yet: astrometric references other than Gaia DR3, and
-    `columns`. Items marked **Open** are not decided.
+    The contract of the first stage, being built to. Not built yet: astrometric references other than Gaia DR3.
+    Items marked **Open** are not decided.
 
 ```
 crowdphot photometry image <config.toml> [--image k]
@@ -518,17 +518,24 @@ on their own: `table_meta_yaml` (astropy: each column's unit, and the values as 
 
 ### [Further statistics: `columns`](@id cli_photometry_image_columns)
 
-`columns` adds statistics to the catalog's default ones by name: those of [Joint Output](@ref joint_output), which
-says how each is measured. A per-band statistic gives one column per band, and a statistic with an error also gives
-its error. With `background_covariance`, `bkg_err_ratio` (the flux error over the one without the background
-covariance) and `bkg_shift` (the flux change it made, in units of the final error) are available this way. An unknown
-name is an error. Each stage has its own `columns`; there is no run-wide one, since the statistics that make sense
-differ between stages.
+`columns` adds statistics to the catalog's default columns by name; see [Joint Output](@ref joint_output) for
+descriptions of the available statistics.
+The defaults (`chisq_<band>`, `npix_<band>`, `crowding_<band>`, `spread_model`, and
+`sharpness`) are always returned. Statistics with error estimates also
+gives their error (e.g., `spread_model_err`). A per-band variant such as `spread_model_b` gives `spread_model_<band>` beside the pooled
+`spread_model`; this is the same value in the `photometry image` stage, so it fits only a single image at a time,
+so it adds no additional information, but the `<band>`
+suffix may be useful so that catalogs of different bands can be joined more easily. With
+`background_covariance` enabled, `bkg_err_ratio` (the flux error over the one without the background covariance) and
+`bkg_shift` (the flux change it made, in units of the final error) are available this way. 
+Each stage has its own `columns`; there is no run-wide shared option, since the statistics
+that make sense differ between stages. A change of `columns` makes the finished images stale.
 
 With one image, some statistics have nothing to compare: `flux_chi2_<band>` (the band's images' fluxes about their
 mean) and `shift_chi2` (the bands' positions about the shared one) would always be `NaN`, so the catalog leaves them
-out. `flux_forced` (each image's own flux, the catalog's here) and `epoch` (the image's, in the metadata) are errors in
-`columns`.
+out, and naming them is an error. So is naming `flux_forced` (each image's own flux, but here there is only one image) or
+`position_steps` (each image's own position step). `epoch` gives the image's epoch on every row, which the catalog's
+metadata already holds once: it is allowed, with a warning, and an image without an epoch is then an error.
 
 ### [The PSF refinement's files](@id cli_photometry_image_refine)
 

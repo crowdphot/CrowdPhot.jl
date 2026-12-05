@@ -52,18 +52,20 @@ const _OPTIONAL_STATS = (
     # forced photometry: a separate table, one row per (source, image), from the fit group's sums
     flux_forced = _stat(perband = false, group = :fit, table = true),
     # each image's own position step in the forced table (dy, dx and their errors), from the shift group's sums; implies
-    # flux_forced (_catalog_request)
+    # flux_forced (catalog_request)
     position_steps = _stat(perband = false, group = :shift, table = true),
 )
 
 _stem(k) = (s = _OPTIONAL_STATS[k].stem; s === nothing ? k : s)
 
 """
+    catalog_request(columns, options::JointLoopOptions) -> Tuple
+
 The optional statistics a run returns, in catalog order: those `columns` names (Symbols or strings) and those its
 options turn on by default.  An unknown name, or one whose option is off, throws.  `:position_steps` adds columns to
 the forced table, so it brings `:flux_forced` with it.
 """
-function _catalog_request(columns, o::JointLoopOptions)
+function catalog_request(columns, o::JointLoopOptions)
     names = Symbol[Symbol(c) for c in columns]
     :position_steps in names && push!(names, :flux_forced)
     avail = keys(_OPTIONAL_STATS)

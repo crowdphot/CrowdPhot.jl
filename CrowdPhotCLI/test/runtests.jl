@@ -1146,6 +1146,33 @@ end
         @test_throws "1 file is not found:\n  image f01_flt: $(joinpath(dir, "nomask.fits")) (bad_pixels)" run_stage(stage, conf("bad.toml",
             replace(generic, "[images.generic_fits.errors]" => "bad_pixels = \"nomask.fits\"\n[images.generic_fits.errors]") * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"))
         @test_throws "HDU 9 of [images.generic_fits] is not in its file" run_stage(stage, conf("bad.toml", replace(generic, "map = \"ERR\"" => "map = 9") * "[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"))
+        # columns: the joint fit's statistics by name (a per-band one as <stat>_<band>), recorded; a change makes the image stale
+        withcols(c; run = "run_cols") = conf("cols.toml", generic * "[photometry.image]\ncolumns = $c\n[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"; run)
+        code, text = capture(() -> run_stage(stage, withcols("[\"qfit\", \"spread_model_b\", \"compactness_aperture\", \"qfit\"]")))
+        @test code == 0 || (println(text); false)
+        oc = joinpath(dir, "run_cols", "photometry", "image", "f01_flt")
+        cn = propertynames(first(read_catalog(joinpath(oc, "catalog.parquet"))))
+        @test all(in(cn), (:qfit_F160W, :spread_model_F160W, :spread_model_err_F160W, :compactness_aperture, :compactness_aperture_err, :spread_model, :chisq_F160W))
+        @test !any(in(cn), (:flux_chi2_F160W, :shift_chi2, :qfit_expected_F160W))
+        @test TOML.parsefile(joinpath(oc, "record.toml"))["options"]["photometry.image"]["columns"] == ["compactness_aperture", "qfit", "spread_model_b"]
+        @test !haskey(rec["options"]["photometry.image"], "columns")         # none asked: none recorded, as before columns existed
+        @test_throws r"\[photometry\.image\]\.columns: .*→" run_stage(stage, withcols("[\"qfit\"]"))
+        # names the joint fit lacks, or one image cannot have, and an option a statistic needs, before any work
+        @test_throws "[photometry.image].columns: unknown columns nope; available: chisq" run_stage(stage, withcols("[\"nope\"]"; run = "run_bad"))
+        for (c, why) in (("flux_forced", "each image's own flux"), ("position_steps", "each image's own position step"),
+                         ("flux_chi2", "the scatter of a band's images' fluxes, always NaN with one image"),
+                         ("shift_chi2", "the scatter of the bands' positions, always NaN with one band"))
+            @test_throws "[photometry.image].columns: \"$c\" is not available for one image: $why" run_stage(stage, withcols("[\"$c\"]"; run = "run_bad"))
+        end
+        @test_throws "[photometry.image].columns: column bkg_shift needs options.background_covariance = true" run_stage(stage, withcols("[\"bkg_shift\"]"; run = "run_bad"))
+        # epoch: allowed with a warning, the image's on every row; an image without one is an error before any fit
+        code, text = capture(() -> run_stage(stage, withcols("[\"epoch\"]"; run = "run_epoch")))
+        @test code == 0 && occursin("\"epoch\" writes the image's epoch on every row", text)
+        ce, me = read_catalog(joinpath(dir, "run_epoch", "photometry", "image", "f01_flt", "catalog.parquet"))
+        @test all(e -> isapprox(e, parse(Float64, me["epoch"]); atol = 1e-9), ce.epoch)
+        notime = replace(generic, "start_time_key = \"EXPSTART\"\nexposure_time_key = \"EXPTIME\"\n" => "")
+        @test_throws "image f01_flt: [photometry.image].columns asks for \"epoch\", and its file gives no time for it (the time keys of [images.generic_fits])" run_stage(stage,
+            conf("ep.toml", notime * "[photometry.image]\ncolumns = [\"epoch\"]\n[photometry.image.psf]\nfile = \"psfs/F160W.fits\"\n"; run = "run_bad"))
         # computed errors use the run-wide [loop.background], recorded with them
         measured = replace(generic, "source = \"map\"\nmap = \"ERR\"\ntype = \"rms\"" => "source = \"measured\"\npoisson = false")
         s, rec = CrowdPhotCLI.generic_loader_settings(conf("bkg.toml", measured * "[loop.background]\nbkg_box_size = 16\n[photometry.image.loop.background]\nbkg_box_size = 32\n"))

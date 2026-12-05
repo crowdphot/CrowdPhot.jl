@@ -49,11 +49,11 @@ const QDEF = (:chisq, :npix, :crowding, :flux_chi2, :shift_chi2, :spread_model, 
 
 @testset "options and columns" begin
     on = JointLoopOptions(background_covariance = true)
-    @test J._catalog_request((), JointLoopOptions()) == QDEF
-    @test J._catalog_request((), on) == (QDEF..., :bkg_struct, :bkg_flag)
-    @test J._catalog_request(("bkg_shift", :bkg_err_ratio), on) == (QDEF..., :bkg_struct, :bkg_flag, :bkg_err_ratio, :bkg_shift)
-    @test_throws r"unknown columns bkg_foo; available: chisq, .*, bkg_struct, bkg_flag, bkg_err_ratio, bkg_shift, flux_forced" J._catalog_request((:bkg_foo,), on)
-    @test_throws "column bkg_shift needs options.background_covariance = true" J._catalog_request((:bkg_shift,), JointLoopOptions())
+    @test J.catalog_request((), JointLoopOptions()) == QDEF
+    @test J.catalog_request((), on) == (QDEF..., :bkg_struct, :bkg_flag)
+    @test J.catalog_request(("bkg_shift", :bkg_err_ratio), on) == (QDEF..., :bkg_struct, :bkg_flag, :bkg_err_ratio, :bkg_shift)
+    @test_throws r"unknown columns bkg_foo; available: chisq, .*, bkg_struct, bkg_flag, bkg_err_ratio, bkg_shift, flux_forced" J.catalog_request((:bkg_foo,), on)
+    @test_throws "column bkg_shift needs options.background_covariance = true" J.catalog_request((:bkg_shift,), JointLoopOptions())
     @test_throws "background_covariance_tol must be in (0, 1), got 0.0" J.check_options(JointLoopOptions(background_covariance_tol = 0))
     @test_throws "background_covariance needs fit.grad_support = :fit" J.check_options(
         JointLoopOptions(background_covariance = true, fit = JointFitOptions(grad_support = :model)))

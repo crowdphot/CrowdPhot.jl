@@ -2,7 +2,7 @@
 # with PSF refinement when configured; its catalog in the file's pixels and on the sky, its fitted ePSF, and the
 # history of its passes, with a reference its astrometric correction, with refinement the refinement's files, and the
 # products asked for.  An image starts from its loader's default PSF (Roman's CRDS ePSF, WFC3/IR's STDPSF from the
-# reference set), a PSF file, or a model; `columns` is not built yet.
+# reference set), a PSF file, or a model.
 
 const IMAGE_STAGE_KEYS = ("products", "columns", "backend", "precision", "psf", "loop", "fit", "detection", "psf_refine", "astrometry")
 const PSF_START_KEYS = ("file", "format", "model", "broaden", "band_limit", "spectral_type", "defocus", "ipc", "pixel_integration",
@@ -211,7 +211,6 @@ starting PSF, the fitting options with `[photometry.image.psf.refine]`, and with
 function image_stage_settings(cfg::Config)
     t = subtable(cfg, "photometry.image")
     check_keys(t, "photometry.image", IMAGE_STAGE_KEYS)
-    t !== nothing && haskey(t, "columns") && cli_error("[photometry.image].columns: not supported yet")
     products = setting(t, "photometry.image", "products", Vector{String}; default = String[])
     bad = setdiff(products, IMAGE_PRODUCTS)
     isempty(bad) || cli_error("[photometry.image].products: unknown $(join(repr.(bad), ", ")); valid: $(join(repr.(IMAGE_PRODUCTS), ", "))")
@@ -219,6 +218,7 @@ function image_stage_settings(cfg::Config)
     loader = images_settings(cfg).loader
     psf, psf_rec = psf_start_settings(cfg)
     options, record = fitting_options(cfg, "photometry.image"; psf_refine = true)
+    columns = image_columns(t, options)
     # the options of each loader the run may use: with "auto", all of them
     roman = wfc3ir = generic = nothing
     loader in ("auto", "roman") && ((roman, record["images.roman"]) = roman_loader_settings(cfg))
@@ -226,12 +226,45 @@ function image_stage_settings(cfg::Config)
     loader in ("auto", "generic_fits") && ((generic, record["images.generic_fits"]) = generic_loader_settings(cfg))
     record["photometry.image.psf"] = psf_rec
     record["photometry.image"] = Dict{String, Any}("products" => products)
+    # recorded only when given, so that a run without them keeps the record it had before columns existed (no stale units)
+    isempty(columns) || (record["photometry.image"]["columns"] = columns)
     astrometry = astrometry_settings(cfg, "photometry.image")
     astrometry === nothing || merge!(record, astrometry.record)
     # each image's loader, PSF file and planes (`resolve_images!`), and the metadata read for them, filled by `image_units`
     # and kept for the image's run, so that a process reads each only once
     return (; images = read_images(cfg), loader, roman, wfc3ir, generic, psf, resolved = Dict{String, Any}(), metadata = Dict{String, Any}(), options,
-            astrometry, products), record
+            astrometry, products, columns), record
+end
+
+# The statistics one image cannot have, by name: the joint fit's per-image fluxes and positions are the catalog's own,
+# and the scatter between images or bands is always NaN.
+const IMAGE_COLUMNS_UNAVAILABLE = Dict(
+    "flux_forced" => "each image's own flux, which with one image is the catalog's flux",
+    "position_steps" => "each image's own position step, which with one image is the catalog's position",
+    "flux_chi2" => "the scatter of a band's images' fluxes, always NaN with one image",
+    "shift_chi2" => "the scatter of the bands' positions, always NaN with one band")
+
+"""
+    image_columns(t, options) -> Vector{String}
+
+`[photometry.image].columns`, sorted, each once: the joint fit's statistics by name (`CrowdPhot.Joint.catalog_request`,
+which also checks that the options a statistic needs are on), but those one image cannot have
+(`IMAGE_COLUMNS_UNAVAILABLE`), which are errors.  `epoch` is the image's epoch on every row, which the catalog's
+metadata already holds: a warning says so.
+"""
+function image_columns(t, options)
+    columns = sort!(unique(setting(t, "photometry.image", "columns", Vector{String}; default = String[])))
+    try
+        CrowdPhot.Joint.catalog_request(columns, options)
+    catch err
+        err isa ArgumentError || rethrow()
+        cli_error("[photometry.image].columns: $(err.msg)")
+    end
+    for c in columns
+        haskey(IMAGE_COLUMNS_UNAVAILABLE, c) && cli_error("[photometry.image].columns: $(repr(c)) is not available for one image: $(IMAGE_COLUMNS_UNAVAILABLE[c])")
+    end
+    "epoch" in columns && @warn "[photometry.image].columns: \"epoch\" writes the image's epoch on every row; the catalog's metadata holds it once (its `epoch` key)"
+    return columns
 end
 
 # `{name}`, `{band}` and `{detector}` in the path `p`, the image `im`'s (`md` its metadata, `nothing` when `p` has neither
@@ -256,17 +289,19 @@ image, `bad_pixels` and `errors` as its loader takes them; and `files`, the file
 Checked here, before any image is fitted: every image's file exists; every PSF file and every generic image's mask and
 error map exists, and each PSF file is in a known format (or `format` names one); every band of a `file` table is one
 of the run's; a generic image has a band, a WCS, its errors' table, a starting PSF (it has no default), and with
-an astrometric reference an epoch; and a WFC3/IR image without a PSF file or model has a PSF in its reference set.
-A Roman image's metadata is read only when its PSF file's path needs it; a generic or WFC3/IR image's always.
+an astrometric reference an epoch; every image has an epoch when `columns` asks for `epoch`; and a WFC3/IR image
+without a PSF file or model has a PSF in its reference set.  A Roman image's metadata is read only when its PSF file's
+path or `epoch` needs it; a generic or WFC3/IR image's always.
 """
 function resolve_images!(s)
     out = s.resolved
     isempty(out) || return out
     p, g = s.psf, s.generic
     f = p.file
-    # a Roman image's metadata is read only for its band or detector: a path or a table by band that needs them
+    # a Roman image's metadata is read only for its band or detector (a path or a table by band that needs them), or for
+    # its epoch, when `columns` asks for `epoch`
     roman_meta = f isa AbstractDict || (f isa String && occursin(r"\{(band|detector)\}", f)) || p.broaden isa AbstractDict || p.band_limit isa AbstractDict ||
-                 p.band_prior
+                 p.band_prior || "epoch" in s.columns
     bands, absent, formats = Set{String}(), String[], Dict{String, String}()
     for im in s.images
         isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
@@ -287,6 +322,10 @@ function resolve_images!(s)
             s.astrometry !== nothing && isnan(md.epoch) &&
                 cli_error("$what: its header gives no time for the epoch the astrometric reference is moved to (the time keys of [images.generic_fits])")
         end
+        # the epoch statistic needs the image's epoch, whatever its loader
+        "epoch" in s.columns && md !== nothing && isnan(md.epoch) &&
+            cli_error("image $(im.name): [photometry.image].columns asks for \"epoch\", and its file gives no time for it" *
+                      (generic ? " (the time keys of [images.generic_fits])" : ""))
         md === nothing || md.band === nothing || push!(bands, md.band)
         q = f isa AbstractDict ? get(f, md.band, nothing) : f
         generic && q === nothing && p.model === nothing &&
@@ -539,7 +578,7 @@ function image_stage_run(ctx, u, dir)
         o = with_fields(o; psf_refine = with_fields(o.psf_refine; band_limit = Float64(bl)))
     end
     R = CrowdPhot.Joint.fit_joint_multipass([ji], frame; backend = dev.backend, T = precision_type(ctx), options = o, show_trace = true,
-                                            products = Tuple(Symbol.(s.products)))
+                                            products = Tuple(Symbol.(s.products)), columns = Tuple(Symbol.(s.columns)))
     origin = img.pixel_origin
     # the astrometric correction, from the catalog's stars in the image's pixels; the catalog's sky positions take it
     a = s.astrometry
