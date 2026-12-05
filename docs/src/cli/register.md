@@ -1,7 +1,8 @@
 # [`register`](@id cli_register)
 
-!!! warning "Design, not yet implemented"
-    Part of the command-line contract, being built to. Items marked **Open** are not decided.
+!!! warning "Partly implemented"
+    Part of the command-line contract, being built to. Not built yet: the `catalog`, `mean` and `image` references
+    (planned).
 
 ```
 crowdphot register <config.toml>
@@ -34,13 +35,14 @@ file's WCS.
    outward through the overlaps from the images that have a map (the named one with `image`, any one with `mean`),
    each is shifted by the peak of its offsets from its aligned neighbors within `coarse_rad`. The shift serves only
    to identify stars; the solve measures the whole correction.
-5. **The reference.** For Gaia, its stars at the middle of the exposures' times with their full covariance, through
-   the cuts of its table.
+5. **The reference.** For Gaia, its stars at the middle of the exposures' times, as seen from the solar system's
+   barycenter, with their full covariance, through the cuts of its table.
 6. **Cross-identify.** Detections in different images closer than `crossmatch_rad` are linked as the same star, and links
    chain (friends of friends); a group holding two detections from one image is dropped. The reference is matched to each group's mean, by mutual nearest neighbor within
    `reference_match_rad`. A star needs two members: two images, or one image and a reference star. Each detection matched
    to a Gaia star is then moved by that star's proper motion and parallax, from its image's [epoch](@ref cli_images_epoch)
-   to the middle of the images' epochs, so a Gaia star has one position however long the exposures span.
+   (as seen from its observatory) to the reference's time and place, so a Gaia star has one position however long the
+   exposures span.
 7. **Solve** for an increment to every image's polynomial, with each star's position eliminated (below).
 8. **Write** the outputs below.
 
@@ -62,15 +64,18 @@ covariance from the catalog (`x_err`, `y_err`, `xy_cov`) and each reference star
   scored on its own held-out detections, image to image. The equations are built once: leaving a fold out subtracts
   its share. A final solve uses the orders the images chose. Next the order of the part common to all images
   (up to `common_max_order`, and to the highest order an image took) is chosen the same way, scored on the reference. Above the
-  common order the increments average to zero over the images: only the reference constrains the common part, so it
-  stays what the per-image fits made it.
+  common order the increments average to zero over each group's images: only the reference constrains the common
+  part, so it stays what the per-image fits made it. An image whose own order is below the common order still takes
+  the common part's terms between them (the mean of the images that have their own), so every map reaches at least the
+  common order: a distortion every image shares is corrected in all of them.
 - *Error model.* Fitted by REML: an isotropic floor per image on its detections (`detection_floor`), and a scale and a
   floor on the reference's covariance (`reference_scale`, `reference_floor`).
 - *Clipping.* Alternated with the error model after each solve until a pass drops at most `clip_tol` of what is left:
   a detection against its star's other members and the reference, a reference star against its star's detections.
   What is clipped stays out.
 
-Images that share no stars with the others are solved in the same fit, tied to the rest through the reference alone.
+Images joined by shared stars form a group, and each group is solved on its own: images that share no stars with
+the others are tied to the rest through the reference alone.
 
 **Excluded images** (`exclude`) take no part in the solve: their detections constrain no other image. After it, each
 is fitted alone, by the same rules, against its stars' positions from the solve and the reference, with every other

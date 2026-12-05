@@ -265,10 +265,23 @@ function choose_order(X, d, Cg, Cr, block, K, a, v; clip, clip_tol)
         end
         cand[k + 1] = ok
     end
-    loss = [cand[k + 1] ? mean(view(L, :, k + 1)) : NaN for k in 0:K]
     rms = [cand[k + 1] ? sqrt.(vec(mean(view(R, :, :, k + 1); dims = 2))) : [NaN, NaN] for k in 0:K]
+    p = pick_order(L, cand, block)
+    table = [(; order = k, candidate = cand[k + 1], loss = p.loss[k + 1], se = p.se[k + 1], rms_y = rms[k + 1][1], rms_x = rms[k + 1][2]) for k in 0:K]
+    return (; table, order = p.order)
+end
+
+"""
+The lowest order (columns of `L`, orders 0 to K, rows the held-out units) among the candidates `cand` whose mean loss
+is within one standard error of the best one's, the standard error of the mean paired difference from the best with
+the `block`s as the units (each row's).  Returns each order's mean `loss`, its standard error `se`, and the `order`
+picked (`nothing` with no candidate).
+"""
+function pick_order(L, cand, block)
+    n = size(L, 1); K = size(L, 2) - 1
+    loss = [cand[k + 1] ? mean(view(L, :, k + 1)) : NaN for k in 0:K]
     ks = [k for k in 0:K if cand[k + 1]]
-    isempty(ks) && return (; table = [(; order = k, candidate = false, loss = NaN, se = NaN, rms_y = NaN, rms_x = NaN) for k in 0:K], order = nothing)
+    isempty(ks) && return (; loss, se = fill(NaN, K + 1), order = nothing)
     best = ks[argmin(loss[ks .+ 1])]
     ids = unique(block); bi = [findfirst(==(b), ids) for b in block]
     function se(k)
@@ -281,12 +294,29 @@ function choose_order(X, d, Cg, Cr, block, K, a, v; clip, clip_tol)
         return B < 2 ? Inf : sqrt(B / (B - 1) * sum(abs2, T .- nb .* m)) / n
     end
     ses = [cand[k + 1] ? (k == best ? 0.0 : se(k)) : NaN for k in 0:K]
-    pick = first(k for k in ks if loss[k + 1] <= loss[best + 1] + ses[k + 1])
-    table = [(; order = k, candidate = cand[k + 1], loss = loss[k + 1], se = ses[k + 1], rms_y = rms[k + 1][1], rms_x = rms[k + 1][2]) for k in 0:K]
-    return (; table, order = pick)
+    return (; loss, se = ses, order = first(k for k in ks if loss[k + 1] <= loss[best + 1] + ses[k + 1]))
 end
 
 # ---------------------------------------------------------------------------------------------------- matching
+
+"""
+An image's catalog `stars` (columns as `fit_image_astrometry` takes them) cut as both astrometric fits cut it: a position
+and a covariance, S/N at least `snr_min`, no brighter than the band's `mag_min`, and no catalog neighbor within
+`isolation_px` brighter than `isolation_flux` times the star.  Returns the positions (1-based), their errors, the
+fluxes, their errors, the magnitudes (`nothing` without a `mag_<band>` column), and `sel`, the rows kept.
+"""
+function select_stars(stars, band, o::AstrometryOptions, pixel_origin)
+    s = 1 - pixel_origin
+    ys = Float64.(stars.y) .+ s; xs = Float64.(stars.x) .+ s
+    f = Float64.(getproperty(stars, Symbol(:flux_, band))); fe = Float64.(getproperty(stars, Symbol(:flux_err_, band)))
+    mmin = get(o.mag_min, Symbol(band), nothing); mc = Symbol(:mag_, band)
+    mag = mmin === nothing && mc ∉ propertynames(stars) ? nothing : Float64.(getproperty(stars, mc))
+    busy = crowded(permutedims(hcat(ys, xs)), o.isolation_px, (i, j) -> !(f[j] < o.isolation_flux * f[i]))
+    ye, xe, xyc = Float64.(stars.y_err), Float64.(stars.x_err), Float64.(stars.xy_cov)
+    usable(i) = all(isfinite, (ys[i], xs[i], ye[i], xe[i], xyc[i])) && ye[i] > 0 && xe[i] > 0 && abs(xyc[i]) < ye[i] * xe[i]   # a position and a covariance
+    sel = findall(i -> usable(i) && !busy[i] && f[i] / fe[i] >= o.snr_min && (mmin === nothing || (isfinite(mag[i]) && mag[i] >= mmin)), eachindex(xs))
+    return (; ys, xs, ye, xe, xyc, f, fe, mag, sel)
+end
 
 # The offset (px) of the stars `S` from their reference matches `G` (2 x n each) before matching: the peak of every
 # star - reference offset within `R`, binned at `r` / 2, refined to the median of the offsets within `r` of the peak.
@@ -322,6 +352,44 @@ function crowded(P, r, crowds)
         crowds(i, j) && (c[i] = true); crowds(j, i) && (c[j] = true)
     end
     return c
+end
+
+
+"""
+The per-image fit's step 4, shared with `register`'s excluded images: the error model (a scale on `Cg`, the reference
+side's covariance, and one floor) once on all `n` offsets `d` (affine, or a shift with few), the order with it held
+(chosen by held-out stars, fixed, or the order-0 fallback), and the clipped fit at that order.  `X` is the design at
+order `K`, `block` each offset's block on the image.  Warnings go through `warn!`; `what` names the offsets in an error.
+"""
+function fit_offsets(X, d, Cgm, Cr, block, K, o::AstrometryOptions; warn!, name, what = "reference matches")
+    n = length(d); all_ = collect(1:n)
+    fixed = o.order === :auto ? nothing : o.order
+    em = (; scale = o.reference_scale, floor = o.reference_floor || o.detection_floor)
+    fit_kw = (; clip = o.clip, clip_tol = o.clip_tol)
+    n < FEW_STARS && warn!("the map rests on $n stars (fewer than $FEW_STARS): its error model's terms are held (scale 1, floor 0)")
+    k0 = n >= FEW_STARS && K >= 1 ? 1 : 0
+    w0 = fit_error_model(view(X, 1:nterms(k0), :), d, Cgm, Cr, all_, em; fit_kw...)
+    w0 === nothing && k0 == 1 && (w0 = fit_error_model(view(X, 1:1, :), d, Cgm, Cr, all_, em; fit_kw...))
+    a0, v0 = w0 === nothing ? (1.0, 0.0) : (w0.a, w0.v)
+    cv = choose_order(X, d, Cgm, Cr, block, K, a0, v0; fit_kw...)
+    if fixed !== nothing
+        k = fixed; how = :fixed
+    elseif cv.order === nothing
+        k = 0; how = :fallback
+        warn!("no order could be solved with every fold left out in turn: order 0 on all $n matches, not chosen by held-out stars")
+    else
+        k = cv.order; how = :auto
+    end
+    w = fit_error_model(view(X, 1:nterms(k), :), d, Cgm, Cr, all_, em; fit_kw...)
+    w === nothing && throw(ArgumentError("image $name: an order-$k map can't be solved with its $n $what"))
+    used = length(w.keep)
+    w.stopped && warn!("clipping stopped short: its next round would have left fewer stars than the order-$k map's $(nterms(k)) coefficients per axis, so stars beyond clip are kept")
+    used < FEW_STARS && n >= FEW_STARS && warn!("the map rests on $used stars after clipping (fewer than $FEW_STARS): its error model's terms are held (scale 1, floor 0)")
+    how === :fixed && used < FEW_STARS * nterms(k) && warn!("order $k rests on $used stars, fewer than $FEW_STARS per coefficient ($(nterms(k)) per axis)")
+    status = !(em.scale || em.floor) ? :held : n < FEW_STARS ? :few : w.status
+    status === :degenerate && warn!("the scale on the reference's covariance can't be told from the floor: the scale is held at 1, the floor fitted")
+    status in (:dof, :not_converged) && warn!("the error model's terms are held (scale 1, floor 0): $(status === :dof ? "too few degrees of freedom" : "REML did not converge")")
+    return (; k, how, w, cv, status)
 end
 
 # ------------------------------------------------------------------------------------------------- the observer and time
@@ -425,14 +493,7 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
 
     # 2. the image's stars (positions converted to 1-based)
     s = 1 - pixel_origin
-    ys = Float64.(stars.y) .+ s; xs = Float64.(stars.x) .+ s
-    f = Float64.(getproperty(stars, Symbol(:flux_, band))); fe = Float64.(getproperty(stars, Symbol(:flux_err_, band)))
-    mmin = get(o.mag_min, Symbol(band), nothing)
-    mag = mmin === nothing ? nothing : Float64.(getproperty(stars, Symbol(:mag_, band)))
-    busy = crowded(permutedims(hcat(ys, xs)), o.isolation_px, (i, j) -> !(f[j] < o.isolation_flux * f[i]))
-    ye, xe, xyc = Float64.(stars.y_err), Float64.(stars.x_err), Float64.(stars.xy_cov)
-    usable(i) = all(isfinite, (ys[i], xs[i], ye[i], xe[i], xyc[i])) && ye[i] > 0 && xe[i] > 0 && abs(xyc[i]) < ye[i] * xe[i]   # a position and a covariance
-    sel = findall(i -> usable(i) && !busy[i] && f[i] / fe[i] >= o.snr_min && (mag === nothing || (isfinite(mag[i]) && mag[i] >= mmin)), eachindex(xs))
+    (; ys, xs, ye, xe, xyc, sel) = select_stars(stars, band, o, pixel_origin)
 
     # 3. the matches, on the frame (in arcsec / frame.scale), around the peak of all offsets
     S = zeros(2, length(sel))
@@ -457,36 +518,12 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
     mf = map_frame(ny, nx, pixel_origin)
     qy = (ys[st] .- s .- mf.y0) ./ mf.h; qx = (xs[st] .- s .- mf.x0) ./ mf.h
     block = [(clamp(floor(Int, (ys[k] - 0.5) / ny * BLOCKS), 0, BLOCKS - 1), clamp(floor(Int, (xs[k] - 0.5) / nx * BLOCKS), 0, BLOCKS - 1)) for k in st]
-    fixed = o.order === :auto ? nothing : o.order
-    K = max(o.max_order, something(fixed, 0))
+    K = max(o.max_order, o.order === :auto ? 0 : o.order)
     X = design(qy, qx, K)
-    em = (; scale = o.reference_scale, floor = o.reference_floor || o.detection_floor)
-    fit_kw = (; clip = o.clip, clip_tol = o.clip_tol)
 
-    # 4. the error model once on all matches (affine, or a shift with few stars), the order with it held, the fit
-    n < FEW_STARS && warn!("the map rests on $n stars (fewer than $FEW_STARS): its error model's terms are held (scale 1, floor 0)")
-    k0 = n >= FEW_STARS && K >= 1 ? 1 : 0
-    w0 = fit_error_model(view(X, 1:nterms(k0), :), d, Cgm, Cr, all_, em; fit_kw...)
-    w0 === nothing && k0 == 1 && (w0 = fit_error_model(view(X, 1:1, :), d, Cgm, Cr, all_, em; fit_kw...))
-    a0, v0 = w0 === nothing ? (1.0, 0.0) : (w0.a, w0.v)
-    cv = choose_order(X, d, Cgm, Cr, block, K, a0, v0; fit_kw...)
-    if fixed !== nothing
-        k = fixed; how = :fixed
-    elseif cv.order === nothing
-        k = 0; how = :fallback
-        warn!("no order could be solved with every fold left out in turn: order 0 on all $n matches, not chosen by held-out stars")
-    else
-        k = cv.order; how = :auto
-    end
-    w = fit_error_model(view(X, 1:nterms(k), :), d, Cgm, Cr, all_, em; fit_kw...)
-    w === nothing && throw(ArgumentError("image $name: an order-$k map can't be solved with its $n reference matches"))
+    # 4. the error model, the order, and the fit
+    (; k, how, w, cv, status) = fit_offsets(X, d, Cgm, Cr, block, K, o; warn!, name)
     used = length(w.keep)
-    w.stopped && warn!("clipping stopped short: its next round would have left fewer stars than the order-$k map's $(nterms(k)) coefficients per axis, so stars beyond clip are kept")
-    used < FEW_STARS && n >= FEW_STARS && warn!("the map rests on $used stars after clipping (fewer than $FEW_STARS): its error model's terms are held (scale 1, floor 0)")
-    how === :fixed && used < FEW_STARS * nterms(k) && warn!("order $k rests on $used stars, fewer than $FEW_STARS per coefficient ($(nterms(k)) per axis)")
-    status = !(em.scale || em.floor) ? :held : n < FEW_STARS ? :few : w.status
-    status === :degenerate && warn!("the scale on the reference's covariance can't be told from the floor: the scale is held at 1, the floor fitted")
-    status in (:dof, :not_converged) && warn!("the error model's terms are held (scale 1, floor 0): $(status === :dof ? "too few degrees of freedom" : "REML did not converge")")
 
     p = nterms(k); Xk = view(X, 1:p, :)
     m = AstrometricMap(pixel_origin, k, mf.y0, mf.x0, mf.h, w.β[1:p], w.β[(p + 1):(2p)], inv(w.F))   # β is cy, then cx

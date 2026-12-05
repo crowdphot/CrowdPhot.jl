@@ -10,7 +10,7 @@ using CrowdPhot
 using CrowdPhot: write_catalog, read_catalog      # their methods: CrowdPhot's Parquet2 extension, loaded with Parquet2 and Tables below
 using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetectionOptions, PSFRefineOptions, image_positions, read_options, options_table, check_options, option_subtables
 using CrowdPhot.PSF: write_stpsf, shift_nodes
-using CrowdPhot.Astrometry: AstrometryOptions, GaiaDR3Reference, fit_image_astrometry, corrected_to_sky, write_astrometry
+using CrowdPhot.Astrometry: AstrometryOptions, GaiaDR3Reference, RegisterOptions, fit_image_astrometry, register_images, corrected_to_sky, write_astrometry, read_astrometry
 using CRDSClient: CRDSError, CRDSOfflineError, CRDSLookupError, get_references, flatten_header, resolve_context, default_mode
 using CrowdPhot.Sky: SkyArea, SkyCone, SkyPolygon, footprint_polygon, healpix_cover, query_gaia_dr3, gaia_pixel, gaia_source_range, gaia_source_ranges, tap_request, sky_errors
 import Dates
@@ -24,6 +24,20 @@ using SHA: sha256
 import Tables
 import TOML
 
+# The process's BLAS threads: the count BLAS started with, which `main` keeps before setting one thread for the whole
+# process (the stages parallelize with Julia's threads); a step that runs alone in its process and needs BLAS's own
+# threads (`register`'s factorizations) restores it for its call with `with_blas_threads`.
+const STARTUP_BLAS_THREADS = Ref(1)
+
+function with_blas_threads(f, n)
+    old = BLAS.get_num_threads(); BLAS.set_num_threads(n)
+    try
+        return f()
+    finally
+        BLAS.set_num_threads(old)
+    end
+end
+
 include("messages.jl")
 include("config.jl")
 include("images.jl")
@@ -36,6 +50,7 @@ include("stale.jl")
 include("stage.jl")
 include("query.jl")
 include("photometry_image.jl")
+include("register.jl")
 include("commands.jl")
 include("main.jl")
 

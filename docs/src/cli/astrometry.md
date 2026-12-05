@@ -1,8 +1,8 @@
 # [Astrometry: references and fit options](@id cli_astrometry)
 
 !!! warning "Partly implemented"
-    Part of the command-line contract, being built to. The per-image fit of `photometry image` with a Gaia DR3
-    reference is implemented; `register` is not yet. Items marked **planned** come after the first release.
+    Part of the command-line contract, being built to. The per-image fit of `photometry image` and `register` are
+    implemented with a Gaia DR3 reference. Items marked **planned** come after the first release.
 
 `photometry image` and `register` tie the images to an astrometric reference, and `query` fetches it. All of them read
 the run-wide `[astrometry]` table: its keys are the [options of the fits](@ref cli_astrometry_options), and its

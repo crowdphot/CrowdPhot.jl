@@ -27,14 +27,15 @@ function astrometry_reference(cfg::Config)
 end
 
 """
-    astrometry_settings(cfg, stage_table) -> Union{Nothing, NamedTuple}
+    astrometry_settings(cfg, stage_table; defaults = Dict()) -> Union{Nothing, NamedTuple}
 
 The astrometry a stage fits, or `nothing` without a reference: `reference` (`GaiaDR3Reference`, the reference's keys
 but its `file`), `catalog` (the reference's file, or `query`'s output folder, `from_query`), and `options`
-(`AstrometryOptions`: `[astrometry]`'s keys, then the stage's `[<stage>.astrometry]` over single keys), with `record`,
+(`AstrometryOptions`: the stage's `defaults`, then `[astrometry]`'s keys, then the stage's `[<stage>.astrometry]` over
+single keys: `register`'s `max_order` is 5, say), with `record`,
 both as the stage records them, and `query`, the command that runs `query` on this configuration (for messages).  So far the fits take a Gaia DR3 reference only.
 """
-function astrometry_settings(cfg::Config, stage_table::AbstractString)
+function astrometry_settings(cfg::Config, stage_table::AbstractString; defaults::AbstractDict = Dict{String, Any}())
     ref = astrometry_reference(cfg)
     top = subtable(cfg, "astrometry")
     check_keys(top, "astrometry", ("reference", ASTROMETRY_KEYS...))
@@ -50,6 +51,7 @@ function astrometry_settings(cfg::Config, stage_table::AbstractString)
     # each table read alone first, so a bad key or value is reported in the table that has it
     base = Dict{String, Any}(top === nothing ? () : (k => v for (k, v) in top if k != "reference"))
     _read_options(AstrometryOptions, base, "astrometry")
+    base = merge(Dict{String, Any}(defaults), base)
     over === nothing || _read_options(AstrometryOptions, over, st)
     options = _read_options(AstrometryOptions, merge(base, something(over, Dict{String, Any}())), over === nothing ? "astrometry" : st)
     try

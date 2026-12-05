@@ -25,6 +25,7 @@ import CrowdPhot
 @safetestset "Sky areas, HEALPix and Gaia" include("sky_tests.jl")
 @safetestset "Reference data registry" include("reference_data_tests.jl")
 @safetestset "Astrometry" include("astrometry_tests.jl")
+@safetestset "Register" include("register_tests.jl")
 @safetestset "Catalog files" include("catalogs_tests.jl")
 @safetestset "Simulation tests" include("simulation_test.jl")
 @safetestset "Background estimation" include("background_tests.jl")

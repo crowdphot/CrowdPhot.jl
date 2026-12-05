@@ -4,10 +4,11 @@ CurrentModule = CrowdPhot.Astrometry
 
 # [Astrometric correction](@id astrometry)
 
-The `CrowdPhot.Astrometry` submodule fits an image's astrometric correction: a polynomial ``(\delta y, \delta x)`` added
+The `CrowdPhot.Astrometry` submodule fits an image's astrometric correction as a polynomial ``(\delta y, \delta x)`` added
 to the image's pixel coordinates before its file WCS is applied, so that the sky position of pixel ``(y, x)`` is the
-WCS at ``(y + \delta y, x + \delta x)``. It is what `crowdphot photometry image` fits and writes as `astrometry.toml`
-([the per-image fit](@ref cli_astrometry), [the file](@ref cli_photometry_image_astrometry)).
+WCS at ``(y + \delta y, x + \delta x)``. In the CLI, this is what `crowdphot photometry image` fits and writes as `astrometry.toml`
+([the per-image fit](@ref cli_astrometry), [the file](@ref cli_photometry_image_astrometry)). [`register_images`](@ref)
+registers many images' catalogs in one solve, and is used by the `crowdphot register` [CLI stage](@ref cli_register).
 
 Pixel positions, offsets, and their covariances are ``(y, x)``, row first, as everywhere in CrowdPhot ([Pixel
 Coordinate Conventions](@ref pixel_coords)): `m(y, x)` returns `(dy, dx)`.
@@ -75,4 +76,23 @@ AstrometryOptions
 GaiaDR3Reference
 observer_position
 gaia_years
+```
+
+## Registering many images
+
+[`register_images`](@ref) takes each image's catalog, its metadata (a loader's `load_metadata`), and its map from the
+per-image fit, and returns every image's final map with the statistics of `crowdphot register`'s outputs.
+
+```julia
+images = [CrowdPhot.load_metadata(f) for f in files]
+catalogs = [first(CrowdPhot.read_catalog(c)) for c in catalog_files]        # needs `using Parquet2`
+maps = [read_astrometry(a).map for a in map_files]
+R = register_images(catalogs, images, gaia; maps, register = RegisterOptions(exclude = ["image_7"]))
+R.maps[1](2044.5, 2044.5)                   # the final correction at the detector's center, px
+R.report.images.err_rel_x                   # each map's statistical error relative to the others, mpx
+```
+
+```@docs
+register_images
+RegisterOptions
 ```

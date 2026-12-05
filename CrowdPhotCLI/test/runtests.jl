@@ -839,16 +839,16 @@ end
 
 # A synthetic Roman L2 file (64 x 64, a TAN GWCS, 9 Gaussian stars of σ = 1 px) and a CRDS-format ePSF of the same
 # Gaussian (2 x 2 nodes, oversampling 2), as the Roman loader and `crds_gridded_epsf` read them.
-function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, band = "F146", name = "r01_wfi02_f146_cal")
+function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, band = "F146", name = "r01_wfi02_f146_cal", seed = 1, crval = (268.5, -28.6))
     nd(a, T) = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), T, nothing)
     stars = [(y, x) for y in (16.3, 32.6, 48.2) for x in (15.7, 31.4, 47.9)]
     sub = ((1:10) .- 5.5) ./ 10       # each pixel integrated by 10 x 10 midpoints
     g(y, x) = sum(exp(-((y + a)^2 + (x + b)^2) / (2σ^2)) for a in sub, b in sub) / (100 * 2π * σ^2)
     model = [sum(flux * g(i - y, j - x) for (y, x) in stars) for i in 1:ny, j in 1:nx]
     err = sqrt.(bkg .+ model)
-    data = Float32.(bkg .+ model .+ err .* randn(Random.Xoshiro(1), ny, nx))
+    data = Float32.(bkg .+ model .+ err .* randn(Random.Xoshiro(seed), ny, nx))
     h = Dict{String, Any}("NAXIS" => 2, "NAXIS1" => nx, "NAXIS2" => ny, "CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN", "CRPIX1" => 32.5,
-                          "CRPIX2" => 32.5, "CRVAL1" => 268.5, "CRVAL2" => -28.6, "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5)
+                          "CRPIX2" => 32.5, "CRVAL1" => crval[1], "CRVAL2" => crval[2], "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5)
     GWCS.write_asdf(joinpath(dir, "wcs.asdf"), GWCS.parse_fits_wcs(h))
     wcs = ASDF.load(joinpath(dir, "wcs.asdf"); extensions = true)["wcs"]
     meta = OrderedDict("exposure" => OrderedDict("effective_exposure_time" => 100.0, "start_time" => "2026-11-01T00:00:00", "end_time" => "2026-11-01T00:01:40"),
@@ -1428,6 +1428,111 @@ end
         mkdir(joinpath(dir, "linked")); symlink(joinpath(dir, "q.toml"), joinpath(dir, "linked", "q.toml"))
         @test cd(() -> CrowdPhotCLI.command(load_config(joinpath(dir, "linked", "q.toml")), "query"), dir) == "crowdphot query linked/q.toml"
     end
+end
+
+# The pixel (1-based (y, x)) of an image whose map `to_sky` takes it to the sky position `s`, by Newton's method.
+function sky_to_pixel(to_sky, s; p = (32.5, 32.5))
+    for _ in 1:6
+        f(q) = (r = to_sky(q...); [(r[1] - s[1]) * cosd(s[2]), r[2] - s[2]])
+        J = hcat((f(p .+ (0.5, 0.0)) .- f(p .- (0.5, 0.0))), (f(p .+ (0.0, 0.5)) .- f(p .- (0.0, 0.5))))
+        p = Tuple(collect(p) .- J \ f(p))
+    end
+    return p
+end
+
+@testset "register" begin
+    dir = mktempdir()
+    names = ["r0$(e)_wfi02_f146_cal" for e in 1:3]
+    files = [joinpath(dir, "data", n * ".asdf") for n in names]
+    for e in 1:3
+        synthetic_roman(dir; name = names[e], seed = e, crval = (268.5 + 2e-4 * (e - 2), -28.6 + 1e-4 * (e - 2)))
+    end
+    write(joinpath(dir, "images.txt"), join(names .* ".asdf", "\n") * "\n")
+    to_sky = [CrowdPhot.load_metadata(f).to_sky for f in files]
+    # 300 stars on the sky; each image's WCS is off by its shift δ (the sky at pixel p is the WCS at p + δ), and its map from
+    # photometry image has the shift but for 0.05 px
+    rng = Random.Xoshiro(7)
+    sky = [to_sky[2](4 + 57rand(rng), 4 + 57rand(rng)) for _ in 1:300]
+    δ = [(0.3, -0.2), (0.1, 0.25), (-0.2, 0.1)]
+    for e in 1:3
+        out = joinpath(dir, "run", "photometry", "image", names[e]); mkpath(out)
+        p = [sky_to_pixel(to_sky[e], s) .- δ[e] for s in sky]
+        p = [q .+ 0.005 .* (randn(rng), randn(rng)) for q in p if 2 < q[1] < 63 && 2 < q[2] < 63]
+        m = length(p); f = fill(1e4, m)
+        # Roman's catalogs are 0-based
+        write_catalog(joinpath(out, "catalog.parquet"), (; x = last.(p) .- 1, y = first.(p) .- 1, x_err = fill(0.005, m), y_err = fill(0.005, m), xy_cov = zeros(m),
+                                                          flux_F146 = f, flux_err_F146 = f ./ 200, mag_F146 = fill(20.0, m)); meta = Dict("pixel_origin" => "0"))
+        mf = CrowdPhot.Astrometry.map_frame(64, 64, 0)
+        map = CrowdPhot.Astrometry.AstrometricMap(; cy = [δ[e][1] + 0.05], cx = [δ[e][2] - 0.05], mf.y0, mf.x0, mf.h, pixel_origin = 0, covariance = zeros(2, 2))
+        CrowdPhot.Astrometry.write_astrometry(joinpath(out, "astrometry.toml"), map; image = names[e], image_hash = file_hash(files[e]))
+        CrowdPhotCLI.write_record(out, Dict{String, Any}("image" => Dict{String, Any}("name" => names[e]), "inputs" => Dict{String, Any}("image $(names[e])" => file_hash(files[e]))))
+    end
+    # Gaia lists 80 of the stars, at image 2's truth
+    synthetic_gaia(joinpath(dir, "gaia.parquet"), [sky_to_pixel(to_sky[2], s) .- δ[2] for s in sky[1:80]], to_sky[2]; shift = δ[2])
+    # the field is 7" across: Gaia's isolation cut at 0.2", not 1"
+    toml = BASE * "[astrometry]\nsnr_min = 20.0\n[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\nisolation = 0.2\n"
+    write(joinpath(dir, "run.toml"), toml)
+    stage = CrowdPhotCLI.STAGES["register"]
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 || (println(text); false)
+    out = joinpath(dir, "run", "register")
+    for e in 1:3
+        a = CrowdPhot.Astrometry.read_astrometry(joinpath(out, "astrometry", names[e] * ".toml"))
+        @test a.image == names[e] && a.image_hash == file_hash(files[e]) && a.map.pixel_origin == 0
+        @test all(isapprox.(a.map(31.5, 31.5), δ[e]; atol = 0.01))
+    end
+    imgs, _ = read_catalog(joinpath(out, "images.parquet"))
+    # the isolation cut (no brighter neighbor within 2 px) leaves about 90 of each image's stars
+    @test imgs.image == names && all(imgs.n_det .> 60) && all(imgs.n_ref .> 15) && all(.!imgs.excluded)
+    mt, _ = read_catalog(joinpath(out, "matches.parquet"))
+    @test Set(mt.image) == Set(names) && count(>(0), unique(mt.ref_id)) > 15
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test rec["options"]["astrometry"]["max_order"] == 5 && rec["options"]["register"]["exclude"] == String[]
+    @test haskey(rec["inputs"], "photometry image $(names[1])") && haskey(rec["inputs"], "reference gaia_dr3") && haskey(rec["inputs"], "image $(names[1])")
+    @test rec["register"]["stars"] > 60 && rec["register"]["orders"][names[1]] >= 0
+    # finished: skipped; a changed photometry image output makes it stale
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 && occursin("already finished", text)
+    p1 = joinpath(dir, "run", "photometry", "image", names[1])
+    CrowdPhotCLI.write_record(p1, Dict{String, Any}("image" => Dict{String, Any}("name" => names[1]), "note" => "rerun",
+                                                    "inputs" => Dict{String, Any}("image $(names[1])" => file_hash(files[1]))))
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "run.toml")))
+    # a catalog not made from the image file as it is now (or whose record does not say) is an error
+    CrowdPhotCLI.write_record(p1, Dict{String, Any}("image" => Dict{String, Any}("name" => names[1]), "inputs" => Dict{String, Any}("image $(names[1])" => "0" ^ 64)))
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml")); mode = :rerun))
+    @test code == 1 && occursin("made from another version of its file", text)
+    CrowdPhotCLI.write_record(p1, Dict{String, Any}("image" => Dict{String, Any}("name" => names[1])))
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml")); mode = :rerun))
+    @test code == 1 && occursin("made from an image file its record does not name", text)
+    CrowdPhotCLI.write_record(p1, Dict{String, Any}("image" => Dict{String, Any}("name" => names[1]), "inputs" => Dict{String, Any}("image $(names[1])" => file_hash(files[1]))))
+    # exclude: the image is fitted after the solve, against the others; from a file, with comments
+    write(joinpath(dir, "ex.txt"), "# out of the solve\n$(names[3])   # a test\n\n")
+    write(joinpath(dir, "ex.toml"), toml * "[register]\nexclude = \"ex.txt\"\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "ex.toml")); mode = :rerun))
+    @test code == 0 || (println(text); false)
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test rec["options"]["register"]["exclude"] == [names[3]] && endswith(rec["register"]["exclude_file"], "ex.txt")
+    a = CrowdPhot.Astrometry.read_astrometry(joinpath(out, "astrometry", names[3] * ".toml"))
+    @test all(isapprox.(a.map(31.5, 31.5), δ[3]; atol = 0.01))
+    imgs, _ = read_catalog(joinpath(out, "images.parquet"))
+    @test imgs.excluded == [false, false, true]
+    # errors before any work, and a warning for the keys that do not apply
+    for (extra, msg) in (("[register]\nexclude = [\"nope\"]\n", "[register].exclude names an image not in [images].list: nope"),
+                         ("[register]\nexclude = $(repr(names))\n", "[register].exclude leaves no image in the solve"),
+                         ("[register]\ncrossmatch_rad = -1.0\n", "[register]: crossmatch_rad must be positive"),
+                         ("[register]\nmax_order = 3\n", "unknown key [register].max_order"),
+                         ("[register.astrometry.reference.gaia_dr3]\n", "a run has one reference"))
+        write(joinpath(dir, "bad.toml"), toml * extra)
+        @test_throws msg run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+    end
+    write(joinpath(dir, "bad.toml"), BASE)
+    @test_throws "register ties the images to the astrometric reference, and the run has none" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
+    write(joinpath(dir, "warn.toml"), toml * "[register]\nbackend = \"gpu\"\n")
+    @test_logs (:warn, r"\[register\].backend does not apply") match_mode = :any CrowdPhotCLI.register_settings(load_config(joinpath(dir, "warn.toml")))
+    # an image not finished in photometry image: named, before any work
+    write(joinpath(dir, "images.txt"), join(names .* ".asdf", "\n") * "\nr09_wfi02_f146_cal.asdf\n")
+    synthetic_roman(dir; name = "r09_wfi02_f146_cal", seed = 9)
+    @test_throws "1 is not: r09_wfi02_f146_cal" run_stage(stage, load_config(joinpath(dir, "run.toml")))
 end
 
 # The examples' configurations are what users copy: they must stay valid as the stages are built (no data needed).
