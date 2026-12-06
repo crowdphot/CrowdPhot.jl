@@ -10,13 +10,14 @@ module Astrometry
 import ..CrowdPhot
 import ..Joint
 import ..Sky
-using ..Joint: TanGrid, world_to_grid, PolyMap, ImageFootprint, pairs_within, cross_pairs, nearest_within
+using ..Joint: TanGrid, world_to_grid, grid_to_world, PolyMap, ImageFootprint, pairs_within, cross_pairs, nearest_within
 import KernelAbstractions as KA
 import LinearAlgebra
-using LinearAlgebra: BLAS, cholesky, cholesky!, diag, dot, det, inv, logdet, mul!, norm, tr, Symmetric, issuccess
+using LinearAlgebra: BLAS, LAPACK, cholesky, cholesky!, diag, dot, det, eigen, inv, logdet, mul!, norm, tr, Symmetric, UpperTriangular, issuccess
+import SparseArrays
 import SOFA
-using StaticArrays: SMatrix, SVector
-using Statistics: mean, median
+using StaticArrays: MMatrix, SMatrix, SVector
+using Statistics: mean, median, quantile
 import TOML
 
 export AstrometricMap, AstrometryOptions, GaiaDR3Reference, RegisterOptions, register_images, fit_image_astrometry, corrected_to_sky, offset_covariance, write_astrometry, read_astrometry

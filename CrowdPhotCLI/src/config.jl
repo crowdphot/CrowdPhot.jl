@@ -9,7 +9,7 @@ struct Config
     data::Dict{String, Any}
 end
 
-const RUN_KEYS = ("run_dir", "backend", "precision")
+const RUN_KEYS = ("run_dir", "backend", "precision", "fit_proper_motions")
 const RUN_TABLES = ("images", "astrometry", "loop", "fit", "detection")
 # every stage's table, built or not, so that every command knows them all
 const STAGE_TABLES = ["query", "photometry.image", "register", "plan", "photometry.joint", "merge"]

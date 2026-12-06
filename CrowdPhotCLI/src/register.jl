@@ -1,15 +1,16 @@
 # The `register` stage (docs/src/cli/register.md): one solve over every image's single-image catalog and the astrometric
 # reference, CrowdPhot.Astrometry's `register_images`, giving each image its final astrometric map.
 
-const REGISTER_KEYS = ("common_max_order", "crossmatch_rad", "max_solves", "exclude", "band_check", "epoch_check", "backend", "precision", "astrometry")
+const REGISTER_KEYS = ("common_max_order", "crossmatch_rad", "max_solves", "exclude", "band_check", "epoch_check", "epoch_gap", "full_memberships", "backend", "precision", "astrometry")
 
 """
     register_settings(cfg) -> (settings, options)
 
 The `register` stage's settings: the run's images and loader, the astrometry (`astrometry_settings`, with `max_order` 5
 by default), and `[register]` (`RegisterOptions`, its `exclude` resolved to names, from an array or a file).  Its
-recorded options are `[register]`'s, defaults included, `exclude` as its sorted names, the astrometry's, and the
-generic FITS loader's when it may be used (it reads a generic image's WCS and epoch).
+recorded options are `[register]`'s, defaults included, `exclude` as its sorted names, the run-wide
+`fit_proper_motions` (with them), the astrometry's, and the generic FITS loader's when it may be used (it reads a
+generic image's WCS and epoch).
 """
 function register_settings(cfg::Config)
     astrometry_reference(cfg) === nothing &&
@@ -33,21 +34,25 @@ function register_settings(cfg::Config)
                          crossmatch_rad = setting(t, "register", "crossmatch_rad", Float64; default = 0.1),
                          max_solves = setting(t, "register", "max_solves", Int; default = 8), exclude,
                          band_check = setting(t, "register", "band_check", Bool; default = true),
-                         epoch_check = setting(t, "register", "epoch_check", Bool; default = true))
+                         epoch_check = setting(t, "register", "epoch_check", Bool; default = true),
+                         epoch_gap = setting(t, "register", "epoch_gap", Float64; default = 30.0),
+                         proper_motions = setting(cfg.data, "", "fit_proper_motions", Bool; default = true))
     try
         check_options(ro)
     catch err
         err isa ArgumentError || rethrow()
         cli_error("[register]: $(err.msg)")
     end
+    full_memberships = setting(t, "register", "full_memberships", Bool; default = false)
     loader = images_settings(cfg).loader
     record = Dict{String, Any}("register" => Dict{String, Any}("common_max_order" => something(ro.common_max_order, a.options.max_order),
                                                                 "crossmatch_rad" => ro.crossmatch_rad, "max_solves" => ro.max_solves, "exclude" => exclude,
-                                                                "band_check" => ro.band_check, "epoch_check" => ro.epoch_check))
+                                                                "band_check" => ro.band_check, "epoch_check" => ro.epoch_check, "epoch_gap" => ro.epoch_gap,
+                                                                "fit_proper_motions" => ro.proper_motions, "full_memberships" => full_memberships))
     merge!(record, a.record)
     generic = nothing
     loader in ("auto", "generic_fits") && ((generic, record["images.generic_fits"]) = generic_loader_settings(cfg))
-    return (; images, loader, generic, astrometry = a, register = ro, exclude_file), record
+    return (; images, loader, generic, astrometry = a, register = ro, full_memberships, exclude_file), record
 end
 
 # Each image's output from `photometry image`, which this stage reads: every listed image must have finished there.
@@ -80,7 +85,11 @@ const REGISTER_IMAGES_UNITS = Dict("floor" => "mpx", "rms_int_x" => "mpx", "rms_
                                    "err_rel_x" => "mpx", "err_rel_y" => "mpx", "err_common_x" => "mpx", "err_common_y" => "mpx", "band_x" => "mpx",
                                    "band_y" => "mpx", "epoch_x" => "mpx", "epoch_y" => "mpx", "dmag" => "mmag", "dmag_err" => "mmag", "dmag_bf" => "mmag",
                                    "dmag_rms" => "mmag", "dmag_rms_bright" => "mmag")
-const REGISTER_MATCHES_UNITS = Dict("x" => "pix", "y" => "pix", "mag" => "mag", "dx_int" => "pix", "dy_int" => "pix", "sigma" => "pix")
+const REGISTER_MATCHES_UNITS = Dict("x" => "pix", "y" => "pix", "mag" => "mag", "dx_int" => "pix", "dy_int" => "pix", "sigma" => "pix", "sigma_total" => "pix")
+const REGISTER_STARS_UNITS = merge(Dict("ra" => "deg", "dec" => "deg"), Dict(k => "mas" for k in ("ra_err", "dec_err", "ra_err_frame", "dec_err_frame")),
+                                   Dict(k => "mas / yr" for k in ("pmra", "pmdec", "pmra_err", "pmdec_err", "pmra_err_frame", "pmdec_err_frame", "pmra_data",
+                                                                  "pmdec_data", "pmra_data_err", "pmdec_data_err")))
+const REGISTER_POPULATIONS_UNITS = Dict(k => "mas / yr" for k in ("pmra", "pmdec", "pmra_sd", "pmdec_sd"))
 
 function register_run(ctx, u, dir)
     s = ctx.settings; a = s.astrometry; rd = ctx.run_dir
@@ -134,6 +143,12 @@ function register_run(ctx, u, dir)
                 "reference_time" => string(rp.reference_time), "pixel_origin" => "per image, as its catalog's")
     write_catalog(joinpath(dir, "images.parquet"), rp.images; units = REGISTER_IMAGES_UNITS, meta)
     write_catalog(joinpath(dir, "matches.parquet"), rp.matches; units = REGISTER_MATCHES_UNITS, meta)
+    write_catalog(joinpath(dir, "stars.parquet"), rp.stars; units = REGISTER_STARS_UNITS,
+                  meta = merge(meta, Dict("proper_motions" => string(rp.proper_motions), "frame" => "ICRS, at reference_time from the solar system's barycenter")))
+    if rp.populations !== nothing
+        write_catalog(joinpath(dir, "populations.parquet"), rp.populations; units = REGISTER_POPULATIONS_UNITS, meta = merge(meta, Dict("frame_center" => "motions on the sky at the plane's center")))
+        s.full_memberships && write_catalog(joinpath(dir, "memberships.parquet"), rp.memberships; meta)
+    end
     names = [im.name for im in s.images]
     med(v) = (w = filter(isfinite, v); isempty(w) ? NaN : round(sort(w)[cld(length(w), 2)]; digits = 1))
     @info "register: $(rp.n_stars) stars, $(rp.n_reference_matched) matched to the reference, in $(round(t; digits = 1)) s; orders $(join(("$k: $(count(==(k), rp.orders))" for k in sort!(unique(rp.orders))), ", ")), " *
@@ -154,7 +169,10 @@ function register_run(ctx, u, dir)
         "solves" => Dict{String, Any}("base" => rp.solves.base, "final" => rp.solves.final),
         "relinearizations" => rp.relinearizations, "linearization_error" => rp.linearization_error,
         "coarse_offsets" => Dict{String, Any}(names[e] => [c...] for (e, c) in enumerate(rp.coarse) if c !== nothing),
-        "stars" => rp.n_stars, "reference_stars" => rp.n_reference, "reference_matched" => rp.n_reference_matched,
+        "stars" => rp.n_stars, "reference_stars" => rp.n_reference, "reference_matched" => rp.n_reference_matched, "proper_motions" => rp.proper_motions,
+        # each group's number of populations (they are in populations.parquet) and the BIC of each number tried
+        (rp.motions === nothing ? () : ("motions" => [Dict{String, Any}("populations" => c.populations, "bic" => c.bic, "stars_measured" => c.stars_measured)
+                                                     for c in rp.motions],))...,
         "seconds_solve" => t)
     isempty(rp.check_notes) || (rec["check_notes"] = Dict{String, Any}(k => v for (k, v) in rp.check_notes))
     return Dict{String, Any}("register" => rec)

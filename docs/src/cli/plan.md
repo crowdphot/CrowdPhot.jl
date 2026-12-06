@@ -112,9 +112,10 @@ The plan's image table carries what the earlier stages decided for each image, s
   astrometric reference configured, an image with neither is an error naming it: it would be the one unregistered
   image among registered ones. With no reference configured, every image's file WCS is used as it is ([using the
   files' WCSs](@ref cli_astrometry_none)).
-- **The flux scale**: 1, or with `apply_flux_scales = true`, ``10^{-0.4\,\mathrm{dmag}}`` from `register`'s
-  `images.parquet` (1, with a warning, where `dmag` is `NaN`). `apply_flux_scales` without a `register` output is an
-  error.
+- **The flux scale**: with `apply_flux_scales` (the default), ``10^{-0.4\,\mathrm{dmag}}`` from `register`'s
+  `images.parquet` (1, with a warning, where `dmag` is `NaN`); with `apply_flux_scales = false`, 1. Without a `register`
+  output (no astrometric reference, or `register` not run) every image's scale is 1, with a message saying so; when
+  the configuration itself sets `apply_flux_scales = true`, that is an error instead.
 - **The image file's content hash** ([images as inputs](@ref cli_image_inputs)), so that a file reprocessed under the
   same name changes the tiles it reaches.
 
@@ -124,7 +125,7 @@ and only those are fitted again.
 | Key | Default | Meaning |
 |:--|:--|:--|
 | `psf` | `"photometry/image/{name}/psf.fits"` | each image's ePSF, in a [PSF format](@ref cli_psf_files): a path, relative to `run_dir`, in which `{name}` is replaced by the image's name (and `{band}`, `{detector}` as in [`[photometry.image.psf]`](@ref cli_starting_psf)) |
-| `apply_flux_scales` | `false` | give each image the flux scale `register` measured |
+| `apply_flux_scales` | `true` | give each image the flux scale `register` measured; `false` gives every image 1 |
 | `exclude` | none | images left out of every tile: an array of names, or the path of a text file with one name per line (as [`register`'s](@ref cli_register)) |
 
 An excluded image stays in the image table (cutouts index it), and the plan lists the excluded ones. The record holds

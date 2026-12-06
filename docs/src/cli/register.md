@@ -8,12 +8,12 @@
 crowdphot register <config.toml>
 ```
 
-One solve over every image's single-image catalog and the run's [astrometric reference](@ref cli_astrometry_reference),
-which gives each image its final astrometric map: the polynomial correction added to the image's pixel coordinates
-before its file's WCS, which together take a pixel to the sky. After [`photometry image`](@ref cli_photometry_image) each image is
-tied to the reference alone, so two images agree only as well as the reference stars each one sees allow. Here every
-star the images share constrains how they sit against each other, and the reference fixes only what they have in
-common.
+`register` fits all the images' astrometry together and gives each image its final astrometric map. The map is a
+polynomial correction to the image's pixel coordinates, applied before the file's WCS takes them to the sky frame.
+
+[`photometry image`](@ref cli_photometry_image) fits each image to the [astrometric reference](@ref cli_astrometry_reference)
+on its own, so two images line up only as well as their reference stars allow. `register` instead uses every star the
+images share to line them up with each other, and uses the reference to place the whole set on the sky.
 
 The stage's unit is the whole image set, so it takes no unit flag. It runs in one process on the CPU, with Julia's
 threads, in `Float64`; `backend` and `precision` do not apply (set in `[register]`, they warn).
@@ -24,93 +24,70 @@ file's WCS.
 
 ## What it does
 
-1. **Read**, per image: `catalog.parquet`, `record.toml` and, when it has one, `astrometry.toml` from
-   `photometry/image/<image>/`, and the image's WCS through the run's loader, without its pixels.
-2. **Select** each image's stars: those passing the [astrometric fit options](@ref cli_astrometry_options).
-3. **Carry the stars to one plane.** Each star's `x, y` goes through the image's `astrometry.toml` correction, if
-   it has one, and its WCS onto a tangent plane centered on the images. The plane is only where the offsets are
-   computed; it is recorded, and is not the plan's frame.
-4. **Align the images without a starting map**: those with no `astrometry.toml` (no reference matches), and every image
-   with a `mean` or `image` reference (planned). Such an image can be further off than the link below allows. Working
-   outward through the overlaps from the images that have a map (the named one with `image`, any one with `mean`),
-   each is shifted by the peak of its offsets from its aligned neighbors within `coarse_rad`. The shift serves only
-   to identify stars; the solve measures the whole correction.
-5. **The reference.** For Gaia, its stars at the middle of the exposures' times, as seen from the solar system's
-   barycenter, with their full covariance, through the cuts of its table.
-6. **Cross-identify.** Detections in different images closer than `crossmatch_rad` are linked as the same star, and links
-   chain (friends of friends); a group holding two detections from one image is dropped. The reference is matched to each group's mean, by mutual nearest neighbor within
-   `reference_match_rad`. A star needs two members: two images, or one image and a reference star. Each detection matched
-   to a Gaia star is then moved by that star's proper motion and parallax, from its image's [epoch](@ref cli_images_epoch)
-   (as seen from its observatory) to the reference's time and place, so a Gaia star has one position however long the
-   exposures span.
-7. **Solve** for an increment to every image's polynomial, with each star's position eliminated (below).
-8. **Write** the outputs below.
+1. It reads each image's `catalog.parquet`, `record.toml` and, if there is one, `astrometry.toml` from
+   `photometry/image/<image>/`, and the image's WCS through the run's loader (not its pixels).
+2. It keeps the stars that pass the [astrometric fit cuts](@ref cli_astrometry_options).
+3. It matches the stars across images (detections closer than `crossmatch_rad`) and to the reference (within
+   `reference_match_rad`).
+4. It fits every image's map together, along with every star's position, and, depending on the data and user-configured
+   options, each star's motion ([below](@ref cli_register_motions)).
+5. It writes each image's map, every star's position and motion, and the fit's statistics ([Outputs](@ref cli_register_outputs)).
 
-Each image's correction, in the additive form of [`astrometry.toml`](@ref cli_photometry_image), becomes
-```math
-\delta_e(y, x) = P_e(y, x) + \Delta_e(y, x),
-```
-with ``P_e`` the image's polynomial from `photometry image`, held fixed (zero for an image without one), and ``\Delta_e`` the increment fitted here,
-a polynomial in the same basis. The sky position at the image's pixel ``(y, x)`` is the file's WCS evaluated at
-``(y + \delta y, x + \delta x)``.
-
-**The solve.** One weighted least-squares fit over all the increments, with each detection weighted by its position
-covariance from the catalog (`x_err`, `y_err`, `xy_cov`) and each reference star by its covariance:
-
-- *Orders.* Each image gets its own order for its increment, by [the rule every astrometric fit
-  uses](@ref cli_astrometry_order), from 0 to `max_order` (or `order`, when it is fixed). A base fit, with each image at
-  `max_order` or the highest order it can be solved for, settles the error model and the clipping. Then, for each candidate order, the solve is repeated with
-  each fold left out (each image at that order, or the highest it can be solved for if lower), and every image is
-  scored on its own held-out detections, image to image. The equations are built once: leaving a fold out subtracts
-  its share. A final solve uses the orders the images chose. Next the order of the part common to all images
-  (up to `common_max_order`, and to the highest order an image took) is chosen the same way, scored on the reference. Above the
-  common order the increments average to zero over each group's images: only the reference constrains the common
-  part, so it stays what the per-image fits made it. An image whose own order is below the common order still takes
-  the common part's terms between them (the mean of the images that have their own), so every map reaches at least the
-  common order: a distortion every image shares is corrected in all of them.
-- *Error model.* Fitted by REML: an isotropic floor per image on its detections (`detection_floor`), and a scale and a
-  floor on the reference's covariance (`reference_scale`, `reference_floor`).
-- *Clipping.* Alternated with the error model after each solve until a pass drops at most `clip_tol` of what is left:
-  a detection against its star's other members and the reference, a reference star against its star's detections.
-  What is clipped stays out.
-
-Images joined by shared stars form a group, and each group is solved on its own: images that share no stars with
-the others are tied to the rest through the reference alone.
-
-**Excluded images** (`exclude`) take no part in the solve: their detections constrain no other image. After it, each
-is fitted alone, by the same rules, against its stars' positions from the solve and the reference, with every other
-image held fixed. So an excluded image still gets a registered map and stays in the later stages, but cannot pull the
-others' maps. This is the way to keep an image whose astrometry looks wrong (from `images.parquet`, say) out of the
-registration without removing it from the run. In an exclude file, blank lines are ignored and `#` starts a comment,
-which is where to note why an image is excluded; comments are not part of the option. Each image's error floor already lowers the weight of a noisy image,
-and its own increment absorbs a smooth error of its own, so `exclude` is for what those miss.
-
-**With a `mean` or `image` reference** (planned) the solve has no reference term, and there is no common part to
-choose, so `common_max_order` is not used. `mean` makes the increments average to zero over the images at every order.
-`image` holds the named image's increment at zero, and writes its map as a zero polynomial, so every image has a map.
-Every map is made here, so this stage must run.
+How each step works (the matching, the solve, how each image's polynomial order and the part every image shares are
+chosen, the error model, and the clipping) is on the astrometry page: [How `register_images` works](@ref register_how).
 
 ## Requirements
 
-Each of these is an error, reported before the solve:
+Each of these is required, and without one an error is reported before the solve:
 
-- **A [reference](@ref cli_astrometry_reference).** It is what fixes the common frame; without it the solve is singular.
-- **Every listed image finished in `photometry image`.** To leave an image out, remove it from `[images].list`.
+- **A [reference](@ref cli_astrometry_reference)** that fixes the common frame; without it the solve is singular.
+- **Every listed image finished in `photometry image`.** `register` reads every image's catalog, even an excluded
+  one's, since excluded images are fitted after the solve. An image that failed there must be rerun, or removed from
+  `[images].list`, which takes it out of the whole run. To keep an image in the run but out of the solve, use
+  `exclude` ([Leaving an image out](@ref cli_register_exclude)).
 - **Every group of images anchored.** Images connected through shared stars form a group. With a catalog as the
-  reference, each group needs stars matched to it. With `mean` or `image`, all the images must form one group. A group
+  reference, each group needs stars matched to it. With `mean` or `image` (planned), all the images must form one group. A group
   with no anchor is an error naming its images.
 
 A solve that is singular, for too few stars or reference matches, is also an error. So is an `exclude` that names an
 image not in the run, or that leaves no image in the solve; an excluded image is anchored by the stars it shares with
 the others, or by the reference.
 
-**Long time spans.** Each star has one position in the solve. Exposures more than 30 days apart give a warning stating
-the span, and the solve goes on. Stars matched to Gaia are corrected for their motion (above); any other star that
-moved is clipped or absorbed by the fitted floors. If unmatched foreground stars share a mean motion, it can remain as
-an offset between epochs.
+With few reference stars the solve still runs, with two changes: the order of the part every image shares is capped
+at what the reference stars can fix, with a warning, and with fewer than 10 matched the reference's error terms are
+held and its stars are never clipped ([details](@ref register_few)).
 
-**Epochs.** The images are grouped into epochs by time: sorted by their middle times ([Epochs](@ref cli_images_epoch)), a new epoch starts wherever two
-consecutive exposures are more than 30 days apart. The 30 days are fixed, as in the warning above. With `epoch_check`
+### [Stars' motions](@id cli_register_motions)
+
+With `fit_proper_motions` (run-wide, `true` by default, [Configuration](@ref cli)) and images in two or more
+[epochs](@ref cli_register_epochs), `register` fits each star's motion along with its position. A detection's position
+in an image is then the star's position plus its motion multiplied by the time from the reference's epoch to the image's
+epoch. This keeps the stars' motions between the epochs from being absorbed into the later epochs'
+maps, and it gives every star a proper motion: `pmra`, `pmdec` and their errors in `stars.parquet`, the motion from the
+star's own data alone (`pmra_data`, `pmdec_data`), and the populations of motions the solve found
+(`populations.parquet`). The typical use case for this is when the target population has detectable proper motion
+(e.g., Galactic globular clusters) and the observations being analyzed are far enough apart that neglecting the proper
+motions of the images' stars would result in a biased astrometric solution (note that the proper motion of stars detected
+in the reference are always used, when available).
+
+A Gaia star's position and proper motion count as one more measurement of the star. Every star's motion has a prior
+from the populations of motions in the field: in a cluster's field, typically a narrow cluster population and a broad
+field population, plus an outlier component for a few outliers. Each star's motion is then a posterior estimate: the
+likelihood from its detections (and its Gaia measurement, if it has one) times that prior. A star whose data measure its
+motion well is barely moved by the prior, while a star whose data say little (seen in one epoch, or too faint) gets the
+populations' motion, so the solve is no worse than with every star fixed. The motion every star
+shares is tied to Gaia's proper motions. How the populations are fitted and the prior is built:
+[Stars' motions in the solve](@ref register_motions_model).
+
+With `fit_proper_motions = false`, or with one epoch, each star has one position. Stars matched to Gaia are moved by
+their Gaia proper motion to the reference's time; any other stellar motions are clipped or absorbed by the fitted floors, and a motion that unmatched
+stars share, a cluster's, remains as an offset between the epochs, which the epoch check shows. Exposures more than
+`epoch_gap` days apart then give a warning stating the span.
+
+[**Epochs.**](@id cli_register_epochs) The images are grouped into epochs by time: sorted by their middle times ([Epochs](@ref cli_images_epoch)), a new epoch starts wherever two
+consecutive exposures are more than `epoch_gap` days apart (30 by default; a year suits fields whose stars move a few
+mas a year, where visits weeks apart measure no motion). Epochs decide whether stars' motions are fitted (two or more)
+and how the epoch check groups the images; the motions themselves use each image's own time. With `epoch_check`
 and two or more epochs, each epoch is solved alone and compared with the solve over all of them (`epoch_x`, `epoch_y`
 in `images.parquet`): a large difference says that stars that moved, or sources whose centroids differ between the
 epochs, pulled the solution. An epoch whose solve alone is singular gets `NaN`, and the record says why.
@@ -119,40 +96,85 @@ epochs, pulled the solution. An epoch whose solve alone is singular gets `NaN`, 
 
 This stage reads the run-wide settings ([Configuration](@ref cli)): the images and their loader (`[images]`) and
 the astrometric reference and fit options ([`[astrometry]`](@ref cli_astrometry)). Its own
-settings are the `[register]` table:
+settings are the `[register]` table, here with every key at its default and the optional ones commented out:
 
 ```toml
-[register]
-common_max_order = 1
+[register]                 # optional: every key has a default, and the table can be left out
+# common_max_order = 5     # default: this stage's max_order (5 in register, unless [astrometry] or [register.astrometry] sets it)
+crossmatch_rad = 0.1       # arcsec
+epoch_gap = 30.0           # days
+max_solves = 8
+exclude = []               # or the path of a file with one image name per line
+band_check = true
+epoch_check = true
+full_memberships = false
 
-[register.astrometry]           # this stage's overrides of [astrometry]
-snr_min = 20.0
+# optional: this stage's overrides of [astrometry] (meanings there), shown at register's defaults; a key
+# set in [astrometry] applies here too unless overridden
+[register.astrometry]
+# snr_min = 50.0
+# mag_min = {F160W = 16.5}       # default: none, no star cut for brightness
+# isolation_px = 2.0
+# isolation_flux = 0.1
+# order = "auto"
+# max_order = 5                  # 3 in photometry image
+# reference_match_rad = 0.1      # arcsec
+# coarse_rad = 2.0               # arcsec
+# clip = 3.0
+# clip_tol = 0.01
+# reference_scale = true
+# reference_floor = true
+# detection_floor = true
 ```
 
 | Key or table | Default | Meaning |
 |:--|:--|:--|
-| `common_max_order` | `max_order` | the highest order tried for the part common to all images; not used with `mean` or `image` |
+| `common_max_order` | `max_order` (5 in `register` unless set) | the highest order tried for the part common to all images; not used with `mean` or `image` |
 | `crossmatch_rad` | `0.1` | arcsec: detections in different images closer than this are the same star |
+| `epoch_gap` | `30.0` | days: consecutive exposures farther apart than this are in different [epochs](@ref cli_register_epochs) |
+| `full_memberships` | `false` | also write `memberships.parquet`, every star's probability of belonging to each population |
 | `max_solves` | `8` | the most solves of each fit; a warning if one is not settled by then |
-| `exclude` | none | images left out of the solve, fitted afterwards on their own (above): an array of names, `["image_a", "image_b"]`, or the path of a text file with one name per line |
+| `exclude` | none | images left out of the solve, fitted afterwards on their own (below): an array of names, `["image_a", "image_b"]`, or the path of a text file with one name per line |
 | `band_check` | `true` | also solve each band alone, and report its difference from the all-band solve |
 | `epoch_check` | `true` | with two or more epochs, also solve each epoch alone, and report its difference from the all-epoch solve |
-| `[register.astrometry]` | | overrides single keys of `[astrometry]` |
+| `[register.astrometry]` | `[astrometry]`'s, `max_order` 5 | overrides single keys of [`[astrometry]`](@ref cli_astrometry) for this stage (all but `reference`) |
 
-## Outputs
+[**Leaving an image out.**](@id cli_register_exclude) Use `exclude` to keep an image whose astrometry looks wrong (from `images.parquet`, say)
+out of the solve without removing it from the run. An excluded image's detections constrain no other image; after the
+solve, it is fitted alone, by the same rules, against its stars' positions from the solve and the reference, with every
+other image held fixed. So it still gets a registered map and stays in the later stages, but cannot pull the others'
+maps. In an exclude file, blank lines are ignored and `#` starts a comment, which is where to note why an image is
+excluded. Each image's error floor already lowers the weight of a noisy image, and its own increment absorbs a smooth
+error of its own, so `exclude` is for what those miss.
+
+**The common order.** `common_max_order` caps the order of the part of the correction every image shares, which is
+mostly a shared error in the detector's distortion model. The reference fixes that part, and its order is chosen by how
+well held-out reference stars are predicted ([the common part](@ref register_common)). Lower it when the reference has
+few stars across the field.
+
+**Planned references.** With a `mean` or `image` reference the solve has no reference term, and there is no common part to
+choose, so `common_max_order` is not used. `mean` makes the increments average to zero over the images at every order.
+`image` holds the named image's increment at zero, and writes its map as a zero polynomial, so every image has a map.
+Every map is made here, so this stage must run.
+
+
+## [Outputs](@id cli_register_outputs)
 
 `<run_dir>/register/`:
 
 | File | Content |
 |:--|:--|
 | `astrometry/<image>.toml` | the image's final map (below) |
+| `stars.parquet` | every star of the solve: its position and, with motions, its motion (below) |
+| `populations.parquet` | with motions, each group's populations of motions (below) |
+| `memberships.parquet` | with motions and `full_memberships`, every star's probability of belonging to each of its group's populations: `star`, `population`, `probability` |
 | `images.parquet` | per image: the fit's statistics and checks (below) |
 | `matches.parquet` | every detection in the solve (below) |
-| `record.toml` | as every stage's (the [rules](@ref cli)), plus the resolved `exclude` list (and the file it came from, if any), the orders chosen and their held-out losses, the reference's fitted scale and floor, the plane, the time the reference is propagated to, each epoch's time range and number of images, and the number of solves |
+| `record.toml` | as every stage's (the [rules](@ref cli)), plus the resolved `exclude` list (and the file it came from, if any), the orders chosen and their held-out losses, the reference's fitted scale and floor, the plane, the time the reference is propagated to, each epoch's time range and number of images, with motions each group's number of populations and the criterion of each number tried, and the number of solves |
 
 **Photometric offsets.** `images.parquet` always reports each image's offset from its band (`dmag`), as a check on the
-images: a large one flags an image worth looking at. They are not applied by default. With
-`[plan].apply_flux_scales = true` (off by default), the plan gives each image the flux scale ``10^{-0.4\,\mathrm{dmag}}``; an image whose `dmag` is
+images: a large one flags an image worth looking at. With
+`[plan].apply_flux_scales = true` (the default), the plan gives each image the flux scale ``10^{-0.4\,\mathrm{dmag}}``; an image whose `dmag` is
 `NaN` gets 1, with a warning.
 
 ### `astrometry/<image>.toml`
@@ -173,7 +195,7 @@ One row per image. Offsets are in image pixels, statistics in mpx, and each pair
 |:--|:--|:--|
 | `image`, `band` | | the image's name and band |
 | `n_det`, `n_ref` | | its detections kept in the solve, and those with a reference match |
-| `floor` | mpx | the image's fitted error floor |
+| `floor` | mpx | the image's fitted error floor, added in quadrature to each of its detections' quoted errors on both axes (`sigma_total` in `matches.parquet`) |
 | `rms_int_x`, `rms_int_y` | mpx | rms of its detections against the star's other detections |
 | `rms_ref_x`, `rms_ref_y` | mpx | rms of its detections against the reference |
 | `inc_x`, `inc_y`, `inc_err_x`, `inc_err_y` | px | ``\Delta_e`` at the detector's center, and its error |
@@ -202,4 +224,68 @@ columns carry no band suffix.
 | `x`, `y` | px | the detection's position in `pixel_origin` |
 | `mag`, `snr` | `mag_system`, | its magnitude and `flux / flux_err` |
 | `dx_int`, `dy_int` | px | this detection minus the mean of the star's other detections |
-| `sigma` | px | its quoted position error, the root-mean-square of the two axes |
+| `sigma` | px | its quoted position error (the catalog's), the root-mean-square of the two axes |
+| `sigma_total` | px | `sigma` with its image's `floor` added in quadrature: the error the solve gives the detection |
+
+### `stars.parquet`
+
+One row per star of the solve. Positions and motions are on the sky, at the reference's time (in the record), as seen
+from the solar system's barycenter.
+
+| Column | Unit | Meaning |
+|:--|:--|:--|
+| `star` | | the star's number, as in `matches.parquet` |
+| `ref_id` | | its identifier in the reference (Gaia's `source_id`), 0 without a match |
+| `ra`, `dec` | deg | its position |
+| `ra_err`, `dec_err` | mas | the position's errors (``\alpha^*``, as Gaia's `ra_error`), with the maps taken as exact |
+| `ra_err_frame`, `dec_err_frame` | mas | what the maps' uncertainty adds ([below](@ref cli_register_star_errors)) |
+| `pmra`, `pmdec` | mas/yr | its motion (``\mu_{\alpha^*}``, ``\mu_\delta``); `NaN` without motions |
+| `pmra_err`, `pmdec_err`, `pm_corr` | mas/yr, mas/yr, | the motion's errors and their correlation, with the maps and the populations' means taken as exact |
+| `pmra_err_frame`, `pmdec_err_frame` | mas/yr | what the maps' and the populations' means' uncertainty adds ([below](@ref cli_register_star_errors)) |
+| `pmra_data`, `pmdec_data` | mas/yr | its motion from its own detections and reference match alone, without the prior; `NaN` where they do not measure it (one epoch and no match) |
+| `pmra_data_err`, `pmdec_data_err`, `pm_data_corr` | mas/yr, mas/yr, | their errors and correlation |
+| `pm_prior` | | the share of the motion's information that comes from the prior: 1 for a star whose detections and reference say nothing of its motion (it has the populations' motion), near 0 for one they measure |
+| `population` | | its most likely population in `populations.parquet` (0 the outlier component); -1 without motions or without a solved position |
+| `p_population` | | the probability that it belongs to that population; a star whose motion is not measured has the shares |
+| `n_det`, `n_epochs` | | its detections kept in the solve, and the epochs they are in |
+| `group` | | its group of images, numbered from 1 |
+
+[**Errors.**](@id cli_register_star_errors) A star's errors come in two parts.
+
+- *Its own* (`ra_err`, `pmra_err`, ...): from its detections, its reference match and its prior, with the maps and the
+  populations' means taken as exact. The maps' own errors stay apart, in `astrometry/<image>.toml`, as the per-image
+  catalogs' do. These are the errors a later fit with the same maps needs, and the ones that tell stars apart (the
+  scatter of a cluster's motions, say).
+- *The frame's* (`_frame`): what the uncertainty of the maps and the populations' means adds, from the solve's
+  covariance of them ([how](@ref register_errors_model)). It is nearly the same for neighboring stars, so it does not
+  average down over a set of stars.
+
+Both parts hold only under the solve's model. Detections' errors are the catalogs' with each image's fitted floor
+added in quadrature, independent between detections. The reference's are as Gaia states them, scaled by the
+fitted `reference_scale` (with `reference_floor` on positions), independent between stars. And each map is a
+polynomial of its order, with any distortion beyond it left to the floors. Errors outside that model are in neither
+part, chiefly the reference catalog's own systematic errors, which are correlated across a field. They are why the
+frame part can be smaller than a reference's known limits: with hundreds of reference stars it averages their
+independent errors down, which a correlated error does not. For Gaia EDR3 (and DR3, whose astrometry is the same)
+[Vasiliev2021](@citet) find that the proper motions of a field the size of a globular cluster share a systematic
+error of about 0.025 mas/yr.
+
+For a star's error against an outside frame (another catalog, or a model of the Galaxy), add the parts in quadrature
+with the reference's systematic error ``\sigma_\mathrm{sys}`` for a field of this size:
+``\sigma^2 = \sigma_\mathrm{err}^2 + \sigma_\mathrm{frame}^2 + \sigma_\mathrm{sys}^2``. For the mean motion of
+``N`` stars of the field, only the first part averages down by ``\sqrt{N}``; the other two stay as they are.
+
+### `populations.parquet`
+
+One row per population of motions per group, on the sky at the plane's center, populations numbered by share (1 the
+largest) and the outlier component last.
+
+| Column | Unit | Meaning |
+|:--|:--|:--|
+| `group` | | the group of images, as in `stars.parquet` |
+| `population` | | its number, 0 for the outlier component |
+| `share` | | its share of the group's stars |
+| `pmra`, `pmdec` | mas/yr | its mean motion |
+| `pmra_sd`, `pmdec_sd`, `pm_corr` | mas/yr, mas/yr, | its spread (the stars' motions, their errors removed) and its correlation |
+| `stars` | | the stars it holds: the sum of their probabilities of belonging to it |
+| `outlier` | | true for the outlier component, whose mean and spread are fixed |

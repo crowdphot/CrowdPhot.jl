@@ -51,7 +51,9 @@ pixels it falls on, by up to 4.1% across WFC3/IR. The loader multiplies the data
 map (from the reference set), after which STScI's zeropoints apply, as STScI's
 [Pixel Area Maps](https://www.stsci.edu/hst/instrumentation/wfc3/data-analysis/pixel-area-maps) page describes (the
 map's normalization is in [Kalirai2010](@citet)). Fluxes are in nJy, by the exposure's own `PHOTFNU`,
-which calwf3 computes for the exposure's date (WFC3/IR's sensitivity has declined by 1 to 2% since 2009). AB and ST magnitudes come from `PHOTFNU` and `PHOTFLAM` (ST's zeropoint is
+which calwf3 computes for the exposure's date: WFC3/IR's sensitivity has declined by 1 to 2% since 2009, depending on
+wavelength [Marinelli2024](@cite), and calwf3 3.7.2 and later apply the time-dependent inverse sensitivities of
+[Calamida2024](@citet). AB and ST magnitudes come from `PHOTFNU` and `PHOTFLAM` (ST's zeropoint is
 ``1.4 - 2.5 \log_{10}(\mathrm{PHOTFLAM} / \mathrm{PHOTFNU})``);
 Vega magnitudes take the band's AB-Vega offset from STScI's published zeropoints (ABMAG - VEGAMAG), which the catalog
 names (`zeropoint_source`). The time dependence scales each filter's throughput by one factor, so the offset does not

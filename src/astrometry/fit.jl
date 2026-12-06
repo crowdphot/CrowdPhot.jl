@@ -163,7 +163,8 @@ function reml(X, d, Cg, Cr, idx, a, v; scale, floor, κ, steps = 30)
         end
         return (; W, f, r, obj = obj + logdet(f.F))
     end
-    θ = [a, v]; st = state(θ); st === nothing && return (; a = 1.0, v = 0.0, status = :degenerate)
+    θ = [a, v]; st0 = state(θ); st0 === nothing && return (; a = 1.0, v = 0.0, status = :degenerate)
+    st = st0                                             # (θ is updated in place and st keeps st0's type: neither is boxed)
     for step in 1:steps
         (; W, f, r) = st; Hi = inv(f.F)
         A = [gram(X, [W[j] * Dk(k, j) * W[j] for j in eachindex(d)], idx) for k in free]
@@ -187,11 +188,11 @@ function reml(X, d, Cg, Cr, idx, a, v; scale, floor, κ, steps = 30)
                 θt[k] = max(old[k] + t * δ[ki], lo[k])
             end
             nt = state(θt)
-            nt !== nothing && nt.obj <= st.obj + 1e-12 * abs(st.obj) && (θ = θt; new = nt; break)
+            nt !== nothing && nt.obj <= st.obj + 1e-12 * abs(st.obj) && (copyto!(θ, θt); new = nt; break)
             t /= 2
         end
         new === nothing && return (; a = θ[1], v = θ[2], status = :fitted)   # no decrease along the step: at the optimum to rounding
-        st = new
+        st = new::typeof(st0)
         all(abs(θ[k] - old[k]) <= 1e-4 * abs(old[k]) + 1e-10 for k in free) && return (; a = θ[1], v = θ[2], status = :fitted)
     end
     return (; a = 1.0, v = 0.0, status = :not_converged)

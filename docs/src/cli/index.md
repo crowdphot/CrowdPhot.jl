@@ -171,6 +171,7 @@ name (`list`), a key of the table that section describes.
 | `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `loader`, how each image's loader is chosen (`"auto"`, the default: by the file's content; or a loader's name for every image) ([Images](@ref cli_images)) |
 | `[images.<loader>]` | each loader's options, for the images it reads ([Loaders](@ref cli_loaders)) |
 | `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
+| `fit_proper_motions` | `true` (the default) or `false`: where the images span two or more epochs, fit each star's motion, in `register` ([Stars' motions](@ref cli_register_motions)) and, planned, `photometry joint`; `false` keeps every star fixed |
 | `[loop]`, `[fit]`, `[detection]` | the fitting options every fitting stage starts from |
 
 The images and their loader are run-wide because every stage that reads pixels (`photometry image`, `photometry

@@ -1488,6 +1488,12 @@ end
     @test Set(mt.image) == Set(names) && count(>(0), unique(mt.ref_id)) > 15
     rec = TOML.parsefile(joinpath(out, "record.toml"))
     @test rec["options"]["astrometry"]["max_order"] == 5 && rec["options"]["register"]["exclude"] == String[]
+    @test rec["options"]["register"]["fit_proper_motions"] == true && rec["options"]["register"]["epoch_gap"] == 30.0 && rec["register"]["proper_motions"] == false
+    stars, smeta = read_catalog(joinpath(out, "stars.parquet"))
+    @test length(stars.star) == rec["register"]["stars"] && all(isnan, stars.pmra) && smeta["proper_motions"] == "false"
+    # one epoch: no motions, so no populations (nor memberships)
+    @test !isfile(joinpath(out, "populations.parquet")) && !isfile(joinpath(out, "memberships.parquet")) && rec["options"]["register"]["full_memberships"] == false
+    @test all(isnan, stars.pmra_data) && all(==(-1), stars.population) && all(>=(0), filter(isfinite, stars.ra_err_frame))
     @test haskey(rec["inputs"], "photometry image $(names[1])") && haskey(rec["inputs"], "reference gaia_dr3") && haskey(rec["inputs"], "image $(names[1])")
     @test rec["register"]["stars"] > 60 && rec["register"]["orders"][names[1]] >= 0
     # finished: skipped; a changed photometry image output makes it stale

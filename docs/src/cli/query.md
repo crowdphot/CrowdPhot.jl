@@ -4,8 +4,8 @@
 crowdphot query <config.toml>
 ```
 
-Fetches the reference catalog for the run's area from a TAP service and writes it as a Parquet file, the format every
-CrowdPhot catalog uses. The catalog queried is determined by the name of the configuration's reference table,
+Fetches the reference catalog for the run's area from a TAP service and writes it as a Parquet file (CrowdPhot's
+standard catalog format). The catalog queried is determined by the name of the configuration's reference table,
 `[astrometry.reference.<reference_name>]`, with [`[astrometry.reference.gaia_dr3]`](@ref cli_reference_gaia) the
 only supported external catalog at present, indicating the query will search MAST's copy of Gaia DR3.
 `photometry image` and `register` use the catalog saved by the `query` step for their astrometric registrations.
