@@ -104,9 +104,17 @@ function _select_group(units::Vector{Unit}, value::AbstractString, flag::Symbol,
     return sel
 end
 
-# Task `i` of `n`: the units i, i + n, ..., or for a grouped stage the units of groups (jobs) numbered i, i + n, ..., so
-# that a job without units (a cell no image reaches) doesn't shift the others between tasks.
-_task_units(units::Vector{Unit}, i::Int, n::Int, grouped::Bool) = grouped ? filter(u -> mod(u.index - i, n) == 0, units) : units[i:n:end]
+# Task `i` of `n`: the units numbered in the i-th of n consecutive blocks of 1:N, (i - 1)N/n + 1 to iN/n (rounded down),
+# so that a task's units follow each other in the stage's order (a joint job's next cell shares most of its images).  A
+# unit's number is its `index` (an image's place in the list, a job's number), or its position without one.  By number, so
+# that a group without units (a job with no tiles) doesn't shift the others between tasks.  `N` is the number of groups
+# (a grouped stage's), by default the largest unit number.
+function _task_units(units::Vector{Unit}, i::Int, n::Int, N::Union{Nothing, Int} = nothing)
+    num = [u.index > 0 ? u.index : j for (j, u) in enumerate(units)]
+    N = something(N, maximum(num; init = 0))
+    lo, hi = fld((i - 1) * N, n) + 1, fld(i * N, n)
+    return units[lo .<= num .<= hi]
+end
 
 # A unit flag the stage doesn't take is a mistake in the command line: a usage error, reported before the
 # configuration is read (`main` checks it first too).
@@ -179,7 +187,7 @@ function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :de
         flag, value = unit
         if flag === :task
             i, n = _task(value)
-            units = _task_units(units, i, n, stage.grouped)
+            units = _task_units(units, i, n, stage.grouped ? stage.groups(ctx) : nothing)
             @info "$(stage.name): task $i of $n, $(length(units)) of its units"
         else
             units = stage.grouped ? _select_group(units, value, flag, stage.groups(ctx)) : [_select(units, value, flag)]

@@ -119,11 +119,11 @@ else). The index counts the whole list, so `--image 7` is the list's seventh ima
 images out. To run without any network access (on compute nodes, after downloading a run's references), set the
 environment variable `CROWDPHOT_OFFLINE=1` ([Working offline](@ref reference_data_offline)).
 
-`--task i/n` makes the process task `i` of `n` tasks that divide a stage between them, with `i` from 1 to `n`. In
-`photometry image`, `photometry joint`, and `merge`, whose units are independent images, jobs, and cells, task `i`
-takes the units `i`, `i + n`, `i + 2n` and so on, in the order of the run's image list, of `run_jobs.toml`, or of the
-cells. Taking every `n`th unit, rather than a block
-of them, spreads costly neighbors (the images of a crowded detector, say) over the tasks. A task skips its finished
+`--task i/n` makes the process task `i` of `n` tasks that divide a stage between them, with `i` from 1 to `n`. Of the
+stage's `N` units (the images of `photometry image`, the jobs of `photometry joint`, the cells of `merge`), task `i`
+takes a block of consecutive ones, `(i - 1)N/n + 1` to `iN/n` (rounded down), in the order of the run's image list, of
+`run_jobs.toml`, or of the cells. A block keeps neighbors together: in `photometry joint`, a task's next job is a
+neighboring cell whose images are mostly loaded already. A task skips its finished
 units and claims each one it works on (below), so it can be run again after a failure, and alongside other processes
 running the same stage. `--task` serves job arrays, whose `n` tasks then divide the stage without contending for the
 same units. `--image`, `--job`, `--cell` and `--task` are exclusive.

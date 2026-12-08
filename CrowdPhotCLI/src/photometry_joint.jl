@@ -1,6 +1,6 @@
 # The `photometry joint` stage (docs/src/cli/photometry_joint.md): the plan's tiles, each fitted jointly on the images
 # it reaches (CrowdPhot.Joint's `read_job` and `fit_tile`), job by job.  Its units are tiles, grouped by their job (a cell
-# of the plan): `--job j` runs a job's tiles, `--task i/n` those of the jobs i, i + n, ...  A tile's output is named by its
+# of the plan): `--job j` runs a job's tiles, `--task i/n` those of the i-th block of consecutive jobs.  A tile's output is named by its
 # identity hash, which covers everything its fit depends on, so it has no options or inputs of its own to go stale: the
 # plan does, and the stage stops while the plan is stale.
 
@@ -165,23 +165,34 @@ function joint_image(ctx, entry, cal)
 end
 
 # The job of the unit `w` (`joint_units`' `where`), with its images loaded: kept for the job's tiles, which run one after
-# another, and replaced when a tile of another job comes.  Its tiles' memory estimates are compared with the device's.
+# another, until a tile of another job comes.  The loaded images are kept by name with their calibration's hash (the
+# plan's table of it), and a new job keeps those it uses with the same calibration: the others are dropped and collected
+# before its missing ones are loaded, so the process holds one job's images at most, however many jobs it runs.
+# Consecutive jobs are neighboring cells (run_jobs.toml's order, and --task's blocks), which share most of their images.
+# Its tiles' memory estimates are compared with the device's.
 function joint_job!(ctx, w)
     c = ctx.settings.cache
     key = (w.region, w.region_job)
     get(c, :job_key, nothing) == key && return c[:job]
-    delete!(c, :job); delete!(c, :job_key); GC.gc()       # the last job's images, before this one's are loaded
+    delete!(c, :job); delete!(c, :job_key)
     J = CrowdPhot.Joint.read_job(joinpath(ctx.run_dir, "plan", w.region), w.region_job)
     @info "photometry joint: job $(w.job), cell $(w.cell): $(length(J.tiles)) tile$(length(J.tiles) == 1 ? "" : "s"), $(length(J.images)) images"
-    t_load = @elapsed begin
-        images = Dict{String, CrowdPhot.Joint.JointImage}(); facts = Dict{String, Any}()
-        for im in values(J.images)
-            entry = get(ctx.settings.images, im.name, nothing)
-            entry === nothing && cli_error("image $(im.name) is in the plan and not in [images].list: run plan again")
-            images[im.name], facts[im.name] = joint_image(ctx, entry, im.meta)
-        end
+    loaded = get!(() -> Dict{String, Any}(), c, :loaded)   # name => (; cal, image, facts)
+    want = Dict(im.name => toml_hash(im.meta) for im in values(J.images))
+    drop = [n for (n, x) in loaded if get(want, n, nothing) != x.cal]
+    foreach(n -> delete!(loaded, n), drop)
+    isempty(drop) || GC.gc()                                 # their memory back before this job's images are loaded
+    kept = length(loaded)
+    t_load = @elapsed for im in values(J.images)
+        haskey(loaded, im.name) && continue
+        entry = get(ctx.settings.images, im.name, nothing)
+        entry === nothing && cli_error("image $(im.name) is in the plan and not in [images].list: run plan again")
+        ji, f = joint_image(ctx, entry, im.meta)
+        loaded[im.name] = (; cal = want[im.name], image = ji, facts = f)
     end
-    @info "  loaded its images in $(round(t_load; digits = 1)) s"
+    images = Dict{String, CrowdPhot.Joint.JointImage}(n => x.image for (n, x) in loaded)
+    facts = Dict{String, Any}(n => x.facts for (n, x) in loaded)
+    @info "  $(kept) images kept from the last job, $(length(loaded) - kept) loaded in $(round(t_load; digits = 1)) s"
     dev = device!(ctx)
     kind = dev.kind === :cpu ? "cpu" : "gpu"
     q = findfirst(==(kind), c[:kinds])
@@ -197,9 +208,6 @@ function joint_job!(ctx, w)
     return c[:job]
 end
 
-_mag(f, zp) = f > 0 ? zp - 2.5 * log10(f) : NaN
-_mag_err(f, e) = f > 0 ? 2.5 / log(10) * e / f : NaN
-
 # The tile's catalog as written: fit_tile's columns, with each band's magnitudes after its fluxes, and their units.
 function joint_catalog(cat, bands, facts)
     cols = Pair{String, AbstractVector}[]
@@ -212,7 +220,7 @@ function joint_catalog(cat, bands, facts)
         b = Symbol(m[1]); b in bands || continue
         f = getproperty(cat, Symbol(:flux_, b)); e = getproperty(cat, c)
         zp = facts[b].zeropoint
-        push!(cols, "mag_$b" => _mag.(f, zp), "mag_err_$b" => _mag_err.(f, e))
+        push!(cols, "mag_$b" => _mags(f, zp), "mag_err_$b" => CrowdPhot.abmag_err.(f, e))
         units["flux_$b"] = units["flux_err_$b"] = facts[b].flux_unit
         units["mag_$b"] = units["mag_err_$b"] = "mag"
     end

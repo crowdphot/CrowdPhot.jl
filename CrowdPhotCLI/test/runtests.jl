@@ -458,13 +458,13 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
     dir, file = scratch_run(BASE * "[placeholder]\nvalue = 2\n"; images = names)
     runp(args...) = capture(() -> CrowdPhotCLI.main(["placeholder", "image", file, args...]))
     done() = sort!([n for n in readdir(joinpath(dir, "run", "placeholder")) if finished_record(joinpath(dir, "run", "placeholder", n)) !== nothing])
-    # task i of n takes the units i, i + n, ...: every nth from the ith
+    # task i of n takes the i-th block of consecutive units: of 5, task 1 of 2 the first two, task 2 the other three
     code, text = runp("--task", "2/2")
-    @test code == 0 && done() == ["r02_cal", "r04_cal"] && occursin("task 2 of 2, 2 of its units", text)
+    @test code == 0 && done() == ["r03_cal", "r04_cal", "r05_cal"] && occursin("task 2 of 2, 3 of its units", text)
     code, text = runp("--task=1/2")
     @test code == 0 && done() == ["r01_cal", "r02_cal", "r03_cal", "r04_cal", "r05_cal"]
     code, text = runp("--task", "1/2")
-    @test code == 0 && occursin("0 finished, 3 already finished", text) && occursin("3 already finished, skipped: r01_cal, r03_cal, r05_cal", text)
+    @test code == 0 && occursin("0 finished, 2 already finished", text) && occursin("2 already finished, skipped: r01_cal, r02_cal", text)
     # a unit found finished when this process reaches it (another process finished it meanwhile): skipped, and said so
     cfg = load_config(file); stage = CrowdPhotCLI.STAGES["placeholder image"]
     settings, options = stage.settings(cfg)
@@ -474,8 +474,8 @@ register_stage!(Stage(name = "placeholder image", table = "placeholder", unit = 
     @test r === :skipped && occursin("placeholder image r01_cal: finished meanwhile by another process, skipped", text)
     # many units: the first five by name, and how many more
     @test CrowdPhotCLI._names([Unit("u$k", "") for k in 1:12]) == "u1, u2, u3, u4, u5, and 7 more"
-    # a task beyond the units has none
-    code, text = runp("--task", "7/7")
+    # with more tasks than units, some have none
+    code, text = runp("--task", "1/7")
     @test code == 0 && occursin("0 of its units", text)
     for (bad, why) in (("3/2", "i must be from 1 to n"), ("0/2", "i must be from 1 to n"), ("2", "takes i/n"), ("a/b", "takes i/n"))
         code, text = runp("--task", bad)
@@ -1739,7 +1739,8 @@ end
             code, text = capture(() -> run_stage(joint, cfg(); flags...))
             @test code == 0 && occursin("already finished", text)
         end
-        code, text = capture(() -> run_stage(joint, cfg(); unit = (:task, "2/2")))
+        # tasks take blocks of consecutive jobs: with one job and two tasks, the first's block is empty
+        code, text = capture(() -> run_stage(joint, cfg(); unit = (:task, "1/2")))
         @test code == 0 && occursin("0 of its units", text)
         @test_throws "--job 2: no job 2 in this run (they are numbered 1 to 1)" run_stage(joint, cfg(); unit = (:job, "2"))
         @test_throws "--job takes the job's number" run_stage(joint, cfg(); unit = (:job, "first"))
@@ -1756,11 +1757,30 @@ end
         us = [Unit("c tile 1", "/x/a", 1), Unit("c tile 2", "/x/b", 1), Unit("e tile 1", "/x/c", 3)]
         @test isempty(CrowdPhotCLI._select_group(us, "2", :job, 3)) && length(CrowdPhotCLI._select_group(us, "1", :job, 3)) == 2
         @test_throws "--job 4: no job 4 in this run (they are numbered 1 to 3)" CrowdPhotCLI._select_group(us, "4", :job, 3)
-        @test [u.index for u in CrowdPhotCLI._task_units(us, 2, 2, true)] == [] && [u.index for u in CrowdPhotCLI._task_units(us, 1, 2, true)] == [1, 1, 3]
+        # blocks of consecutive jobs: of 3, task 1 of 2 takes job 1 (its two tiles), task 2 jobs 2 and 3
+        @test [u.index for u in CrowdPhotCLI._task_units(us, 1, 2, 3)] == [1, 1] && [u.index for u in CrowdPhotCLI._task_units(us, 2, 2, 3)] == [3]
+        # units without a number go by their position
+        @test [u.name for u in CrowdPhotCLI._task_units([Unit("a", "/a"), Unit("b", "/b"), Unit("c", "/c")], 2, 2, 3)] == ["b", "c"]
         # so does an image removed from the list since the plan
         write(joinpath(dir, "images.txt"), join(names[1:1] .* ".asdf", "\n") * "\n")
         @test_throws r"the plan is stale.*input image r02_wfi02_f146_cal: changed"s run_stage(joint, cfg())
         write(joinpath(dir, "images.txt"), join(names .* ".asdf", "\n") * "\n")
+        # images straddling a cell corner: each job reads both, and the next job keeps them rather than loading them again
+        cdir = mktempdir()
+        r, i, j = CrowdPhot.Roman.skycell_at(268.5, -28.6)
+        k = round(Int, 264 / 0.108); fr = CrowdPhot.Roman.skycell_frame(r, k); core = CrowdPhot.Roman.skycell_core(r, k, i, j)
+        corner = CrowdPhot.Joint.grid_to_world(fr, first(core[1]) - 0.5, first(core[2]) - 0.5)
+        for e in 1:2
+            synthetic_roman(cdir; name = names[e], seed = e, crval = (corner[1] + 2e-4 * (e - 1), corner[2]))
+        end
+        write(joinpath(cdir, "images.txt"), join(names .* ".asdf", "\n") * "\n")
+        write(joinpath(cdir, "run.toml"), replace(toml, "products = [\"nu\", \"coadd_data\", \"coadd_nimg\"]\ncolumns = [\"flux_forced\"]\n" => ""))
+        code, text = capture(() -> run_stage(plan, load_config(joinpath(cdir, "run.toml"))))
+        @test code == 0 || (println(text); false)
+        njobs = length(TOML.parsefile(joinpath(cdir, "run", "plan", "run_jobs.toml"))["jobs"])
+        code, text = capture(() -> run_stage(joint, load_config(joinpath(cdir, "run.toml"))))
+        @test code == 0 || (println(text); false)
+        @test njobs == 4 && occursin("0 images kept from the last job, 2 loaded", text) && count("2 images kept from the last job, 0 loaded", text) == 3
         # a per-image product is plan's error, before any work
         write(joinpath(dir, "bad.toml"), replace(toml, "products = [\"nu\"," => "products = [\"residual\", \"nu\","))
         @test_throws "[photometry.joint].products: \"residual\" is a per-image product" run_stage(plan, load_config(joinpath(dir, "bad.toml")); mode = :rerun)
