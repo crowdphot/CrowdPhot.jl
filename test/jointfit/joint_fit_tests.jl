@@ -501,6 +501,21 @@ end
     sc = JointScene(imgs, s.frame)
     tm = J.wing_template(J.JointDetection(sc, [im.psf for im in imgs], [im.origin for im in imgs], det), sc, ones(2))
     @test tm.W[tm.h + 1, tm.h + 1] ≈ 1
+    # an image smaller than the coarse grid's spacing (72 frame px here), between its points: a detector's corner in a
+    # large tile is still found
+    big = TanGrid(80.0, -69.0, 0.11, 1200, 1200)
+    small = [JointImage(zeros(40, 40), ones(40, 40), s.psfs[1], affine_sky(big, 0.0, [35.0, 35.0]); band = :A)]
+    sc = JointScene(small, big)
+    tm = J.wing_template(J.JointDetection(sc, [im.psf for im in small], [im.origin for im in small], det), sc, ones(1))
+    @test tm.W[tm.h + 1, tm.h + 1] ≈ 1
+    # rotated 45 degrees and centered at (5, 60) or (5, 70), mostly off the frame: its map's box, with the fitting margin,
+    # is not all image, and its part of the frame is a sliver
+    for t in ([5.0, 31.0], [5.0, 41.0])
+        small = [JointImage(zeros(40, 40), ones(40, 40), s.psfs[1], affine_sky(big, 45.0, t); band = :A)]
+        sc = JointScene(small, big)
+        tm = J.wing_template(J.JointDetection(sc, [im.psf for im in small], [im.origin for im in small], det), sc, ones(1))
+        @test tm.W[tm.h + 1, tm.h + 1] ≈ 1
+    end
     # a NaN template offset predicts nothing instead of gating the fainter peak
     W = fill(NaN, 5, 5); W[3, 3] = 1.0; W[3, 5] = 0.1
     two(y2, x2) = J.wing_gate((; y = [10.0, y2], x = [10.0, x2], ν = [100.0, 15.0]), (; W, h = 2, K = 1); rcore = 0.5)
