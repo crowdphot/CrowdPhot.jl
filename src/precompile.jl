@@ -94,6 +94,21 @@ end
 # Everything runs at Float32, the eltype Roman data actually uses.  Adding
 # Float64 would roughly double both the precompile cost and the cache size for a
 # path no Roman user takes.
+# TEMPORARY CI diagnostic (do not merge): what LoopVectorization sees vs. what the JIT targets
+# while generating the package image, to chase the intermittent LLVM "split the result" crash.
+if ccall(:jl_generating_output, Cint, ()) == 1
+    let VB = LV.VectorizationBase, hcf = Base.PkgId(Base.UUID("3e5b6fbb-0976-4d2c-9146-d79de83f2fb0"), "HostCPUFeatures")
+        H = Base.loaded_modules[hcf]
+        println(stderr, "LLVMDIAG cpu_target=", unsafe_string(Base.JLOptions().cpu_target), " Sys.CPU_NAME=", Sys.CPU_NAME,
+                " jit_has_fma32=", ccall(:jl_cpu_has_fma, Any, (Cint,), 32))
+        println(stderr, "LLVMDIAG HCF build_cpu_target=", H.build_cpu_target, " freeze=", H.freeze_cpu_target, " BASELINE_CPU_NAME=", H.BASELINE_CPU_NAME,
+                " cachepath=", get(Base.pkgorigins, hcf, nothing) === nothing ? "?" : Base.pkgorigins[hcf].cachepath)
+        println(stderr, "LLVMDIAG LV cpu_name=", VB.cpu_name(), " W32=", LV.pick_vector_width(Float32), " register_size=", VB.register_size(),
+                " avx=", VB.has_feature(Val(:x86_64_avx)), " avx2=", VB.has_feature(Val(:x86_64_avx2)), " fma=", VB.has_feature(Val(:x86_64_fma)),
+                " bmi2=", VB.has_feature(Val(:x86_64_bmi2)), " avx512f=", VB.has_feature(Val(:x86_64_avx512f)), " avx512ifma=", VB.has_feature(Val(:x86_64_avx512ifma)))
+    end
+end
+
 @setup_workload begin
     # A 4-node grid of 25x25 Gaussian renders.  The node model type is what the
     # simultaneous fitter specializes its render and stamp-fill paths on, and it
