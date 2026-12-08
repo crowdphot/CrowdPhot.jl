@@ -3,6 +3,8 @@
 #   crowdphot query config.toml               # query Gaia DR3 over the images' footprints
 #   crowdphot photometry image config.toml    # run each image individually
 #   crowdphot register config.toml            # align all the images on each other and on Gaia DR3
+#   crowdphot plan config.toml                # divide the skycells the images reach into tiles for the joint fit
+#   crowdphot photometry joint config.toml    # fit all the images together, tile by tile
 
 run_dir = "run"                 # every output goes under run/
 backend = ["gpu", "cpu"]        # run on a GPU when the machine has one, else the CPU
@@ -59,3 +61,6 @@ band_prior = true              # keep the refinement from absorbing shifts that 
 reserve_frac = 0.15             # hold out 15% of the PSF stars to check the refined ePSF on
 snr_min = 20.0                  # the PSF stars: S/N at least this...
 snr_max = inf                   # ...and at most this (a finite value leaves out the brightest, if they fit worse)
+
+[photometry.joint]
+products = ["coadd_data", "coadd_model", "coadd_residual"]   # each band's coadds of the data, the model, and the residual
