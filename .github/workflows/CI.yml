@@ -42,6 +42,13 @@ jobs:
         with:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
+      # The runner's CPU and Julia's view of it, for failures that depend on the hardware or the CPU target
+      - name: Runner CPU and Julia
+        run: |
+          lscpu | grep -E '^(Vendor ID|Model name)'
+          echo "vector extensions: $(grep -o -w -E 'avx2|avx512f|avx512bw|avx512vl|avx512fp16' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          echo "JULIA_CPU_TARGET: ${JULIA_CPU_TARGET:-(not set)}"
+          julia -e 'using InteractiveUtils; versioninfo(); println("Sys.CPU_NAME: ", Sys.CPU_NAME)'
       - uses: julia-actions/cache@v3
       # CRDS files the tests use, kept between runs.  An exact key hit is
       # never saved again: bump the version when a test needs new CRDS files (the new cache starts from the old one).
@@ -85,6 +92,13 @@ jobs:
       - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.version }}
+      # The runner's CPU and Julia's view of it, for failures that depend on the hardware or the CPU target
+      - name: Runner CPU and Julia
+        run: |
+          lscpu | grep -E '^(Vendor ID|Model name)'
+          echo "vector extensions: $(grep -o -w -E 'avx2|avx512f|avx512bw|avx512vl|avx512fp16' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          echo "JULIA_CPU_TARGET: ${JULIA_CPU_TARGET:-(not set)}"
+          julia -e 'using InteractiveUtils; versioninfo(); println("Sys.CPU_NAME: ", Sys.CPU_NAME)'
       - uses: julia-actions/cache@v3
       - uses: julia-actions/julia-buildpkg@v1
         with:
