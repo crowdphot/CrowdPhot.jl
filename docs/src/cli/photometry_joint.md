@@ -21,9 +21,10 @@ star is fitted at its mean position.
 
 A job is one cell of the plan with all its tiles ([Outputs](@ref cli_plan_outputs) of `plan`).
 
-1. **Find the job.** `run_jobs.toml` gives the job's region and its number there, and the region's plan folder gives
+1. **Find the job** by reading `run_jobs.toml`, which gives each job's region, and the region's plan folder gives
    its tiles (`plan/<region>/jobs.toml` and the shards it names).
-2. **Load the images** its tiles read, each once for the whole job. Each image is found by its name through
+2. **Load the images** the tiles need, each read once for the whole job, and kept for the next job when it reads them too
+   (consecutive jobs are neighboring cells, which share most of their images). Each image is found by its name through
    `[images].list` and loaded with the loader options the plan carries ([The fit's options](@ref cli_plan_options)).
    Its calibration comes from the plan ([Each image's calibration](@ref cli_plan_calibration)): its ePSF, calibrated
    to total fluxes as in `photometry image`; its astrometric map, applied before the file's WCS; and its flux scale.
@@ -52,15 +53,16 @@ share of the units.
 - **Every job in one process**: `crowdphot photometry joint config.toml`. It runs the jobs one after another and skips
   the finished tiles. Several processes started this way share the tiles through their claims, as a pool.
 - **One job**: `--job j`, with `j` the job's number in `run_jobs.toml`. It suits rerunning or inspecting one cell.
-- **A share of the jobs**: `--task i/n`, with `i` from 1 to `n`. Task `i` runs the jobs `i`, `i + n`, `i + 2n` and so
-  on. This suits a job array.
+- **A share of the jobs**: `--task i/n`, with `i` from 1 to `n`. Of `N` jobs, task `i` runs a block of consecutive
+  ones, `(i - 1)N/n + 1` to `iN/n` (rounded down), so that each next job is a neighboring cell whose images are mostly
+  loaded already. This suits a job array. A block keeps crowded cells together, so the tasks may finish unevenly.
 
 A process pays a fixed cost before its first fit: starting Julia and compiling CrowdPhot's code, which takes minutes
-on a GPU, about as long as one cell's fit. A large program has many cells, each a job: a Roman skycell is 264″ on a
-side, so one WFI pointing covers about 60 cells, and a survey of hundreds of square degrees about 190 per square
-degree. So `--task` is the way to run a large program: a job array of 1000 tasks, each running every 1000th job, pays
-the start-up cost 1000 times, however many cells there are. A job array over `--job` pays it once per cell, and
-SLURM limits an array's size (to 1001 tasks by default).
+on a GPU, about as long as one cell's fit. A large program has many cells, each of which is a job: a Roman skycell is 264″ on a
+side, so one WFI pointing covers about 60 cells, large surveys will cover about 190 cells per square
+degree. So `--task` is the way to run a large program: a job array of 1000 tasks, each running a thousandth of the
+jobs, pays the start-up cost 1000 times, no matter how many cells there are. A job array over `--job` pays it once *per cell*;
+large programs can have many thousands of cells, and some SLURM implementations limit the size of job arrays to 1001.
 
 A process uses one device: run one process per GPU (see [Backend and precision](@ref cli_backend)). At the start of
 each job, the process compares its tiles' memory estimates (from the plan, for the kind of backend it runs on) with
@@ -78,7 +80,7 @@ more memory, divides the jobs between the array's tasks:
 ```bash
 #!/bin/bash
 #SBATCH --job-name=crowdphot-joint
-#SBATCH --array=1-1000      # 1000 tasks; each runs every 1000th job
+#SBATCH --array=1-1000      # 1000 tasks; each runs a block of a thousandth of the jobs
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G           # host memory: the job's images and the tile's fit
@@ -97,11 +99,11 @@ some tasks failed or ran out of time fits only the tiles left.
 columns, and the precision ([The fit's options](@ref cli_plan_options)). They are set in `[photometry.joint]` and
 the run-wide tables, which `plan` reads ([Configuration](@ref cli_plan) of `plan`). Changing one makes the plan stale.
 
-At run time the stage reads one key itself, where to run:
+At run time the stage reads one key itself, the backend to run on:
 
 ```toml
 [photometry.joint]
-# backend = "gpu"     # default: the run-wide backend
+backend = "gpu"     # for example; if unspecified, the run-wide backend
 ```
 
 | Key | Default | Meaning |
@@ -173,6 +175,7 @@ those as FITS or ASDF.
 
 As every unit's ([How Runs Work](@ref cli_runs)), plus the tile's identity hash, the plan's hash, the job and cell it
 ran in, the images it read with their pixel ranges, the passes and whether the fit converged, the device it ran on
-with its memory beside the plan's estimate for that kind of device, and the timings. A tile that no image's pixels reach (every cutout masked) has a record
+with its memory beside the plan's estimate for that kind of device, and the timings. A tile that no image's pixels
+reach (every cutout masked) has a record
 with status `empty` and no other files, so `merge` can tell a tile with nothing to fit from one that failed or never
 ran.

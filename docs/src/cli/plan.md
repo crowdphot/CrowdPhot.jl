@@ -205,8 +205,8 @@ Every key at its default; all are optional.
 [photometry.joint]                        # read by plan: what the plan carries and the backends it estimates for
 # products = []
 # columns = []
-# backend = "gpu"                         # default: the run-wide backend
-# precision = "float32"                   # default: the run-wide precision
+# backend = "gpu"                         # for example; if unspecified, the run-wide backend
+# precision = "float32"                   # for example; if unspecified, the run-wide precision
 ```
 
 | Key | Default | Meaning |
@@ -292,7 +292,7 @@ backend is not: each job reads its backend from the configuration on the machine
 
 | File | Content |
 |:--|:--|
-| `run_jobs.toml` | every job of the run, numbered from 1 across the regions: its `region`, its job there (`region_job`), its `cell`, and its number of `tiles`; each region's plan hash; and as `uncovered`, the named cells of regions that no image the plan fits comes near, with their regions. `photometry joint --job j` takes this number, so one job array covers every region |
+| `run_jobs.toml` | every job of the run, numbered from 1 across the regions, the regions in name order and each region's cells in name order (by `x`, then `y`), so that consecutive jobs are neighboring cells: its `region`, its job there (`region_job`), its `cell`, and its number of `tiles`; each region's plan hash; and as `uncovered`, the named cells of regions that no image the plan fits comes near, with their regions. `photometry joint --job j` takes this number, so one job array covers every region |
 | `<region>/` | the region's plan folder (below), named by the region (`270m27`) |
 | `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), plus the frame's scale and pixels per core, per region its cells, each with its tiles, whether it is uncovered, and its tiles' memory estimates by kind, and per image the fraction of its footprint inside the target, its map's source, and its flux scale |
 
