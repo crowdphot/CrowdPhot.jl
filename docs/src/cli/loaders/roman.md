@@ -17,7 +17,7 @@ The loader's options are the `[images.roman]` table:
 |:--|:--|:--|
 | `dq_flags` | the loader's | the DQ bit names that mask a pixel |
 | `bad_pixels` | `false` | also mask defects the DQ does not flag (heuristics) |
-| `ramp_weights` | `"optimal"` | `"optimal"`: the file's data; `"uniform"`: the uniformly weighted ramp fit |
+| `ramp_weights` | `"optimal"` | `"optimal"`: the file's data; `"uniform"`: the uniformly weighted ramp fit (below) |
 | `area` | `"wcs"` | the pixel area map: `"wcs"` computes it from the file's GWCS (each pixel's solid angle over the file's nominal pixel area); `"crds"` takes the CRDS area reference file, rescaled to the file's nominal pixel area |
 | `scale_err` | `true` | weights ``1/(\sigma \cdot \mathrm{PAM})^2``, as the data are multiplied by the pixel area map |
 | `mag_system` | `"ab"` | the magnitudes' system: `"ab"`, or `"vega"`, with Roman's own AB-Vega offsets from the CRDS `abvegaoffset` reference file (the zeropoint is 31.4 less the band's offset; an older context without that reference type is an error naming it). Roman publishes no ST conversion, so `"st"` is an error ([Units](@ref cli)) |
@@ -26,6 +26,15 @@ The loader's options are the `[images.roman]` table:
 
 The two `area` choices agree in shape to a few parts in a million, and in level to a few parts in ten thousand on
 real data. Each image's record names the choice, and with `"crds"` the map's file.
+
+**Ramp weights.** A file's `data` is romancal's optimally weighted fit to each pixel's ramp, which leaves out the parts
+of a ramp it flags as cosmic-ray jumps. That fit can also flag jumps in the cores of bright stars, and because the
+pointing moves slightly during an exposure, a bright star measured from only part of its exposure is shifted, by a
+different amount in each image. `"uniform"` takes the uniformly weighted fit (`data + dumo`), which keeps the whole
+ramp. On a pixel flagged as a jump, the loader keeps the uniform value unless it differs from the optimal one by far
+more than the pixel's noise, as a real cosmic ray does, and then keeps the optimal value. Use `"uniform"` when bright
+stars' positions matter, as in `register`. With either choice the loader's errors are the file's `err`, which
+describes the optimal fit, so with `"uniform"` the errors of faint sources are somewhat optimistic.
 
 The image's starting PSF is chosen by the stage that fits it, `[photometry.image.psf]`
 ([The starting PSF](@ref cli_starting_psf)); by default it is the image's CRDS ePSF. Its cutoff for the band prior is
