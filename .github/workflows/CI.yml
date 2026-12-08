@@ -58,12 +58,20 @@ jobs:
           key: crds-cache-v1
           restore-keys: crds-cache-
       - uses: julia-actions/julia-buildpkg@v1
+      # No coverage on min: with coverage, Julia 1.10 doesn't use package images, so JULIA_CPU_TARGET is ignored and
+      # dependencies are precompiled for the runner's CPU into .ji files that are never checked against the CPU. The
+      # cached ~/.julia/compiled then carried a HostCPUFeatures .ji built on an AVX-512 runner, and LoopVectorization's
+      # AVX-512 code crashed LLVM 15 on AVX2-only runners ("Do not know how to split the result of this operator").
       - uses: julia-actions/julia-runtest@v1
+        with:
+          coverage: ${{ matrix.version != 'min' }}
         env:
           CROWDPHOT_TEST_SKYCELLS: "true"
           CRDS_PATH: ~/.crds-cache   # CRDSClient expands ~
       - uses: julia-actions/julia-processcoverage@v1
+        if: matrix.version != 'min'
       - uses: codecov/codecov-action@v7
+        if: matrix.version != 'min'
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
