@@ -46,6 +46,8 @@ background
 peak
 amplitude
 effective_area
+effective_fwhm
+core_fwhm
 fwhm
 theta
 ```

@@ -12,7 +12,7 @@ const _COADD_DEFAULT = filter(!=(:coadd_rms_aperture), _COADD_PRODUCTS)
 
 """
     coadd(images, grid; quantities = (:data,), background = nothing, rms = nothing, model = nothing,
-          weight = :rms, pixfrac = 1, units = :flux, clip = nothing, clip_grow = 1, clip_mu = 0.003,
+          weight = :rms, pixfrac = 1, units = :flux, clip = nothing, clip_grow = 1, clip_model_error = 0.055,
           clip_min_images = 5, background_options = (;), backend = KernelAbstractions.CPU(), T = Float64) -> NamedTuple
 
 Per-band coadds of `images` (`JointImage`s; `psf` may be `nothing`) on `grid` by drizzle with
@@ -66,18 +66,19 @@ inverse-variance-weighted median residual by more than `k` times the standard de
 difference.  That uses the images' known variances, which unlike the scatter of a handful of
 values is well determined: those of the images' `weight` arrays (whichever `weight` the coadd
 averages with), which include the sources' Poisson variance as required, so the test does not
-reject the cores of bright sources; plus `clip_mu` times the square of the image's resampled
-model (with no `model`, of data - background clipped at zero), which covers imperfect models of
-bright sources.  (Background-only `weight` arrays would leave only `clip_mu` to protect sources.)
+reject the cores of bright sources; plus the square of `clip_model_error` times the image's
+resampled model (with no `model`, data - background clipped at zero), a model error as a fraction of
+the signal, which covers imperfect models of bright sources.  (Background-only `weight` arrays would
+leave only `clip_model_error` to protect sources.)
 The median tolerates outliers in up to half the images; testing residuals rather than data keeps
 sources out of the test.  An image rejected at a pixel is also rejected within `clip_grow`
-pixels of it.  With fewer images no outlier test is reliable (with two there is no telling which
+output pixels (the coadd grid's) of it.  With fewer images no outlier test is reliable (with two there is no telling which
 is the outlier), so typical 2-4 exposure stacks are not clipped at all.  `:rms_aperture` of a
 clipped coadd uses the unclipped weights.
 """
 function coadd(images::AbstractVector{<:JointImage}, grid::TanGrid; quantities = (:data,), background = nothing, rms = nothing,
         model = nothing, weight::Symbol = :rms, pixfrac::Real = 1.0, units::Symbol = :flux, clip = nothing, clip_grow::Integer = 1,
-        clip_mu::Real = 0.003, clip_min_images::Integer = 5, background_options::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64,
+        clip_model_error::Real = 0.055, clip_min_images::Integer = 5, background_options::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64,
         degree::Integer = 5, max_degree::Integer = 9, margin::Real = 40, tol::Real = 1e-4)
     bad = setdiff(quantities, _COADD_QUANTITIES)
     isempty(bad) || throw(ArgumentError("unknown coadd quantities $(join(bad, ", ")); available: $(join(_COADD_QUANTITIES, ", "))"))
@@ -104,7 +105,7 @@ function coadd(images::AbstractVector{<:JointImage}, grid::TanGrid; quantities =
     flat(xs) = xs === nothing ? nothing : _flat(backend, T, identity, xs)
     inp = (; data = _flat(backend, T, im -> im.data, images), weight = _flat(backend, T, im -> im.weight, images),
              bkg = need_bkg ? flat(background) : nothing, rms = need_rms ? flat(rms) : nothing, model = flat(model))
-    return _coadd(g.dev, g.footprints, g.bands, grid, 1, inp, quantities; weight, pixfrac, units, clip, clip_grow, clip_mu, clip_min_images, backend, T)
+    return _coadd(g.dev, g.footprints, g.bands, grid, 1, inp, quantities; weight, pixfrac, units, clip, clip_grow, clip_model_error, clip_min_images, backend, T)
 end
 
 """
@@ -113,7 +114,7 @@ The coadd of the images described by `dev` (a `DeviceImages` whose PolyMaps map 
 layout, `inp = (; data, weight, bkg, rms, model)` (`nothing` for inputs not needed).
 """
 function _coadd(dev, footprints, bands, grid::TanGrid, K, inp, quantities; weight::Symbol = :rms, pixfrac::Real = 1.0, units::Symbol = :flux,
-        clip = nothing, clip_grow::Integer = 1, clip_mu::Real = 0.003, clip_min_images::Integer = 5, backend, T)
+        clip = nothing, clip_grow::Integer = 1, clip_model_error::Real = 0.055, clip_min_images::Integer = 5, backend, T)
     weight in (:rms, :input) || throw(ArgumentError("weight must be :rms or :input, got $(repr(weight))"))
     units in (:flux, :surface_brightness) || throw(ArgumentError("units must be :flux or :surface_brightness, got $(repr(units))"))
     0 < pixfrac <= 1 || throw(ArgumentError("pixfrac must be in (0, 1], got $pixfrac"))
@@ -153,7 +154,7 @@ function _coadd(dev, footprints, bands, grid::TanGrid, K, inp, quantities; weigh
         # rejections per pixel as bit masks over each band's images (by their rank in the band)
         rank = Int32[count(==(bandh[e]), view(bandh, 1:(e - 1))) for e in eachindex(bandh)]
         nw = cld(maximum(count(==(b), bandh) for b in eachindex(bands)), 64)
-        cl = (; k2 = T(clip^2), grow = Int(clip_grow), mu = T(clip_mu), nmin = Int(clip_min_images), rank = to_device(backend, rank),
+        cl = (; k2 = T(clip^2), grow = Int(clip_grow), mu = T(clip_model_error^2), nmin = Int(clip_min_images), rank = to_device(backend, rank),
                 M = KA.allocate(backend, UInt64, nw, ny, nx))
     end
     per_band = map(eachindex(bands)) do b
@@ -298,6 +299,7 @@ _clip_fast(backend) = is_cpu(backend) ? 256 : 1024
 
 # Image e's resampled residual at node (r, c), with its weight and its variance from the input
 # weights plus the model term: (W, x, v), W = 0 if the image has no data there.
+# `mu` is clip_model_error², the model error's share of the variance per unit signal².
 @inline function _clip_stat(d, e, r::T, c::T, K::T, p::T, inp, wm, mu::T) where {T}
     We, Se, Ve, _ = _drop_sums(d, e, r, c, K, p, inp, wm, Val((:residual, :signal)), Val(true), nothing, nothing)
     We > 0 || return We, zero(T), zero(T)

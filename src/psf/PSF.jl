@@ -1,8 +1,10 @@
 module PSF
 
 import ..CrowdPhot: AbstractLMDamping, AbstractScaleEstimator, AbstractCovarianceEstimator, LMResult, MarquardtDamping, MADScale, FixedScale, MScale, estimate_scale, TukeyLoss, weight, KnownWeightsCovarianceEstimator, ReweightedCovarianceEstimator, LMProblem, lm_irls
-using ..CrowdPhot: sigma_clip, sigma_clip!, besselj0, besselj1, _clamp_inds
+using ..CrowdPhot: sigma_clip, sigma_clip!, besselj0, besselj1, _clamp_inds, CircularAperture, ExactOverlap, aperture_weight, clipped_axes
 import ConstructionBase
+import FITSIO
+import LinearAlgebra
 import LossFunctions
 import LoopVectorization as LV
 using SpecialFunctions: erf, sinint
@@ -10,7 +12,9 @@ using StaticArrays: SA, SVector, MMatrix
 using Statistics: median, mean, quantile, std
 
 export AbstractPSFModel, AiryPSF, CircularGaussianPSF, GaussianPSF, CircularGaussianPRF, GaussianPRF, CircularMoffatPSF, MoffatPSF, ImagePSF, GriddedPSFModel
-export evaluate, evaluate_fg, centroid, integral, render, peak, amplitude, effective_area, effective_fwhm, fit_star, fit_psf
+export evaluate, evaluate_fg, centroid, integral, render, peak, amplitude, effective_area, effective_fwhm, core_fwhm, fit_star, fit_psf, broaden, scale_nodes, shift_nodes,
+    interpolate_nodes
+export read_stpsf, write_stpsf, is_stpsf, read_stdpsf, is_stdpsf, tabulate_epsf
 export LMResult, MADScale, FixedScale, MScale, estimate_scale, TukeyLoss, weight, KnownWeightsCovarianceEstimator, ReweightedCovarianceEstimator
 
 """AbstractPSFModel{T}: Abstract type for PSF models with element type `T`. All PSF models should be subtypes of this abstract type, and implement the following methods:"""
@@ -610,11 +614,16 @@ so the underlying continuous operation is convolution with a box of width
 
 # Keywords
 - `type::Symbol`: the quadrature used to discretize the box.
-  - `:exact` (default) implements the box exactly on band-limited input.
-    The kernel weights are the ideal inverse DTFT of `sinc(n f)`, truncated to a
-    half-width of `4n` and Hann-windowed.  This matches the exact
-    continuous-pixel convolution that GalSim (and hence `romanisim`)
-    applies when rendering an oversampled PSF stamp.
+  - `:exact` (default) approximates the box's exact action on band-limited
+    input.  The ideal weights, the inverse DTFT of `sinc(n f)`, integrate
+    band-limited samples over the pixel exactly; they are truncated to a
+    half-width of `4n` and Hann-windowed to suppress the ringing of the
+    truncated tails.  The taper also changes the central weights, so the
+    result is close to, not equal to, the exact pixel integral: for a
+    Gaussian of FWHM 1.3 px at `n = 4`, it differs by about 0.2% of the peak,
+    at the core.  This approximates the continuous-pixel convolution that
+    GalSim (and hence `romanisim`) applies when rendering an oversampled PSF
+    stamp.
   - `:box` reproduces `astropy.convolution.Box2DKernel(width=n).array`
     exactly (verified for `n = 1..8`), which is what `romancal`'s
     `get_gridded_psf_model` uses.  For even `n` this is not a naive `n x n`
@@ -676,6 +685,9 @@ include("parametric_models.jl")
 include("empirical_models.jl")
 include("empirical_builder.jl")
 include("gridded_psf.jl")
+include("stpsf.jl")
+include("stdpsf.jl")
+include("tabulate.jl")
 include("autocorrelation.jl")
 include("psf_fitting.jl")
 include("pick.jl")

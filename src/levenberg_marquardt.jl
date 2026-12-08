@@ -20,7 +20,7 @@ Fields:
   the gradient and the weighted-residual direction (Cauchy-Schwarz bounded
   in `[-1, 1]`, dimensionless) fell below `g_tol`
 - `iterations::Int`: total number of Levenberg-Marquardt iterations performed
-- `λ_final::T`: damping parameter value at termination
+- `damping_final::T`: damping parameter value at termination
 - `σ_final::T`: final scale estimate (NaN if not applicable)
 - `cov::M`: covariance matrix of the free parameters; all `NaN` when the Hessian
   `J'WJ` at the solution is not positive definite (some parameter combination is
@@ -36,7 +36,7 @@ struct LMResult{T, V <: AbstractVector{T}, M <: AbstractMatrix{T}}
     f_converged::Bool
     g_converged::Bool
     iterations::Int
-    λ_final::T
+    damping_final::T
     σ_final::T
     cov::M
     chisq::T
@@ -56,7 +56,7 @@ function Base.show(io::IO, r::LMResult)
     if !isnan(r.σ_final)
         println(io, "  σ_final:    ", r.σ_final)
     end
-    return print(io, "  λ_final:    ", r.λ_final)
+    return print(io, "  damping_final: ", r.damping_final)
 end
 
 # ---------------------------------------------------------------------------
@@ -175,9 +175,11 @@ which are calibrated to the scale *after* M-estimation.
 # Examples
 
 ```jldoctest
+julia> using StableRNGs: StableRNG
+
 julia> using CrowdPhot.PSF: MScale, estimate_scale
 
-julia> r = randn(1_000);
+julia> r = randn(StableRNG(1234), 1_000);
 
 julia> isapprox(estimate_scale(MScale(), r), sqrt(2); atol=0.1)
 true
@@ -446,11 +448,11 @@ it to avoid paying for the same accumulation twice.
 """
 function lm_irls(
         problem::LMProblem{T};
-        λ_init::Real = 1.0e-4,
-        λ_up::Real = 10.0,
-        λ_down::Real = 10.0,
-        λ_min::Real = 1.0e-12,
-        λ_max::Real = 1.0e12,
+        damping_init::Real = 1.0e-4,
+        damping_up::Real = 10.0,
+        damping_down::Real = 10.0,
+        damping_min::Real = 1.0e-12,
+        damping_max::Real = 1.0e12,
         damping::AbstractLMDamping = MarquardtDamping(),
         max_iter::Integer = 200,
         x_tol::Real = 1.0e-8,
@@ -489,7 +491,7 @@ function lm_irls(
     end
 
     # Allocate accumulators, working arrays
-    λ = FT(λ_init)
+    λ = FT(damping_init)
     residuals = zeros(FT, problem.nobs)
     x, x_cand = x0, Vector{FT}(undef, n)
     A, b = zeros(FT, n, n), zeros(FT, n)
@@ -580,7 +582,7 @@ function lm_irls(
             F = cholesky!(Symmetric(A_damp))
         catch e
             e isa PosDefException || rethrow()
-            λ = min(λ * FT(λ_up), FT(λ_max))
+            λ = min(λ * FT(damping_up), FT(damping_max))
             continue
         end
         ldiv!(δ, F, b) # Instead of -b, which can allocate, we negate δ in place afterward.
@@ -622,7 +624,7 @@ function lm_irls(
         if accepted
             # If accepted, update parameters, cost, and decrease damping λ
             cost = cost_cand
-            λ = max(λ / FT(λ_down), FT(λ_min))
+            λ = max(λ / FT(damping_down), FT(damping_min))
             x .= x_cand
             A .= A_cand
             b .= b_cand
@@ -663,7 +665,7 @@ function lm_irls(
                     # The diagonal scale history in D is stale for the same reason,
                     # so re-initialize it from the just-recomputed A.
                     if weight_change ≥ FT(weight_reset_tol)
-                        λ = FT(λ_init)
+                        λ = FT(damping_init)
                         @inbounds for i in 1:n
                             D[i] = sqrt(max(A[i, i], d_floor))
                         end
@@ -675,7 +677,7 @@ function lm_irls(
                 converged = true
                 break
             end
-            λ = min(λ * FT(λ_up), FT(λ_max))
+            λ = min(λ * FT(damping_up), FT(damping_max))
         end
     end
 

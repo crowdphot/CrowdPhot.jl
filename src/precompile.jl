@@ -84,10 +84,10 @@ end
 # `precompile` directives above only cache method signatures the caller names.
 # A workload additionally caches every specialization the call actually reaches,
 # including ones inside other packages -- which is the point here: more than half
-# of `Roman.load_l2`'s first-call cost is inference and codegen inside ASDF.jl,
+# of `Roman.load_image`'s first-call cost is inference and codegen inside ASDF.jl,
 # and no `precompile` directive we could write reaches it.
 #
-# Measured on a 4088x4088 Roman L2: running `load_l2` once on a tiny synthetic
+# Measured on a 4088x4088 Roman L2: running `load_image` once on a tiny synthetic
 # file first drops a subsequent real load from 7.9 s of compilation to 0.6 s.
 # This moves that 7.9 s to package build time.
 #
@@ -116,16 +116,38 @@ end
     nd(a, t) = Roman.ASDF.NDArray(Roman.ASDF.LazyBlockHeaders(), nothing, a,
                                   reverse(collect(size(a))), t, nothing)
 
+    # # The joint fit on the CPU: two images in two bands (each band its own PSF, as PSF refinement requires) with 40
+    # # stars, enough for refinement to fit both PSFs, and the products a `photometry joint` job writes. A fresh
+    # # process otherwise spends about 30 s compiling before its first fit. Float32 only, the default precision:
+    # # Float64 serves reference checks and would add about 20 s here. A run with another number of bands still
+    # # compiles a few seconds more.
+    # jframe = Joint.TanGrid(80.0, -69.0, 0.11, 90, 90)
+    # jimages = map(enumerate((3.0f0, 3.4f0))) do (b, fw)
+    #     nodes = [ImagePSF(Matrix{Float32}(PSF.render!(Matrix{Float32}(undef, 25, 25),
+    #                                                   CircularGaussianPSF(13.0f0, 13.0f0, fw, 1.0f0, 0.0f0), 1:25, 1:25)))
+    #              for _ in 1:4]
+    #     psf = GriddedPSFModel(nodes, Float32[1, 1, 80, 80], Float32[1, 80, 1, 80])
+    #     img, _ = simulate_image((80, 80), psf, 40; background = 50.0f0, rng = Random.Xoshiro(1))
+    #     Joint.JointImage(img, fill(1 / 50.0f0, 80, 80), psf, (y, x) -> Joint.grid_to_world(jframe, y + 4.0 + b, x + 5.0);
+    #                      band = Symbol(:F, b))
+    # end
+    # joptions = Joint.JointLoopOptions(max_iter = 2, psf_refine = Joint.PSFRefineOptions(window = 3))
+    # jproducts = (:background, :rms, :model, :residual, :nu, :snm, :nimg, :coadd)
+
     @compile_workload begin
         mktempdir() do dir
             l2 = joinpath(dir, "l2.asdf")
+            wcs = Roman.GWCS.parse_fits_wcs(Dict{String, Any}("NAXIS" => 2, "NAXIS1" => 8, "NAXIS2" => 8, "CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN",
+                                                        "CRPIX1" => 4.5, "CRPIX2" => 4.5, "CRVAL1" => 268.5, "CRVAL2" => -28.6,
+                                                        "CD1_1" => -3e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3e-5))
             Roman.ASDF.save(l2, Dict("roman" => Dict(
-                "meta" => Dict("exposure" => Dict("effective_exposure_time" => 1.0)),
+                "meta" => Dict("exposure" => Dict("effective_exposure_time" => 1.0), "instrument" => Dict("optical_element" => "F146"),
+                               "wcs" => wcs),
                 "data" => nd(rand(Float32, 8, 8), "float32"),
                 "err" => nd(ones(Float16, 8, 8), "float16"),
                 "var_poisson" => nd(ones(Float16, 8, 8), "float16"),
                 "dq" => nd(zeros(UInt32, 8, 8), "uint32"))))
-            Roman.load_l2(l2)
+            Roman.load_image(l2; area = nothing)      # a synthetic file, without its calibration
             Roman.load_area(l2)
 
             ep = joinpath(dir, "epsf.asdf")
@@ -142,5 +164,7 @@ end
         res = fit_all_stars_simultaneous_multipass(Float32.(img), gpsf, 3.0f0;
             max_iter = 2, show_trace = false)
         to_table(res)
+
+        # Joint.fit_joint_multipass(jimages, jframe; T = Float32, options = joptions, products = jproducts)
     end
 end

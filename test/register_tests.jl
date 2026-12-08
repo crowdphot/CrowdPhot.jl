@@ -1,0 +1,329 @@
+using CrowdPhot
+using CrowdPhot.Astrometry
+using CrowdPhot.Astrometry: map_frame, friends_of_friends, V2
+using CrowdPhot.Joint: TanGrid, grid_to_world, world_to_grid
+using LinearAlgebra: BLAS, I, diag, norm
+using Statistics: median
+using StableRNGs: StableRNG
+using Test
+
+const ASTROMETRIC = (:ra, :dec, :parallax, :pmra, :pmdec)
+
+function gaia_table(ra, dec; σ, pmra = zero(ra), pmdec = zero(ra))
+    n = length(ra)
+    t = (; source_id = collect(Int64, 1:n), ra, dec, parallax = zeros(n), pmra, pmdec, phot_g_mean_mag = fill(18.0, n), ruwe = ones(n))
+    for c in ASTROMETRIC
+        # the motions' errors negligible: the positions are perturbed by σ alone, so the stated errors are the true ones
+        t = merge(t, (; Symbol(c, :_error) => c in (:ra, :dec) ? σ : fill(1e-4, n)))
+    end
+    for a in 1:5, b in (a + 1):5
+        t = merge(t, (; Symbol(ASTROMETRIC[a], :_, ASTROMETRIC[b], :_corr) => zeros(n)))
+    end
+    return t
+end
+
+# A mosaic of `ne` dithered images, each rotated a little, whose file WCSs are off by their own true correction δ_e (the
+# sky position at pixel p is the WCS at p + δ_e(p)); `maps` are those corrections with an error of their own (a shift and
+# a scale, as a single-image fit leaves), and `nomap` images have none and are 3 px off besides.  Gaia lists the
+# brightest stars.
+function mosaic(; gaia_sigma = (rng, n) -> 0.2 .+ 1.8 .* rand(rng, n), motion = (rng, n) -> (zeros(n), zeros(n)), ne = 6, n = 2500, ny = 400, nx = 400, σpx = 0.01, seed = 2, nomap = Int[], ngaia = 300, band = (e -> "F158"), epoch = (e -> 60000.0 + e),
+                order = 2, offsets = [(20 * cos(2π * e / ne), 20 * sin(2π * e / ne)) for e in 1:ne])
+    rng = StableRNG(seed)
+    F0 = TanGrid(150.0, 20.0, 0.11, 2ny, 2nx)
+    sky = [grid_to_world(F0, F0.cy + (ny + 300) * (rand(rng) - 0.5), F0.cx + (nx + 300) * (rand(rng) - 0.5)) for _ in 1:n]
+    mag = 18 .+ 6 .* rand(rng, n)
+    pmra, pmdec = motion(rng, n)                                              # mas/yr; the positions above are at 2016.0
+    skyat(k, t) = (dt = (t - 57388.5) / 365.25; (sky[k][1] + pmra[k] * dt / 3.6e6 / cosd(sky[k][2]), sky[k][2] + pmdec[k] * dt / 3.6e6))
+    mf = map_frame(ny, nx, 1)
+    images = []; catalogs = []; maps = []; truth = []
+    for e in 1:ne
+        ra, dec = grid_to_world(F0, F0.cy + offsets[e][1], F0.cx + offsets[e][2])
+        F = TanGrid(ra, dec, 0.11, ny, nx); rot = 3.0 * (e - (ne + 1) / 2); c, s = cosd(rot), sind(rot); cy0, cx0 = (ny + 1) / 2, (nx + 1) / 2
+        to_sky = (y, x) -> grid_to_world(F, F.cy + c * (y - cy0) - s * (x - cx0), F.cx + s * (y - cy0) + c * (x - cx0))
+        function to_pix(r, d)
+            row, col = world_to_grid(F, r, d); dy, dx = row - F.cy, col - F.cx
+            return (cy0 + c * dy + s * dx, cx0 - s * dy + c * dx)
+        end
+        a = 0.02 * randn(rng, 6); off = e in nomap ? 3.0 : 0.0
+        δ(y, x) = (qy = (y - mf.y0) / mf.h; qx = (x - mf.x0) / mf.h;
+                   (off + 0.2 + a[1] + 0.05qy + a[2] * qx + 0.04qx^2 + a[3] * qx * qy, -0.1 + a[4] + 0.03qx + a[5] * qy - 0.03qy^2 + a[6] * qy^2))
+        ys = Float64[]; xs = Float64[]; ms = Float64[]
+        for k in 1:n
+            w = to_pix(skyat(k, epoch(e))...); p = w
+            for _ in 1:8; p = w .- δ(p...); end
+            (3 <= p[1] <= ny - 2 && 3 <= p[2] <= nx - 2) || continue
+            push!(ys, p[1] + σpx * randn(rng)); push!(xs, p[2] + σpx * randn(rng)); push!(ms, mag[k])
+        end
+        m = length(ys); b = band(e)
+        push!(catalogs, (; y = ys, x = xs, y_err = fill(σpx, m), x_err = fill(σpx, m), xy_cov = zeros(m),
+                         Symbol(:flux_, b) => 10 .^ (-0.4 .* (ms .- 30)), Symbol(:flux_err_, b) => 10 .^ (-0.4 .* (ms .- 30)) ./ 1000,
+                         Symbol(:mag_, b) => ms))
+        push!(images, (; name = "img$e", band = b, ny, nx, pixel_origin = 1, to_sky, epoch = epoch(e), observer = [1.0, 0.0, 0.0]))
+        # the map from the single-image fit: the truth but a shift and a scale (0.03 px, 1e-4), the same kind of error everywhere
+        ε = (0.03 * randn(rng), 0.03 * randn(rng), 0.02 * randn(rng), 0.02 * randn(rng))
+        cy = zeros(6); cx = zeros(6)
+        cy[1] = 0.2 + a[1] + ε[1]; cy[2] = 0.05 + ε[3]; cy[3] = a[2]; cy[4] = 0.0; cy[5] = a[3]; cy[6] = 0.0
+        cx[1] = -0.1 + a[4] + ε[2]; cx[2] = a[5]; cx[3] = 0.03 + ε[4]; cx[4] = 0.0; cx[5] = 0.0; cx[6] = 0.0
+        # poly_terms(2) order: (0,0), (1,0), (0,1), (2,0), (1,1), (0,2): qy^i qx^j
+        cy[6] = 0.04; cx[4] = -0.03 + a[6]
+        push!(maps, e in nomap ? nothing : AstrometricMap(; cy, cx, mf.y0, mf.x0, mf.h, covariance = zeros(12, 12)))
+        push!(truth, δ)
+    end
+    G = sortperm(mag)[1:ngaia]; σg = gaia_sigma(rng, ngaia)
+    dec = last.(sky[G]) .+ σg .* randn(rng, ngaia) ./ 3.6e6               # Gaia's positions with its stated errors
+    gaia = gaia_table(first.(sky[G]) .+ σg .* randn(rng, ngaia) ./ 3.6e6 ./ cosd.(dec), dec; σ = σg, pmra = pmra[G], pmdec = pmdec[G])
+    return (; images, catalogs, maps, truth, gaia, pmra, pmdec, skyat)
+end
+
+# the largest distance (px) of each image's final map from its true correction, over its catalog's stars
+maxerr(r, m) = maximum(maximum(hypot((r.maps[e](y, x) .- m.truth[e](y, x))...) for (y, x) in zip(m.catalogs[e].y, m.catalogs[e].x)) for e in eachindex(m.images))
+
+@testset "Friends of friends on a grid" begin
+    rng = StableRNG(3)
+    u = [V2(100 * rand(rng), 100 * rand(rng)) for _ in 1:2000]
+    g = friends_of_friends(u, 1.2)
+    # against the pairs themselves: linked points share a group, and a group is connected by links
+    for i in eachindex(u), j in (i + 1):length(u)
+        norm(u[i] - u[j]) <= 1.2 && @test g[i] == g[j]
+    end
+    @test all(g[i] <= i for i in eachindex(u))
+    @test friends_of_friends(V2[], 1.0) == Int[]
+end
+
+@testset "The common part and the gauge" begin
+    # two images at order 1 (3 terms per axis): image 2's own order is 0
+    nt = 3; N = Matrix(1.0I, 4nt, 4nt); b = collect(1.0:(4nt))
+    sol = CrowdPhot.Astrometry.solve_group(N, b, nt, [1, 0], 1)
+    # its linear terms are the common ones, image 1's (the only image with its own)
+    @test sol.Θ[2:3, 2] ≈ sol.Θ[2:3, 1] && sol.Θ[5:6, 2] ≈ sol.Θ[5:6, 1] && all(!iszero, sol.Θ[2:3, 1])
+    # common order 0: no common linear part, so image 1's own linear terms average to zero alone, and image 2 has none
+    sol = CrowdPhot.Astrometry.solve_group(N, b, nt, [1, 0], 0)
+    @test all(iszero, sol.Θ[[2, 3, 5, 6], :])
+    # neither image has its own linear terms, and the common order is 1: one set they share
+    sol = CrowdPhot.Astrometry.solve_group(N, b, nt, [0, 0], 1; cov = true)
+    @test sol.Θ[2:3, 1] ≈ sol.Θ[2:3, 2] && all(!iszero, sol.Θ[2:3, 1]) && sol.Σ[2, 2] ≈ sol.Σ[nt * 2 + 2, nt * 2 + 2]
+end
+
+@testset "Register: maps recovered, sign, coarse alignment" begin
+    m = mosaic(; nomap = [4])
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 3, snr_min = 20.0))
+    # the maps are the truth within their stated errors (err_rel and err_common together, about 2.5 mpx here)
+    @test maxerr(r, m) < 0.015
+    t = r.report.images
+    ratio = [sqrt(sum(abs2, [r.maps[e](y, x)[a] - m.truth[e](y, x)[a] for (y, x) in zip(m.catalogs[e].y, m.catalogs[e].x)]) / length(m.catalogs[e].y)) /
+             (a == 1 ? hypot(t.err_rel_y[e], t.err_common_y[e]) : hypot(t.err_rel_x[e], t.err_common_x[e])) * 1000 for e in 1:6 for a in 1:2]
+    @test 0.3 < sum(ratio) / length(ratio) < 2
+    @test r.report.coarse[4] !== nothing && all(isapprox.(r.report.coarse[4], m.truth[4](200.5, 200.5); atol = 0.1))   # 3 px and its own correction
+    @test r.report.linearization_error <= 1e-4
+    @test r.report.error_model === :fitted && all(<(2), r.report.images.floor)     # mpx: the errors are as stated
+    @test 0.7 < r.report.reference_scale < 1.3
+    @test all(2 .<= r.report.orders .<= 3)
+    @test all(t.n_det .> 500) && all(t.n_ref .> 50)
+    # mpx: a detection against its star's five others (10 mpx each), and against Gaia (0.2 to 2 mas, about 2 to 18 mpx)
+    @test all(x -> 9 < x < 13, t.rms_int_x) && all(x -> 9 < x < 20, t.rms_ref_y)
+    @test all(isnan, t.band_x) && all(isnan, t.epoch_x)                       # one band, one epoch
+    @test all(t.excluded .== false)
+    # the map files' covariance is the increment's, the map's center and scale the image's
+    @test all(r.maps[e].covariance !== nothing && r.maps[e].h == 200.0 for e in 1:6)
+end
+
+@testset "Register: exclude, checks, and the thread count" begin
+    m = mosaic(; band = e -> isodd(e) ? "F158" : "F213", epoch = e -> e <= 3 ? 60000.0 : 60100.0)
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0), register = RegisterOptions(exclude = ["img2"]))
+    @test r.report.proper_motions && length(r.report.stars.star) == r.report.n_stars
+    @test_logs (:warn, r"span 100.0 days, and stars' motions are not fitted") match_mode = :any register_images(m.catalogs, m.images, m.gaia; maps = m.maps,
+        options = AstrometryOptions(max_order = 2, snr_min = 20.0), register = RegisterOptions(exclude = ["img2"], proper_motions = false))
+    @test maxerr(r, m) < 0.01
+    t = r.report.images
+    @test t.excluded == [false, true, false, false, false, false] && isnan(t.band_x[2]) && isfinite(t.band_x[1])
+    # the excluded image's statistics are of its own final map
+    @test t.n_det[2] > 500 && t.n_ref[2] > 50 && 9 < t.rms_int_x[2] < 13
+    # an excluded image whose few stars match nothing in the solve can't be given a map: the error says to drop it
+    lost = map(v -> v isa AbstractVector ? v[1:2] : v, m.catalogs[2]); lost = merge(lost, (; y = lost.y .+ 37.3, x = lost.x .+ 41.7))
+    @test_throws "remove it from the run's images ([images].list)" register_images([m.catalogs[1], lost, m.catalogs[3:end]...], m.images, m.gaia;
+        maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0), register = RegisterOptions(exclude = ["img2"]))
+    @test all(isfinite, t.epoch_x[[1, 3, 4, 5, 6]]) && t.epoch == [1, 1, 1, 2, 2, 2]
+    @test all(abs.(t.dmag[isfinite.(t.dmag)]) .< 1)        # mmag: the magnitudes are the same in every image
+    # the same maps to the last bit whatever BLAS's threads
+    nb = BLAS.get_num_threads()
+    try
+        BLAS.set_num_threads(1)
+        r1 = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0))
+        BLAS.set_num_threads(max(2, nb))
+        r2 = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0))
+        @test all(r1.maps[e].cy == r2.maps[e].cy && r1.maps[e].cx == r2.maps[e].cx for e in 1:6)
+    finally
+        BLAS.set_num_threads(nb)
+    end
+end
+
+@testset "Register: a chain of images without maps, and photometric offsets" begin
+    # three images in a row, only the first with a map, the third overlapping only the second: each aligned in turn
+    m = mosaic(; ne = 3, offsets = [(0.0, -220.0), (0.0, 0.0), (0.0, 220.0)], nomap = [2, 3])
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0))
+    @test all(isapprox.(r.report.coarse[3], m.truth[3](200.5, 200.5); atol = 0.1))
+    @test maxerr(r, m) < 0.03                     # the third image's far side rests on its own stars alone
+    # one image 0.1 mag fainter than the others: the band's offset is the median image's, so the image's is 0.1 mag and
+    # the others' 0
+    m = mosaic()
+    c3 = m.catalogs[3]; m.catalogs[3] = merge(c3, (; mag_F158 = c3.mag_F158 .+ 0.1))
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0))
+    @test isapprox(r.report.images.dmag[3], 100; atol = 3) && all(d -> isapprox(d, 0; atol = 3), r.report.images.dmag[[1, 2, 4, 5, 6]])
+    # an excluded image 3 mag off (as an exposure whose guiding failed can be) is measured, and moves no other image's offset
+    m = mosaic()
+    c3 = m.catalogs[3]; m.catalogs[3] = merge(c3, (; mag_F158 = c3.mag_F158 .+ 3.0))
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0),
+                        register = RegisterOptions(exclude = ["img3"]))
+    @test isapprox(r.report.images.dmag[3], 3000; atol = 3) && all(d -> isapprox(d, 0; atol = 3), r.report.images.dmag[[1, 2, 4, 5, 6]])
+    # a band with one image in the solve: it is the band's zero, and its excluded image is measured against it
+    m = mosaic(; ne = 2, offsets = [(0.0, 0.0), (0.0, 20.0)])
+    c2 = m.catalogs[2]; m.catalogs[2] = merge(c2, (; mag_F158 = c2.mag_F158 .+ 3.0))
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0),
+                        register = RegisterOptions(exclude = ["img2"]))
+    @test isapprox(r.report.images.dmag[1], 0; atol = 1e-9) && isapprox(r.report.images.dmag[2], 3000; atol = 3)
+end
+
+@testset "Register: stars' motions" begin
+    # a cluster moving (-3, -4) mas/yr with 0.3 mas/yr spread, a fifth of the stars field stars spread over 6 mas/yr, two
+    # epochs two years apart (the cluster moves about 70 mpx between them)
+    motion = (rng, n) -> (f = rand(rng, n) .< 0.2; (ifelse.(f, 6 .* randn(rng, n), -3 .+ 0.3 .* randn(rng, n)), ifelse.(f, 6 .* randn(rng, n), -4 .+ 0.3 .* randn(rng, n))))
+    m = mosaic(; motion, epoch = e -> e <= 3 ? 60000.0 : 60730.5, seed = 4)
+    o = AstrometryOptions(max_order = 2, snr_min = 20.0)
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = o)
+    rs = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = o, register = RegisterOptions(proper_motions = false))
+    @test r.report.proper_motions && !rs.report.proper_motions
+    # with motions the maps are the truth; kept fixed, the stars pull the second epoch's maps by the cluster's motion
+    @test maxerr(r, m) < 0.015 && maxerr(rs, m) > 2 * maxerr(r, m)
+    # the populations: the cluster's (population 1, the largest share) near (-3, -4) mas/yr and narrow, the field's broad,
+    # and the outlier component (0); the number chosen by BIC
+    p = r.report.populations; k1 = findfirst(==(1), p.population)
+    @test count(.!p.outlier) == only(r.report.motions).populations >= 2 && count(p.outlier) == 1
+    @test isapprox(p.pmra[k1], -3; atol = 0.2) && isapprox(p.pmdec[k1], -4; atol = 0.2) && 0.6 < p.share[k1] < 0.95 && p.pmra_sd[k1] < 0.6
+    @test isapprox(sum(p.share), 1; atol = 1e-8)
+    # the motions of the stars Gaia does not list, seen in both epochs, against their truth (each matched by its position
+    # at the reference's time): their errors describe the differences, and the cluster's members are told from field stars
+    st = r.report.stars; tm = r.report.reference_time
+    truth = [m.skyat(j, tm) for j in eachindex(m.pmra)]
+    q = [s for s in eachindex(st.star) if st.n_epochs[s] == 2 && st.ref_id[s] == 0]
+    asec(ra, dec) = permutedims(hcat(dec, ra .* cosd(20))) .* 3600       # arcsec on the sky near the field (dec 20)
+    js = Int.(CrowdPhot.Joint.nearest_within(CrowdPhot.Astrometry.KA.CPU(), asec(st.ra[q], st.dec[q]), asec(first.(truth), last.(truth)), 0.02))
+    @test all(>(0), js)
+    z = vcat((st.pmra[q] .- m.pmra[js]) ./ st.pmra_err[q], (st.pmdec[q] .- m.pmdec[js]) ./ st.pmdec_err[q])
+    @test length(q) > 500 && 0.8 < 1.4826 * median(abs.(z .- median(z))) < 1.25 && abs(median(z)) < 0.4
+    memb = [abs(m.pmra[j] + 3) < 1.5 && abs(m.pmdec[j] + 4) < 1.5 for j in js]
+    @test count(st.population[q][memb] .== 1) > 0.95 * count(memb) && count(st.population[q][.!memb] .== 1) < 0.1 * count(.!memb)
+    # their motions from their own data alone (no prior): unbiased, with errors that describe them
+    zd = vcat((st.pmra_data[q] .- m.pmra[js]) ./ st.pmra_data_err[q], (st.pmdec_data[q] .- m.pmdec[js]) ./ st.pmdec_data_err[q])
+    @test 0.8 < 1.4826 * median(abs.(zd .- median(zd))) < 1.25 && abs(median(zd)) < 0.2
+    # the frame's part of the errors apart from the measurement's; each star's probabilities sum to 1
+    @test all(>=(0), filter(isfinite, st.pmra_err_frame)) && count(isfinite, st.pmra_err_frame) > 500
+    mb = r.report.memberships
+    @test all(isapprox(sum(mb.probability[mb.star .== s]), 1; atol = 1e-8) for s in unique(mb.star)[1:50])
+end
+
+@testset "Register: motions the images can't measure" begin
+    # two epochs just over the gap apart (31 days), noisy detections: the motions come from the prior (Gaia's), and the
+    # maps are no worse than with every star fixed
+    m = mosaic(; σpx = 0.03, epoch = e -> e <= 3 ? 60000.0 : 60031.0, seed = 6)
+    o = AstrometryOptions(max_order = 2, snr_min = 20.0)
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = o)
+    rs = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = o, register = RegisterOptions(proper_motions = false))
+    @test r.report.proper_motions
+    @test maxerr(r, m) <= 1.1 * maxerr(rs, m) + 0.002
+    st = r.report.stars
+    @test median(filter(isfinite, st.pm_prior)) > 0.5
+end
+
+@testset "Register: the error model" begin
+    # Gaia's errors all alike: its scale and floor are one term, and the floor is fitted alone; the detections' floors still fit
+    m = mosaic(; gaia_sigma = (rng, n) -> fill(0.5, n), σpx = 0.01)
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0))
+    @test r.report.error_model === :degenerate && r.report.reference_scale == 1.0 && all(<(2), r.report.images.floor)
+    @test maxerr(r, m) < 0.01
+    # detections noisier than stated (20 mpx, stated 10): a floor of about 17 mpx
+    m = mosaic(; σpx = 0.02)
+    m = merge(m, (; catalogs = [merge(c, (; y_err = c.y_err ./ 2, x_err = c.x_err ./ 2)) for c in m.catalogs]))
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0))
+    @test all(f -> 14 < f < 20, r.report.images.floor)
+    # with the floor, each detection's error is the true one (20 mpx)
+    mt = r.report.matches
+    @test isapprox(median(mt.sigma_total[mt.used]), 0.02; rtol = 0.1) && all(mt.sigma_total .>= mt.sigma)
+end
+
+@testset "Register: errors" begin
+    m = mosaic(; ne = 3)
+    @test_throws "exclude names images not in the run: nope" register_images(m.catalogs, m.images, m.gaia; maps = m.maps, register = RegisterOptions(exclude = ["nope"]))
+    @test_throws "exclude leaves no image in the solve" register_images(m.catalogs, m.images, m.gaia; maps = m.maps, register = RegisterOptions(exclude = ["img1", "img2", "img3"]))
+    # an image far from the others, sharing no stars, with no reference star: named
+    far = merge(m.images[3], (; name = "far", to_sky = (y, x) -> m.images[3].to_sky(y + 5000, x)))
+    @test_throws r"can't be tied to the reference: \{far\}" register_images(m.catalogs, [m.images[1], m.images[2], far], m.gaia; maps = [m.maps[1], m.maps[2], nothing],
+                                                                            options = AstrometryOptions(snr_min = 20.0))
+end
+
+@testset "Register: nested held-out solves" begin
+    # every candidate's solution from one factorization in the nested basis equals solve_group's: own orders (the common
+    # order 0) with images of different highest orders, then common orders at mixed own orders, with populations' means
+    A = CrowdPhot.Astrometry; rng = StableRNG(5); K = 2; nt = A.nterms(K); ne = 4; nx = 4; P = 2nt * ne; Pt = P + nx
+    M = randn(rng, Pt, 3Pt); N = M * M' / Pt + I; b = randn(rng, Pt); B = zeros(Pt, Pt)
+    caps = [2, 1, 2, 0]
+    T, ends = A._nested_basis(Pt, P, A._own_blocks(nt, K, caps))
+    sols = A._nested_solve!(copy(N), copy(b), T, ends, B)
+    for k in 0:K
+        ref = A.solve_group(N, b, nt, min.(k, caps), 0); θ = sols[k + 1]
+        @test isapprox(reshape(θ[1:P], 2nt, ne), ref.Θ; rtol = 1e-8, atol = 1e-10) && isapprox(θ[(P + 1):end], ref.ξ; rtol = 1e-8)
+    end
+    # no image solvable without the fold (every star in it): the constant term shared by all, as solve_group ties it
+    T, ends = A._nested_basis(Pt, P, A._own_blocks(nt, K, fill(-1, ne)))
+    θ = A._nested_solve!(copy(N), copy(b), T, ends, B)[1]; ref = A.solve_group(N, b, nt, fill(-1, ne), 0)
+    @test isapprox(reshape(θ[1:P], 2nt, ne), ref.Θ; rtol = 1e-8, atol = 1e-10) && isapprox(θ[(P + 1):end], ref.ξ; rtol = 1e-8)
+    T, ends = A._nested_basis(Pt, P, A._common_blocks(nt, K, caps, 0:K))
+    sols = A._nested_solve!(copy(N), copy(b), T, ends, B)
+    for kc in 0:K
+        ref = A.solve_group(N, b, nt, caps, kc); θ = sols[kc + 1]
+        @test isapprox(reshape(θ[1:P], 2nt, ne), ref.Θ; rtol = 1e-8, atol = 1e-10) && isapprox(θ[(P + 1):end], ref.ξ; rtol = 1e-8)
+    end
+end
+
+@testset "Register: the motions' tools" begin
+    A = CrowdPhot.Astrometry
+    # the 4-D clipping threshold: the tail probability of clip² in 2-D, at any clip
+    for clip in (0.1, 3.0, 10.0, 40.0)
+        x = A.chi2_threshold(clip, 4)
+        @test x > 0 && isapprox(log1p(x / 2) - x / 2, -clip^2 / 2; rtol = 1e-10)
+    end
+    @test A.chi2_threshold(3.0, 2) == 9.0
+    # a component no motion belongs to: share 0, and dropped
+    y = [A.V2(0.1 * k % 1, 0.07 * k % 1) for k in 1:200]; V = fill(A.M2(0.01, 0, 0, 0.01), 200)
+    x = A.extreme_deconvolution(y, V, (; shares = [0.5, 0.5], m = [A.V2(0, 0), A.V2(1e6, 1e6)], Σ = [A.I2, A.I2], share_out = 1e-6, mo = A.V2(0, 0), Σo = 100 * A.I2))
+    @test x.shares[2] == 0 && length(A.drop_small(x).shares) == 1
+    # the number of populations by BIC: three separated populations and a few outliers
+    rng = StableRNG(9)
+    y = [[A.V2(randn(rng), randn(rng)) for _ in 1:600]; [A.V2(8 + randn(rng), 0.5randn(rng)) for _ in 1:300]; [A.V2(-6 + 0.5randn(rng), 7 + randn(rng)) for _ in 1:200];
+         [A.V2(60randn(rng), 60randn(rng)) for _ in 1:20]]
+    V = fill(A.M2(0.04, 0, 0, 0.04), length(y))
+    c = A.fit_populations(y, V)
+    # (the outliers, drawn from a Gaussian 60 wide, may be a broad fourth population of their own)
+    narrow = findall(S -> sum(diag(S)) < 10, c.Σ)
+    @test length(narrow) == 3 && argmin(c.bic) == length(c.shares) && sum(c.shares[narrow]) > 0.95
+    @test sort(round.([c.m[j][1] for j in narrow]; digits = 0)) == [-6.0, 0.0, 8.0] && sort(round.([c.m[j][2] for j in narrow]; digits = 0)) == [0.0, 0.0, 7.0]
+    # few motions (one population at most): the outlier component holds the field's, and the cluster's spread is its own
+    rng = StableRNG(3)
+    y = [rand(rng) < 0.8 ? A.V2(-3 + 0.3randn(rng), -4 + 0.3randn(rng)) : A.V2(5randn(rng), 5randn(rng)) for _ in 1:40]
+    c = A.fit_populations(y, fill(A.M2(0.01, 0, 0, 0.01), 40))
+    @test length(c.shares) == 1 && isapprox(c.m[1], A.V2(-3, -4); atol = 0.2) && 0.15 < sqrt(c.Σ[1][1, 1]) < 0.5 && c.share_out > 0.1
+end
+
+@testset "Register: few reference stars, stars moving" begin
+    # one or three Gaia stars: the common order capped at what they fix (with a warning), their error terms held and none
+    # clipped, held-out solves anchored by them (the images' orders), the populations fitted from the measured motions
+    motion = (rng, n) -> (f = rand(rng, n) .< 0.2; (ifelse.(f, 6 .* randn(rng, n), -3 .+ 0.3 .* randn(rng, n)), ifelse.(f, 6 .* randn(rng, n), -4 .+ 0.3 .* randn(rng, n))))
+    for ngaia in (1, 3)
+        m = mosaic(; motion, epoch = e -> e <= 3 ? 60000.0 : 60730.5, seed = 4, ngaia)
+        r = (@test_logs (:warn, r"the common order is at most 0") match_mode = :any register_images(m.catalogs, m.images, m.gaia; maps = m.maps,
+                         options = AstrometryOptions(max_order = 2, snr_min = 20.0)))
+        st = r.report.stars; two = findall(i -> st.n_epochs[i] == 2 && st.ref_id[i] == 0, eachindex(st.star))
+        @test maxerr(r, m) < 0.06 && all(<(5), r.report.images.floor) && all(>=(1), r.report.own_orders) && r.report.common_order == 0
+        p = r.report.populations; k1 = findfirst(==(1), p.population)
+        @test isapprox(p.pmra[k1], -3; atol = 0.3) && isapprox(p.pmdec[k1], -4; atol = 0.4) && median(st.pmra_err[two]) > 0.1
+    end
+end

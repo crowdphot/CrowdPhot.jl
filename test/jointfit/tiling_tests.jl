@@ -25,7 +25,7 @@ function tiling_field(specs; n = 300, seed = 7, density = 1 / 150, sky = 30.0)
     N = round(Int, density * frame.ny * frame.nx)
     θ = vcat(rand(rng, N)' .* frame.ny .+ 0.5, rand(rng, N)' .* frame.nx .+ 0.5, exp.(randn(rng, 2, N) .* 0.8 .+ 6.5))
     sc = JointScene(imgs, frame)
-    rt = J.RadiusTable(sc, [im.psf for im in imgs], [im.weight for im in imgs]; R_fit = 3, R_cap = 30)
+    rt = J.RadiusTable(sc, [im.psf for im in imgs], [im.weight for im in imgs]; fit_rad = 3, model_rad_max = 30)
     model = zeros(length(sc.data)); J.render!(model, sc, θ, J.footprint(sc, θ, rt))
     imgs = map(enumerate(imgs)) do (e, im)
         m = J.image_view(sc, model, e)
@@ -81,21 +81,23 @@ lazy(imgs, reads; fail = 0) = [JointImage(RangeOnly(im.data, reads; fail), Range
 end
 
 @testset "merging tile catalogs" begin
-    rows(k, u, v, depth) = (n = length(u); (; u, v, ra = u, dec = v, u_err = fill(0.1, n), v_err = fill(0.1, n), uv_cov = fill(0.001, n), flux_A = ones(n), flux_err_A = fill(0.1, n),
+    rows(k, u, v, depth) = (n = length(u); (; source_id = Int32.(1:n), u, v, ra = u, dec = v, u_err = fill(0.1, n), v_err = fill(0.1, n), uv_cov = fill(0.001, n), ra_err = fill(3e-6, n), dec_err = fill(3e-6, n), radec_cov = fill(-1e-14, n), flux_A = ones(n), flux_err_A = fill(0.1, n),
                                            significance = fill(9.0, n), significance_A = fill(9.0, n), nimg = fill(Int32(2), n), pass_number = fill(1, n),
                                            tile = fill(k, n), depth))
     # the second tile's first source duplicates the first tile's second one (within sep), shallower in its own tile
     cats = [rows(1, [10.0, 50.0], [10.0, 50.0], [5.0, 3.0]), rows(2, [50.1, 90.0], [50.0, 90.0], [1.0, 7.0])]
-    cat, n_dedup = J._merge_catalogs(cats, [:A], 2, 0.5)
+    cat, n_dedup, origin = J._merge_catalogs(cats, [:A], 2, 0.5)
     @test length(cat) == 3 && n_dedup == [0, 1] && cat.tile == [1, 1, 2]
+    # the merged catalog's source_id is its row, and each row knows its tile's source_id
+    @test cat.source_id == 1:3 && eltype(cat.source_id) == Int32 && origin == [(1, 1), (1, 2), (2, 2)]
     @test eltype(cat.u) == Float64 && eltype(cat.nimg) == Int32 && eltype(cat.tile) == Int
     # no tile with rows: empty columns of the same types
-    cat0, n0 = J._merge_catalogs([], [:A], 2, 0.5)
+    cat0, n0, _ = J._merge_catalogs([], [:A], 2, 0.5)
     @test isempty(cat0) && n0 == [0, 0] && eltype(cat0.u) == Float64 && eltype(cat0.nimg) == Int32 && eltype(cat0.pass_number) == Int
     # a source outside a two-tile cell, by its corner, fitted by each tile on the other's side of the line
     # u = 100.5 where their depths cross: one copy stays, whichever side each fit falls
     o = JointLoopOptions()
-    plan = (; options = o, bands = [:A], products = (), product_eltype = Float32, frame = TanGrid(0.0, 0.0, 0.1, 100, 100), cells = [(1:100, 1:100)],
+    plan = (; options = o, bands = [:A], products = (), columns = (), product_eltype = Float32, frame = TanGrid(0.0, 0.0, 0.1, 100, 100), cells = [(1:100, 1:100)],
             tiles = [(; core = (1:50, 1:100), cell = 1), (; core = (51:100, 1:100), cell = 1)])
     # results without a `hash` field, as an in-memory plan's may be
     tr(k, u, v) = (; tile = k, catalog = J.StructArray(rows(k, [u], [v], [J._depth(plan.tiles[k].core, u, v)])))
@@ -127,7 +129,7 @@ end
         # cutouts are snapped to the 20 px background box grid
         @test all(c -> (first(c.rows) - 1) % 20 == 0 && (first(c.cols) - 1) % 20 == 0 && (last(c.rows) % 20 == 0 || last(c.rows) == 300) &&
                        (last(c.cols) % 20 == 0 || last(c.cols) == 300), (c for t in p.tiles for c in t.cutouts))
-        # :auto: max(R_cap + R_fit, 3 boxes) + a box, in frame px; a smaller value warns; bad values throw
+        # :auto: max(model_rad_max + fit_rad, 3 boxes) + a box, in frame px; a smaller value warns; bad values throw
         @test plan_tiles(f.imgs, f.frame; options = JointLoopOptions(background = (; bkg_box_size = 30))).overlap == 120
         @test (@test_logs (:warn, r"overlap = 40 frame px is below the 80 px") plan_tiles(f.imgs, f.frame; tile_size = 330, overlap = 40)).overlap == 40
         @test_throws "overlap must be :auto or a non-negative integer" plan_tiles(f.imgs, f.frame; overlap = -1)
@@ -156,10 +158,13 @@ end
         # names must be unique: a worker finds each cutout's file by it
         dup = [ImageFootprint(im, e <= 2 ? "wfi02" : "img$e") for (e, im) in enumerate(f.imgs)]
         @test_throws "image names must be unique; repeated: \"wfi02\"" plan_tiles(dup, f.frame; overlap = 80)
-        # without PSFs, :auto needs a numeric R_cap
-        @test_throws "needs a numeric options.fit.R_cap" plan_tiles(fps, f.frame)
-        oc = JointLoopOptions(fit = JointFitOptions(R_cap = 30))
+        # without PSFs, :auto needs a numeric model_rad_max
+        @test_throws "needs a numeric options.fit.model_rad_max" plan_tiles(fps, f.frame)
+        oc = JointLoopOptions(fit = JointFitOptions(model_rad_max = 30))
         @test plan_tiles(fps, f.frame; options = oc).overlap == plan_tiles(f.imgs, f.frame; options = oc).overlap
+        # or the images' PSFs, given beside the footprints
+        @test plan_tiles(fps, f.frame; psfs = [im.psf for im in f.imgs]).overlap == plan_tiles(f.imgs, f.frame).overlap
+        @test_throws "psfs must be one per image" plan_tiles(fps, f.frame; psfs = [f.imgs[1].psf])
         # given cores: one tile each in their order, padded on every side, past the frame's edges too
         ny, nx = f.frame.ny, f.frame.nx
         cores = [(1:(ny ÷ 2), 1:(nx ÷ 2)), ((ny ÷ 2 + 1):ny, 1:(nx ÷ 2)), ((ny ÷ 2 - 30):(ny ÷ 2 + 30), (3nx ÷ 4 - 30):(3nx ÷ 4 + 30))]
@@ -176,6 +181,12 @@ end
         @test p.tiles[1].core == pc.tiles[1].core && p.tiles[1].padded == (1:(ny ÷ 2 + 80), 1:(nx ÷ 2 + 80))
         @test_throws "cores 1 and 2 overlap" plan_tiles(f.imgs, f.frame; cores = [(1:150, 1:200), (150:300, 1:200)])
         @test_throws "non-empty list of non-empty" plan_tiles(f.imgs, f.frame; cores = [(1:0, 1:10)])
+        # cells are named "1", "2", ... unless named: unique, non-empty, one per cell
+        @test pc.cell_names == ["1", "2", "3"] && p.cell_names == ["1"]
+        @test plan_tiles(f.imgs, f.frame; cores, cell_names = ["a", "b", "c"], overlap = 80).cell_names == ["a", "b", "c"]
+        @test_throws "cell_names has 2 names for 3 cells" plan_tiles(f.imgs, f.frame; cores, cell_names = ["a", "b"], overlap = 80)
+        @test_throws "cell_names must be unique and non-empty" plan_tiles(f.imgs, f.frame; cores, cell_names = ["a", "a", "c"], overlap = 80)
+        @test_throws "cell_names must be unique and non-empty" plan_tiles(f.imgs, f.frame; cores, cell_names = ["a", "", "c"], overlap = 80)
         # a cell over max_memory is split into near-equal parts, the fewest whose tiles all fit: with a cap
         # between the cell's estimate and its best split in two's, in two
         cell = (61:(ny - 60), 61:(nx - 60))
@@ -188,6 +199,17 @@ end
         ps = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = cap, density = 0)
         @test length(ps.tiles) == 2 && all(t -> t.mem_est <= cap && t.cell == 1, ps.tiles)
         @test sort(vcat([vec([(r, c) for r in t.core[1], c in t.core[2]]) for t in ps.tiles]...)) == sort(vec([(r, c) for r in cell[1], c in cell[2]]))
+        # a budget per backend: every tile fits each, and carries its estimate on each (`:gpu` for any GPU, whose estimate
+        # differs: fewer bytes per pixel, plus the render's stamp buffer)
+        pb = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = [J.KA.CPU() => cap, :gpu => Inf], density = 0)
+        @test [t.core for t in pb.tiles] == [t.core for t in ps.tiles] && all(t -> length(t.mem_ests) == 2 && t.mem_ests[1] == t.mem_est, pb.tiles)
+        @test only(p1.tiles).mem_ests == [only(p1.tiles).mem_est]
+        gpu(cs) = maximum(t -> only(t.mem_ests), plan_tiles(f.imgs, f.frame; cores = cs, overlap = 80, max_memory = [:gpu => Inf]).tiles)
+        capg = (minimum(gpu, halves) + gpu([cell])) / 2
+        @test minimum(gpu, halves) < gpu([cell]) != only(p1.tiles).mem_est
+        pg = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = [J.KA.CPU() => Inf, :gpu => capg], density = 0)
+        @test length(pg.tiles) == 2 && all(t -> t.mem_ests[2] <= capg, pg.tiles)
+        @test_throws "max_memory must be positive" plan_tiles(f.imgs, f.frame; cores = [cell], max_memory = [:gpu => 0], density = 0)
         # a density adds the sources' H; a function of frame position is taken at the padded tile's center
         @test plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, density = 0.01).tiles[1].mem_est > only(p1.tiles).mem_est
         at = NTuple{2, Float64}[]
@@ -196,6 +218,14 @@ end
         # every tile's center is queried (a split search may query other points too)
         centers = [((first(t.padded[1]) + last(t.padded[1])) / 2, (first(t.padded[2]) + last(t.padded[2])) / 2) for t in pd.tiles]
         @test issubset(centers, at)
+        # a function of the padded tile's ranges (one with no method for two numbers) is given each tile's
+        boxes = Tuple{UnitRange{Int}, UnitRange{Int}}[]
+        pbox = plan_tiles(f.imgs, f.frame; cores = [(1:(ny ÷ 2), 1:nx), ((ny ÷ 2 + 1):ny, 1:nx)], overlap = 80,
+                          density = (r::UnitRange{Int}, c::UnitRange{Int}) -> (push!(boxes, (r, c)); first(r) < ny / 4 ? 0.0 : 0.01))
+        @test issubset([t.padded for t in pbox.tiles], boxes) && [t.mem_est for t in pbox.tiles] == [t.mem_est for t in pd.tiles]
+        # with (mean, density-weighted mean), the pairs come from the second: a concentrated density has more of them
+        est(d) = only(plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, density = (r::UnitRange{Int}, c::UnitRange{Int}) -> d).tiles).mem_est
+        @test est((0.01, 0.04)) > est((0.01, 0.01)) == est(0.01) > est((0.0, 0.0))
         npix(t) = 87 * sum(c -> length(c.rows) * length(c.cols), t.cutouts)
         @test pd.tiles[1].mem_est == npix(pd.tiles[1]) && pd.tiles[2].mem_est > npix(pd.tiles[2])
         @test_throws "max_memory needs density" plan_tiles(f.imgs, f.frame; cores = [cell], max_memory = cap)
@@ -289,7 +319,7 @@ end
         d = [minimum(hypot.(c.u .- c1.u[i], c.v .- c1.v[i])) for i in eachindex(c1.u) if c1.depth[i] > 0]
         @test count(<(0.5), d) >= 0.99 * length(d) && abs(count(>(0), c.depth) - length(d)) <= 0.01 * length(d)
         # the products: each tile's core on the cell's detection grid
-        K = JointDetector().K; g = m.products.grid
+        K = JointDetectionOptions().detection_oversampling; g = m.products.grid
         @test keys(m.products) == (:nu, :nimg, :coadd_data, :coadd_nimg, :grid) && size(m.products.nu) == K .* length.(cell)
         @test all(isapprox.(grid_to_world(g, 1.0, 1.0), grid_to_world(J.oversample(f.frame, K), K * (first(cell[1]) - 1) + 1.0, K * (first(cell[2]) - 1) + 1.0); atol = 1e-12))
         for k in ks
@@ -351,7 +381,7 @@ end
         k = findall((d .< 0.5) .& isfinite.(c0.flux_err_A))
         @test median(abs.((c.flux_A[j[k]] .- c0.flux_A[k]) ./ c0.flux_err_A[k])) < 0.01
         # the assembled products are each tile's own products over its core
-        g = R.products.grid; K = JointDetector().K
+        g = R.products.grid; K = JointDetectionOptions().detection_oversampling
         @test g == R0.products.grid && R.products.nimg == R0.products.nimg
         @test all(e -> !any(isnan, R.products.background[e]), 1:4)
         for (kt, t) in enumerate(p.tiles)
@@ -392,7 +422,7 @@ end
         @test all(k -> R.tiles[k].status === :ok, (1, 3, 4)) && !any(==(2), R.catalog.tile)
         cr, cc = p.tiles[2].core
         @test !any(i -> first(cr) + 0.5 <= R.catalog.u[i] < last(cr) - 0.5 && first(cc) + 0.5 <= R.catalog.v[i] < last(cc) - 0.5, eachindex(R.catalog.u))
-        K = JointDetector().K
+        K = JointDetectionOptions().detection_oversampling
         core2 = falses(size(R.products.nu)); core2[(K * (first(cr) - 1) + 1):(K * last(cr)), (K * (first(cc) - 1) + 1):(K * last(cc))] .= true
         @test all(isnan, R.products.nu[core2]) && isnan.(R.products.nu)[.!core2] == isnan.(R0.products.nu)[.!core2]
         reads[] = 0
@@ -411,14 +441,14 @@ end
     @test R.tiles[1].bands == [:A] && R.tiles[2].bands == [:A, :B] && R.tiles[3].bands == [:B, :A]
     @test R.tiles[1].images == [1, 4] && R.tiles[2].images == [1, 2, 3, 4] && R.tiles[3].images == [2, 3, 4]
     c = R.catalog
-    @test propertynames(c)[8:11] == (:flux_A, :flux_B, :flux_err_A, :flux_err_B)
+    @test propertynames(c)[12:15] == (:flux_A, :flux_B, :flux_err_A, :flux_err_B)      # after source_id and the positions
     l = c.tile .== 1; r = c.tile .== 3
     @test count(l) > 50 && count(r) > 50
     @test all(isnan, c.flux_B[l]) && all(isnan, c.significance_B[l]) && all(isfinite, c.flux_A[l])
     # columns are matched by band name: the right tile's B fluxes are its band-1 fluxes
     @test count(isfinite, c.flux_B[r]) > 0.8 * count(r) && median(filter(isfinite, c.flux_B[r])) > 0
     @test keys(R.products.coadd_data) == (:A, :B)
-    K = JointDetector().K; cc = R.plan.tiles[3].core[2]
+    K = JointDetectionOptions().detection_oversampling; cc = R.plan.tiles[3].core[2]
     @test count(isfinite, R.products.coadd_data.B[:, (K * (first(cc) - 1) + 1):(K * last(cc))]) > 0.5 * K^2 * 326 * length(cc)
     # a fully masked cutout is left out of its tile: A2 masked over its left-tile cutout only
     w = copy(f.imgs[4].weight); w[:, only(c.cols for c in R.plan.tiles[1].cutouts if c.image == 4)] .= 0
@@ -435,23 +465,23 @@ end
 
     @testset "options as TOML" begin
         o = JointLoopOptions(detect_sigma = 4.0, blend_threshold = nothing, band_weights = Dict(:A => 2.0, :B => 0.5), discard_passes = 2,
-                             detector = JointDetector(K = 4), fit = JointFitOptions(R_cap = 30, model_rad = 2.5),
+                             detection = JointDetectionOptions(detection_oversampling = 4), fit = JointFitOptions(model_rad_max = 30, model_rad = 2.5),
                              background = (; bkg_estimator = CrowdPhot.MMMBackground(median_factor = 3.5, mean_factor = 2.0), bkg_box_size = (20, 30),
                                            bkg_rms_estimator = CrowdPhot.MADStdRMS()))
         d = J.TOML.parse(sprint(io -> J.TOML.print(io, J._toml(o); sorted = true)))
         # every field is written: nothing as "nothing", estimators by name (with their fields when they have some)
         @test Set(keys(d)) == Set(string.(fieldnames(JointLoopOptions))) && d["blend_threshold"] == "nothing" && d["psf_refine"] == "nothing"
-        @test d["fit"]["max_flux_step"] == Inf && d["fit"]["R_cap"] == 30 && d["accept"] == "nu" && d["band_weights"] == Dict("A" => 2.0, "B" => 0.5)
+        @test d["fit"]["max_flux_step"] == Inf && d["fit"]["model_rad_max"] == 30 && d["accept"] == "nu" && d["band_weights"] == Dict("A" => 2.0, "B" => 0.5)
         @test d["background"]["bkg_rms_estimator"] == "MADStdRMS" && d["background"]["bkg_estimator"] == Dict("type" => "MMMBackground", "median_factor" => 3.5, "mean_factor" => 2.0)
         r = J._options_from(JointLoopOptions, d, "options."; strict = true)
-        @test J._toml(r) == J._toml(o) && r.blend_threshold === nothing && r.psf_refine === nothing && r.fit.model_rad === 2.5 && r.fit.R_cap === 30
-        @test r.accept === :nu && r.detector.K == 4 && r.band_weights == o.band_weights && r.background.bkg_estimator == o.background.bkg_estimator
-        @test keys(r.background) == (:bkg_box_size, :bkg_estimator, :bkg_rms_estimator) && r.background.bkg_box_size === (20, 30)
+        @test J._toml(r) == J._toml(o) && r.blend_threshold === nothing && r.psf_refine === nothing && r.fit.model_rad === 2.5 && r.fit.model_rad_max === 30
+        @test r.accept === :nu && r.detection.detection_oversampling == 4 && r.band_weights == o.band_weights && r.background.bkg_estimator == o.background.bkg_estimator
+        @test keys(r.background) == keys(J._BACKGROUND_OPTIONS) && r.background.bkg_box_size === (20, 30)
         # a plan records every field, so a missing one is an error; a user's configuration takes the default
-        d2 = deepcopy(d); delete!(d2, "dedup"); delete!(d2["fit"], "R_fit")
+        d2 = deepcopy(d); delete!(d2, "dedup"); delete!(d2["fit"], "fit_rad")
         @test_throws "option options.dedup is missing" J._options_from(JointLoopOptions, d2, "options."; strict = true)
         r2 = J._options_from(JointLoopOptions, d2, "options."; strict = false)
-        @test r2.dedup == JointLoopOptions().dedup && r2.fit.R_fit == JointFitOptions().R_fit && r2.detect_sigma == 4.0
+        @test r2.dedup == JointLoopOptions().dedup && r2.fit.fit_rad == JointFitOptions().fit_rad && r2.detect_sigma == 4.0
         d3 = deepcopy(d); d3["fit"]["bogus"] = 1
         @test_throws "unknown option options.fit.bogus" J._options_from(JointLoopOptions, d3, "options."; strict = true)
         d4 = deepcopy(d); d4["detect_sigma"] = "five"
@@ -464,27 +494,55 @@ end
             @test_throws msg J._options_from(JointLoopOptions, d5, "options."; strict = true)
         end
         @test_throws "a plan can name only CrowdPhot.Background's estimators" J._toml(JointLoopOptions(background = (; bkg_estimator = NotOursBackground())))
+        # the public pair, as a configuration uses it; PSF refinement too, its `passes` range as [first, last]
+        po = JointLoopOptions(psf_refine = PSFRefineOptions(passes = 2:5, window = 3, star_nsigma = 4.0, gauge = :derivative))
+        dp = J.TOML.parse(sprint(io -> J.TOML.print(io, J.options_table(po); sorted = true)))
+        @test dp["psf_refine"]["passes"] == [2, 5] && dp["psf_refine"]["gauge"] == "derivative" && dp["psf_refine"]["snr_max"] == Inf
+        rp = J.read_options(JointLoopOptions, dp; strict = true)
+        @test J.options_table(rp) == J.options_table(po) && rp.psf_refine.passes === 2:5 && rp.psf_refine.window === 3
+        @test J.read_options(PSFRefineOptions, Dict{String, Any}()).passes === PSFRefineOptions().passes
+        @test J.options_table(J.read_options(PSFRefineOptions, Dict{String, Any}())) == J.options_table(PSFRefineOptions())
+        @test_throws "option passes: [1, 2, 3] is not a range [first, last]" J.read_options(PSFRefineOptions, Dict{String, Any}("passes" => [1, 2, 3]))
+        @test_throws "option passes: Bool[1, 0] is not a UnitRange" J.read_options(PSFRefineOptions, Dict{String, Any}("passes" => [true, false]))
+        @test_throws "option max_iter: true is not a Int" J.read_options(JointLoopOptions, Dict{String, Any}("max_iter" => true))
+        @test_throws "option prune_snr_min: false is not a Float64" J.read_options(JointLoopOptions, Dict{String, Any}("prune_snr_min" => false))
+        @test J.read_options(JointLoopOptions, Dict{String, Any}("device_background" => false)).device_background === false
+        @test_throws "option background.sigma: Bool[1, 0] is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("sigma" => [true, false])))
+        @test_throws "option background.bkg_box_size: Bool[1, 0] is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_box_size" => [true, false])))
+        @test_throws "is not a" J._options_from(J._BACKGROUND_OPTIONS, (; bkg_box_size = (true, false)), "b."; strict = false)    # in memory, as from a file
+        @test J.check_options(JointLoopOptions()) === nothing
+        # the configuration's view: options that are tables of options, and the table named before a bad key
+        @test J.option_subtables(JointLoopOptions) == ["background"] && isempty(J.option_subtables(JointFitOptions))
+        @test_throws "option [loop].background.bkg_box_size: \"x\" is not a" J.read_options(JointLoopOptions, Dict{String, Any}("background" => Dict{String, Any}("bkg_box_size" => "x")); prefix = "[loop].")
+        @test_throws "unknown option [fit].bogus" J.read_options(JointFitOptions, Dict{String, Any}("bogus" => 1); prefix = "[fit].")
+        if VERSION >= v"1.11"
+            @test all(n -> Base.ispublic(J, n) && !Base.isexported(J, n), (:read_options, :options_table, :check_options, :option_subtables))
+        end
+        @test_throws "accept must be :nu or :snm" J.check_options(JointLoopOptions(accept = :typo))
+        @test_throws "gauge must be :moment, :derivative, :phase_sums or :equal_split" J.check_options(JointLoopOptions(psf_refine = PSFRefineOptions(gauge = :typo)))
+        @test_throws "unknown option bogus" J.read_options(JointDetectionOptions, Dict{String, Any}("bogus" => 1))
+        @test J.options_table(J.read_options(JointLoopOptions, d2)) == J.options_table(J._options_from(JointLoopOptions, d2, ""; strict = false))
         # background keywords and estimator fields read by their schema: `nothing` and tuples survive, estimator
         # fields are Float64, and plan_tiles normalizes the same way, so a plan matches its file
         bo = JointLoopOptions(background = (; bkg_estimator = CrowdPhot.MMMBackground(median_factor = 3.5f0, mean_factor = 2.0f0),
-                                             bkg_kws = (; sigma = nothing, filter_size = (3, 5), maxiters = 4)))
+                                             sigma = nothing, filter_size = (3, 5), maxiters = 4))
         db = J.TOML.parse(sprint(io -> J.TOML.print(io, J._toml(bo); sorted = true)))
         rb = J._options_from(JointLoopOptions, db, "options."; strict = true).background
-        @test rb.bkg_kws === (; filter_size = (3, 5), sigma = nothing, maxiters = 4)
+        @test (rb.filter_size, rb.sigma, rb.maxiters) === ((3, 5), nothing, 4)
         @test rb.bkg_estimator === CrowdPhot.MMMBackground(median_factor = 3.5, mean_factor = 2.0)
         @test plan_tiles(fps, f.frame; overlap = 80, options = bo).options.background === rb
-        @test J._options_from(J._BKG_KWS, (; sigma = 3, filter_size = [3, 3]), "k."; strict = true) === (; filter_size = (3, 3), sigma = 3.0)
-        @test J._options_from(J._BKG_KWS, (; sigma = (2, 5)), "k."; strict = true) === (; sigma = (2.0, 5.0))
-        @test_throws "option k.sigma: (1, 2, 3) is not a" J._options_from(J._BKG_KWS, (; sigma = (1, 2, 3)), "k."; strict = true)
-        @test_throws "unknown option options.background.bkg_kws.mask" plan_tiles(fps, f.frame; overlap = 80,
-                                                                                 options = JointLoopOptions(background = (; bkg_kws = (; mask = trues(2, 2)))))
+        @test J._options_from(J._BACKGROUND_OPTIONS, (; sigma = 3, filter_size = [3, 3]), "k."; strict = true) === (; filter_size = (3, 3), sigma = 3.0)
+        @test J._options_from(J._BACKGROUND_OPTIONS, (; sigma = (2, 5)), "k."; strict = true) === (; sigma = (2.0, 5.0))
+        @test_throws "option k.sigma: (1, 2, 3) is not a" J._options_from(J._BACKGROUND_OPTIONS, (; sigma = (1, 2, 3)), "k."; strict = true)
+        @test_throws "unsupported background keyword(s) mask" JointLoopOptions(background = (; mask = trues(2, 2)))
         # another module's estimator, or a function, is kept in memory (only write_plan refuses it)
         @test plan_tiles(fps, f.frame; overlap = 80, options = JointLoopOptions(background = (; bkg_estimator = NotOursBackground()))).options.background.bkg_estimator === NotOursBackground()
         pf = plan_tiles(fps, f.frame; overlap = 80, options = JointLoopOptions(background = (; bkg_estimator = median, bkg_rms_estimator = std)))
         @test pf.options.background.bkg_estimator === median && pf.options.background.bkg_rms_estimator === std
         @test_throws "a plan file can't hold a" write_plan(joinpath(mktempdir(), "fn"), pf)
-        # the schema's keywords are ones Background2D and background2d! take
-        @test any(m -> keys(J._BKG_KWS) ⊆ Base.kwarg_decl(m), methods(CrowdPhot.Background2D)) && keys(J._BKG_KWS) ⊆ Base.kwarg_decl(only(methods(J.background2d!)))
+        # the mesh's settings are keywords Background2D and background2d! take, with the defaults the options fill in
+        mesh = keys(J._background_settings((;)).kws)
+        @test any(m -> mesh ⊆ Base.kwarg_decl(m), methods(CrowdPhot.Background2D)) && mesh ⊆ Base.kwarg_decl(only(methods(J.background2d!)))
     end
 
     @testset "exclusions" begin
@@ -508,8 +566,8 @@ end
     @testset "write, read back, refuse edits" begin
         root = mktempdir()
         cores = [(1:(ny ÷ 2), 1:nx), ((ny ÷ 2 + 1):ny, 1:nx), ((ny + 500):(ny + 520), 1:20)]
-        p = plan_tiles(fps, f.frame; cores, overlap = 80, options = o3, products = (:nu, :coadd), coadd_options = (; clip = 3, pixfrac = 0.8),
-                       product_eltype = Float64, exclude = ["img4" => "a test"])
+        p = plan_tiles(fps, f.frame; cores, cell_names = ["north", "south", "far"], overlap = 80, options = o3, products = (:nu, :coadd),
+                       coadd_options = (; clip = 3, pixfrac = 0.8), product_eltype = Float64, exclude = ["img4" => "a test"])
         # coadd_options in their canonical order and types, as the file reads them back; a value of the wrong type
         # is an error naming the option
         @test p.coadd_options === (; pixfrac = 0.8, clip = 3.0) && p.uncovered == [3]
@@ -525,13 +583,18 @@ end
         rp = read_plan(dir)
         @test rp.hash == h && (rp.N, rp.M, rp.tile_size, rp.overlap) == (p.N, p.M, p.tile_size, p.overlap)
         @test (rp.bands, rp.products, rp.coadd_options, rp.product_eltype, rp.frame) == (p.bands, p.products, p.coadd_options, p.product_eltype, p.frame)
-        @test (rp.images, rp.excluded, rp.cells, rp.uncovered) == (p.images, p.excluded, p.cells, p.uncovered) && J._toml(rp.options) == J._toml(p.options)
+        @test (rp.images, rp.excluded, rp.cells, rp.cell_names, rp.uncovered) == (p.images, p.excluded, p.cells, p.cell_names, p.uncovered) &&
+              J._toml(rp.options) == J._toml(p.options) && rp.info === nothing
+        # each cell a table: its name, core and whether it is uncovered; the pixel convention stated
+        ix = J.TOML.parsefile(joinpath(dir, "plan.toml"))
+        @test ix["cells"][3] == Dict("name" => "far", "core" => [[ny + 500, ny + 520], [1, 20]], "uncovered" => true) && ix["pixel_indices"] == "1-based"
         # the index's tiles are the plan's without cutouts, frames exact, with each one's shard and hash
         @test [Base.structdiff(t, NamedTuple{(:shard, :hash)}) for t in rp.tiles] == [Base.structdiff(t, NamedTuple{(:cutouts,)}) for t in p.tiles]
         @test [t.shard for t in rp.tiles] == collect(eachindex(p.tiles)) && allunique(t.hash for t in rp.tiles)
         # one job per cell, read from its shards alone: the tiles exactly as planned, and the images they use
         jobs = [read_job(dir, j) for j in eachindex(p.cells)]
         @test [jb.cells for jb in jobs] == [[1], [2], [3]] && all(jb -> jb.plan_hash == h, jobs) && isempty(jobs[3].tiles)
+        @test [jb.cell_names for jb in jobs] == [["north"], ["south"], ["far"]] && all(jb -> jb.info === nothing, jobs)
         @test sort(vcat([collect(keys(jb.tiles)) for jb in jobs]...)) == collect(eachindex(p.tiles))
         @test all(jb -> all(k -> Base.structdiff(jb.tiles[k], NamedTuple{(:hash,)}) == p.tiles[k] && jb.tiles[k].hash == rp.tiles[k].hash &&
                                  p.tiles[k].cell == only(jb.cells), keys(jb.tiles)), jobs)
@@ -568,6 +631,11 @@ end
                                  ("rehashed_plan", "max_iter = 3" => "max_iter = 4", "plan table differs from"))
             bad = copied(name); edit!(shard1(bad), pat); rehash!(shard1(bad))
             @test_throws msg read_job(bad, 1)
+        end
+        # another pixel convention, stated consistently, is refused by both readers
+        for (file, reader) in (("plan.toml", read_plan), ("jobs.toml", d -> read_job(d, 1)))
+            bad = copied("pixels_" * file); edit!(joinpath(bad, file), "pixel_indices = \"1-based\"" => "pixel_indices = \"0-based\""); rehash!(joinpath(bad, file))
+            @test_throws "states pixel indices \"0-based\"; this CrowdPhot reads \"1-based\"" reader(bad)
         end
         @test any(c -> c.image == 1, p.tiles[1].cutouts) && p.images[1].dims == p.images[2].dims && p.images[1].band == p.images[2].band
         bad = copied("other_version"); edit!(joinpath(bad, "plan.toml"), r"^version = 1$"m => "version = 2")
@@ -631,6 +699,10 @@ end
         gfps = [ImageFootprint(im, "img$e") for (e, im) in enumerate(g.imgs)]
         pa = plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80)
         pb = plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80, exclude = ["img2" => "a test"])
+        # the bands keep the list's order when the first image is excluded (img2, a B, is then the first kept); a band
+        # whose every image is excluded is dropped
+        @test pa.bands == [:A, :B] && plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80, exclude = ["img1" => "t"]).bands == [:A, :B]
+        @test plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80, exclude = ["img1" => "t", "img4" => "t"]).bands == [:B]
         @test !any(c -> c.name == "img2", pa.tiles[1].cutouts) && any(c -> c.name == "img2", pa.tiles[3].cutouts)
         root = mktempdir()
         da = joinpath(root, "with_img2"); db = joinpath(root, "without_img2")
@@ -646,5 +718,24 @@ end
         @test only(c.image for c in pa.tiles[1].cutouts if c.name == "img4") == 4
         dc = joinpath(root, "list_without_img2"); write_plan(dc, pc)
         @test read_plan(dc).tiles[1].hash == ra.tiles[1].hash
+        # an image's meta (its calibration) is in the hash of exactly the tiles using it; the plan's meta in every tile's
+        cal(v) = [Dict{String, Any}("flux_scale" => e == 2 ? v : 1.0) for e in eachindex(gfps)]
+        dm1 = joinpath(root, "meta1"); dm2 = joinpath(root, "meta2"); dm3 = joinpath(root, "meta3")
+        write_plan(dm1, pa; meta = Dict("precision" => "float32"), image_meta = cal(1.0))
+        write_plan(dm2, pa; meta = Dict("precision" => "float32"), image_meta = cal(1.1))
+        write_plan(dm3, pa; meta = Dict("precision" => "float64"), image_meta = cal(1.0))
+        r1, r2, r3 = read_plan(dm1), read_plan(dm2), read_plan(dm3)
+        @test r1.meta == Dict("precision" => "float32") && ra.meta === nothing && r1.images[2].meta == Dict("flux_scale" => 1.0) && ra.images == pa.images
+        @test r1.tiles[1].hash == r2.tiles[1].hash != ra.tiles[1].hash && r1.tiles[3].hash != r2.tiles[3].hash
+        @test all(k -> r3.tiles[k].hash != r1.tiles[k].hash, eachindex(r1.tiles))
+        jb = read_job(dm2, 1)
+        @test jb.meta == r2.meta && all(e -> jb.images[e].meta == cal(1.1)[e], keys(jb.images))
+        @test_throws "image_meta must be one table per image" write_plan(joinpath(root, "meta4"), pa; image_meta = cal(1.0)[1:2])
+        # info (how the plan names things) and the cells' names are in no tile's identity hash
+        pn = plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80, cell_names = ["renamed"])
+        di = joinpath(root, "info"); write_plan(di, pn; meta = Dict("precision" => "float32"), image_meta = cal(1.0), info = Dict("region" => "r1"))
+        ri = read_plan(di)
+        @test ri.info == Dict("region" => "r1") && read_job(di, 1).info == ri.info && ri.cell_names == ["renamed"]
+        @test [t.hash for t in ri.tiles] == [t.hash for t in r1.tiles] && ri.hash != r1.hash
     end
 end

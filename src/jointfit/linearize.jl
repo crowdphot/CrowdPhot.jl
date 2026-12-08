@@ -63,11 +63,11 @@ end
 # Int32), so `linearize` can read them together with its other sizes.  Counts come from the scan
 # rather than `sum!(...; dims)`: Metal compiles its dims reductions anew for every array shape
 # (~0.2 s each), and N changes every pass.
-function stamp_counts(sc::JointScene, fp::Footprint, R_fit)
+function stamp_counts(sc::JointScene, fp::Footprint, fit_rad)
     be = sc.backend; N, E = size(fp.ay)
     N * E < typemax(Int32) || throw(ArgumentError("$N sources x $E images exceed the Int32 stamp index"))
     el = KA.allocate(be, Int32, N, E)
-    launch!(stamp_eligible_kernel!, be, N * E, el, fp.ay, fp.ax, fp.mR, sc.dev, Int32(R_fit))
+    launch!(stamp_eligible_kernel!, be, N * E, el, fp.ay, fp.ax, fp.mR, sc.dev, Int32(fit_rad))
     pidx = reshape(_scan(vec(el)), N, E)
     counts = KA.zeros(be, Int32, E)
     N > 0 && launch!(stamp_count_kernel!, be, E, counts, pidx, N)
@@ -450,6 +450,45 @@ free!(lin::Linearization) = foreach(KA.unsafe_free!, (lin.g, lin.D, lin.hdiag, l
     end
 end
 
+# Fixed positions (`JointLoopOptions(initial_fixed_positions)`): the (u, v) of a source with `fixed[s] != 0` leave the
+# equilibrated system exactly.  Its gradient entries are zero, its own block's position rows and columns the identity,
+# and its raw diagonal 0 (so the error estimates leave the coordinates out, for it and as a neighbor); every pair
+# block loses those rows where it is the row source and those columns where it is the column source, since CG reads
+# both `Ho` and its transpose.  CG from x = 0 then keeps the position entries at exactly 0.
+@kernel function fix_own_kernel!(g, Hd, hdiag, @Const(fixed))
+    s = @index(Global)
+    if fixed[s] != 0
+        T = eltype(Hd); P = size(Hd, 1)
+        for k in 1:2
+            g[k, s] = zero(T); hdiag[k, s] = zero(T)
+            for c in 1:P
+                Hd[k, c, s] = zero(T); Hd[c, k, s] = zero(T)
+            end
+            Hd[k, k, s] = one(T)
+        end
+    end
+end
+
+@kernel function fix_pair_kernel!(Ho, @Const(row), @Const(nbr), @Const(fixed))
+    q = @index(Global)
+    T = eltype(Ho); P = size(Ho, 1)
+    if fixed[row[q]] != 0
+        for c in 1:P, k in 1:2; Ho[k, c, q] = zero(T); end
+    end
+    if fixed[nbr[q]] != 0
+        for k in 1:2, r in 1:P; Ho[r, k, q] = zero(T); end
+    end
+end
+
+"Remove the fixed sources' positions from `lin` (`fixed`: a device vector, nonzero for a fixed source; `nothing`: none)."
+function fix_positions!(lin::Linearization, fixed, be)
+    fixed === nothing && return lin
+    N = size(lin.g, 2); np = size(lin.Ho, 3)
+    N > 0 && launch!(fix_own_kernel!, be, N, lin.g, lin.Hd, lin.hdiag, fixed)
+    np > 0 && launch!(fix_pair_kernel!, be, np, lin.Ho, lin.pat.row, lin.pat.nbr, fixed)
+    return lin
+end
+
 @kernel function equilibrate_pair_kernel!(Ho, @Const(D), @Const(row), @Const(nbr))
     q = @index(Global)
     P = size(D, 1)
@@ -479,7 +518,7 @@ LinearizeWork(sc::JointScene{T}; bkg = nothing) where {T} =
                   cost_parts(sc.backend, T), bkg)
 
 """
-    linearize(sc, θ, rt, work; R_fit, stamp_budget = 100_000_000, grad_support = :fit) -> Linearization
+    linearize(sc, θ, rt, work; fit_rad, stamp_budget = 100_000_000, grad_support = :fit) -> Linearization
 
 Footprint, cost support and residual, stamps, gradient and equilibrated H at `θ`; with
 `grad_support = :model` the gradient and each source's own H block also cover its model box beyond
@@ -488,10 +527,10 @@ holds the model at `θ` and `work.resid` the weighted residual on return.  One h
 synchronization: the per-image stamp counts, the pair count and the cost partials are read
 together.
 """
-function linearize(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, work::LinearizeWork; R_fit::Integer,
+function linearize(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, work::LinearizeWork; fit_rad::Integer,
         stamp_budget::Integer = 100_000_000, grad_support::Symbol = :fit) where {T}
     grad_support in (:fit, :model) || throw(ArgumentError("grad_support must be :fit or :model, got :$grad_support"))
-    be = sc.backend; P, N = size(θ); E = nimages(sc); R = Int32(R_fit)
+    be = sc.backend; P, N = size(θ); E = nimages(sc); R = Int32(fit_rad)
     fp = footprint(sc, θ, rt)
     fit_mask!(work.mask, sc, fp, R)
     render!(work.model, sc, θ, fp)

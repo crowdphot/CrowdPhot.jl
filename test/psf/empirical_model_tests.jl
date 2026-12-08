@@ -105,6 +105,18 @@ end
     @test all(==(1), x) # Fallback infill should fill all holes in this case
 end
 
+@testset "recenter_grid_to_origin! keeps the grid's edges" begin
+    # a grid whose wings do not reach zero at its edges, its centroid 0.4 and 0.7 samples off the origin: the shift reads
+    # beyond the far edges, which the edge samples extend (zero fill emptied the last row and column)
+    n = 41; o = 21.0
+    A = [exp(-((i - o - 0.4)^2 + (j - o - 0.7)^2) / 50) + 1e-3 for i in 1:n, j in 1:n]
+    B = CrowdPhot.PSF.recenter_grid_to_origin!(copy(A), (y = o, x = o), (4, 4))
+    @test all(>(0.9e-3), B[1, :]) && all(>(0.9e-3), B[end, :]) && all(>(0.9e-3), B[:, 1]) && all(>(0.9e-3), B[:, end])
+    # and the shift recenters it: the positive-weight centroid moves to the origin
+    c(M) = (sum(M .* (1:n)) / sum(M), sum(M .* (1:n)') / sum(M))
+    @test all(abs.(c(B) .- o) .< abs.(c(A) .- o))
+end
+
 @testset "_as_oversampling" begin
     # Confirm accepted scalar and axis-specific oversampling forms.
     @test _as_oversampling(2) == (2, 2)
@@ -186,11 +198,21 @@ end
     truth = _truth_grid(truth_model, psf)
     @test size(psf.data) == (21, 21)
     @test sum(psf.data) ≈ 4.0
+    # every sub-pixel phase bank sums to one (a star at any sub-pixel position keeps its whole flux)
+    banks = [sum(psf.data[i, j] for i in axes(psf.data, 1), j in axes(psf.data, 2) if mod(i - 11, 2) == a && mod(j - 11, 2) == b) for a in 0:1, b in 0:1]
+    @test all(≈(1.0), banks)
     @test count(result.used) ≥ 65
     @test mean(abs.(psf.data .- truth)) < 0.003
     @test mean(hypot.(sources.x[result.used] .- result.x[result.used], sources.y[result.used] .- result.y[result.used])) < 0.05
     # Guard against extrapolating unconstrained edge holes into a false PSF tail.
     @test maximum(abs.(psf.data .- truth)[20:21, 15:21]) < 1e-5
+
+    # The result's star parameters are a fit against the returned ePSF: the builder's own star fit, started from them,
+    # does not move them.
+    ss = CrowdPhot.PSF.extract_stars(image, result.y, result.x, 5.0; drop_edge = false, rad = 5.0)
+    ss = [ConstructionBase.setproperties(s, (y = result.y[k], x = result.x[k], flux = result.flux[k], bkg = result.bkg[k])) for (k, s) in enumerate(ss)]
+    refit = CrowdPhot.PSF.fit_all_stars(ss, psf, image; badmask = nothing, reweight = nothing, star_max_iter = 100, fit_bkg = false, show_trace = false, fit_rad = 5.0)
+    @test maximum(hypot(refit[k].y - result.y[k], refit[k].x - result.x[k]) for k in findall(result.used)) < 1e-4
 
     # Fit the stars in the image with the measured PSF model to confirm it can reproduce the input fluxes and centroids.
     for k in eachindex(sources.x)
@@ -268,4 +290,107 @@ end
     @test count(result.used) ≥ 60
     @test mean(abs.(psf.data .- truth)) < 1e-3
     @test median(hypot.(sources.x[result.used] .- result.x[result.used], sources.y[result.used] .- result.y[result.used])) < 0.075
+end
+
+@testset "broaden" begin
+    using CrowdPhot.PSF: broaden, GriddedPSFModel
+    # A Gaussian stamp (σ = 1 native px) far from its edges, oversampled 4 in x and 8 in y, so an axis mix-up shows.
+    sx, sy = 4, 8
+    stamp(σ) = [exp(-((i - 81)^2 / sy^2 + (j - 81)^2 / sx^2) / (2σ^2)) for i in 1:161, j in 1:161]
+    p = ImagePSF(stamp(1.0); oversampling = (sx, sy), y = 3.0, x = 4.0, flux = 2.0, bkg = 0.5, fill_value = 0.1)
+    # second moments (native px²) about the stamp's center, rows y and columns x
+    moments(d) = (w = d ./ sum(d); (sum(w[i, j] * ((i - 81) / sy)^2 for i in axes(d, 1), j in axes(d, 2)),
+                                    sum(w[i, j] * ((j - 81) / sx)^2 for i in axes(d, 1), j in axes(d, 2))))
+    vy0, vx0 = moments(p.data)
+    b = broaden(p, (0.3, 0.5))
+    vy, vx = moments(b.data)
+    @test vy - vy0 ≈ 0.3^2 atol = 1e-4
+    @test vx - vx0 ≈ 0.5^2 atol = 1e-4
+    @test sum(b.data) ≈ sum(p.data) rtol = 1e-10            # nothing carried past the edges here
+    @test size(b.data) == size(p.data) && b.origin == p.origin && b.oversampling == p.oversampling && b.fill_value == p.fill_value
+    @test (b.y, b.x, b.flux, b.bkg) == (p.y, p.x, p.flux, p.bkg)
+    # a number is the same σ in both directions, and equals the pair
+    @test broaden(p, 0.4).data ≈ broaden(p, (0.4, 0.4)).data
+    @test broaden(p, [0.3, 0.5]).data ≈ b.data
+    # zero is the identity, and a tiny σ (whose square underflows) leaves the stamp as it is
+    @test broaden(p, 0) === p && broaden(p, (0.0, 0.0)) === p
+    tiny = ImagePSF(rand(StableRNG(1), Float32, 9, 9) .+ 0.5f0)
+    @test broaden(tiny, 1e-30).data == tiny.data
+    # broadening by a Gaussian is a Gaussian of the summed variances: σ = 1 broadened by 0.6 is σ = sqrt(1.36)
+    q = broaden(ImagePSF(stamp(1.0); oversampling = (sx, sy)), 0.6)
+    @test q.data ./ sum(q.data) ≈ stamp(sqrt(1.36)) ./ sum(stamp(sqrt(1.36))) atol = 1e-5
+    # light carried past the stamp's edge is lost: a stamp with light at its edge loses some of its sum
+    e = ImagePSF(ones(12, 12); oversampling = 4)
+    @test sum(broaden(e, 0.5).data) < sum(e.data)
+    @test_throws "`σ` must be a finite non-negative number or a pair (σy, σx) of them" broaden(p, -0.1)
+    @test_throws "`σ` must be a finite non-negative number" broaden(p, NaN)
+    @test_throws "`σ` must be a finite non-negative number" broaden(p, (0.1, 0.2, 0.3))
+    @test_throws "`σ` must be a finite non-negative number" broaden(p, (0.1, Inf))
+
+    # a gridded model: each node broadened, grid and fit parameters kept
+    nodes = [ImagePSF(stamp(f); oversampling = (sx, sy)) for f in (1.0, 1.2, 1.4, 1.6)]
+    g = GriddedPSFModel(nodes, [1.0, 1.0, 100.0, 100.0], [1.0, 100.0, 1.0, 100.0]; y = 5.0, x = 6.0, flux = 3.0)
+    gb = broaden(g, (0.3, 0.5))
+    @test all(gb.psfs[k].data ≈ broaden(nodes[k], (0.3, 0.5)).data for k in 1:4)
+    @test gb.grid_y == g.grid_y && gb.grid_x == g.grid_x && (gb.y, gb.x, gb.flux, gb.bkg) == (g.y, g.x, g.flux, g.bkg)
+    @test broaden(g, 0) === g
+end
+
+@testset "ePSF builder: initial star flux" begin
+    extract_stars = CrowdPhot.PSF.extract_stars
+    img = zeros(21, 21); img[11, 11] = 100.0
+    # an explicit 7 x 7 cutout: pixels outside it never enter, whatever the aperture's radius
+    s1 = only(extract_stars(img, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 10.0))
+    img2 = copy(img); img2[1:7, :] .= 50.0; img2[15:21, :] .= 50.0
+    s2 = only(extract_stars(img2, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 10.0))
+    @test s1.flux == s2.flux == 100.0
+    # negative pixels are summed, not clipped at zero (which adds the noise's positive half over the aperture)
+    img3 = zeros(21, 21); img3[11, 11] = 100.0; img3[10, 11] = -30.0
+    @test only(extract_stars(img3, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0)).flux ≈ 70.0
+    # a non-positive sum falls back to the peak of the finite pixels; a NaN pixel does not make the flux NaN
+    img4 = zeros(21, 21); img4[10:12, 10:12] .= -2.0; img4[9, 9] = NaN
+    s4 = only(extract_stars(img4, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0))
+    @test isfinite(s4.flux) && s4.flux > 0
+end
+
+@testset "ePSF builder: badmask from the start" begin
+    extract_stars = CrowdPhot.PSF.extract_stars
+    # masked pixels are left out of the initial flux, its peak fallback and the edge sky, whatever their values
+    img = fill(5.0, 21, 21); img[11, 11] += 100.0
+    m = falses(21, 21); m[10, 11] = true; m[8, 8] = true
+    for v in (0.0, 1e6, -1e6, NaN)
+        im2 = copy(img); im2[10, 11] = v; im2[8, 8] = v
+        s = only(extract_stars(im2, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0, badmask = m))
+        @test s.flux == 100.0 && s.bkg == 5.0
+    end
+    # through fit_psf: a masked pixel's value cannot change the built ePSF (both the stack and the initial fluxes see
+    # the mask); a mask of the wrong size throws before extraction
+    ys, xs = [16.3, 16.7, 47.2, 48.6], [15.8, 48.1, 16.4, 47.5]
+    prf = CircularGaussianPRF(; y = 0.0, x = 0.0, fwhm = 2.4, flux = 1.0, bkg = 0.0)
+    sim = [sum(2e4 * evaluate(prf, i - yk, j - xk) for (yk, xk) in zip(ys, xs)) for i in 1:64, j in 1:64]
+    bm = falses(64, 64); bm[17, 16] = true; bm[13, 13] = true          # in a star's aperture, and in its cutout's edge
+    built = map((0.0, 3e5, -3e5)) do v
+        s2 = copy(sim); s2[17, 16] = v; s2[13, 13] = v
+        first(fit_psf(ImagePSF, s2, ys, xs; psf_rad = 6, fit_rad = 3, badmask = bm, maxiters = 2)).data
+    end
+    @test built[1] == built[2] == built[3]
+    @test_throws "`badmask` must have the same size as `image`" fit_psf(ImagePSF, sim, ys, xs; psf_rad = 6, badmask = falses(10, 10))
+end
+
+@testset "ePSF builder: local_bkg" begin
+    extract_stars = CrowdPhot.PSF.extract_stars
+    img = fill(5.0, 21, 21); img[11, 11] += 100.0
+    # the default: the median of the cutout's edge pixels; local_bkg = false: 0, for a background-subtracted image
+    @test only(extract_stars(img, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0)).bkg == 5.0
+    @test only(extract_stars(img, ((8:14, 8:14),); x = [11.0], y = [11.0], rad = 3.0, local_bkg = false)).bkg == 0.0
+    @test only(extract_stars(img, [11.0], [11.0], 3; drop_edge = true, rad = 3.0, local_bkg = false)).bkg == 0.0
+    # through fit_psf (both methods), with each star's background held fixed: it stays 0
+    ys, xs = [16.3, 16.7, 47.2, 48.6], [15.8, 48.1, 16.4, 47.5]
+    prf = CircularGaussianPRF(; y = 0.0, x = 0.0, fwhm = 2.4, flux = 1.0, bkg = 0.0)
+    sim = [sum(2e4 * evaluate(prf, i - yk, j - xk) for (yk, xk) in zip(ys, xs)) for i in 1:64, j in 1:64]
+    _, r1 = fit_psf(ImagePSF, sim, ys, xs; psf_rad = 6, fit_rad = 3, local_bkg = false, maxiters = 2)
+    @test all(iszero, r1.bkg)
+    inds = [(y0 - 6:y0 + 6, x0 - 6:x0 + 6) for (y0, x0) in ((16, 16), (17, 48), (47, 16), (49, 48))]
+    _, r2 = fit_psf(ImagePSF, sim, inds; y = ys, x = xs, psf_rad = 6, fit_rad = 3, local_bkg = false, maxiters = 2)
+    @test all(iszero, r2.bkg)
 end

@@ -22,7 +22,8 @@ are variances in the residual's units squared.
 - `ny`, `nx`: the image size.
 - `L`: the lag range, per axis, the parameters were fitted over.  It does not limit
   the tables [`_sigma_b_lags`](@ref) builds.
-- `a`, `b`, `ell`: the per-cell parameters.
+- `a`, `b`, `ell`: the per-cell parameters, zero (`ell` the first of the grid) where a cell's window has no estimate.
+- `fitted`: whether the cell's window had the pixels for an estimate (a fitted zero is an estimate).
 - `acf`: `acf(y, x)` returns the PSF autocorrelation table at lags `-La:La` per axis,
   indexed from its center, for some `La >= L`; tables of `Σ_B` can reach lag `La`.
 """
@@ -35,6 +36,7 @@ struct BackgroundCovariance{T, F}
     b::Matrix{T}
     ell::Matrix{T}
     acf::F
+    fitted::Matrix{Bool}
 end
 
 _cell_center(i, box, n) = min(n, (i - 1) * box + (box + 1) ÷ 2)
@@ -111,7 +113,7 @@ function _background_covariance(resid::AbstractMatrix, valid::AbstractMatrix{Boo
         end
     end
     k = max(1, ceil(Int, (half_width - box / 2) / box))
-    a = zeros(T, ncy, ncx); b = zeros(T, ncy, ncx); ell = fill(T(first(ells)), ncy, ncx)
+    a = zeros(T, ncy, ncx); b = zeros(T, ncy, ncx); ell = fill(T(first(ells)), ncy, ncx); fitted = falses(ncy, ncx)
     C = zeros(nl)
     wts = ones(nl)
     Kl = [[exp(-(dy^2 + dx^2) / (2 * l^2)) for (dy, dx) in lags] for l in ells]
@@ -141,9 +143,9 @@ function _background_covariance(resid::AbstractMatrix, valid::AbstractMatrix{Boo
             f = _nnls2(Ap, K, C, wts)
             f[3] < best[1] && (best = (f[3], f[1], f[2], Float64(ells[il])))
         end
-        a[ci, cj], b[ci, cj], ell[ci, cj] = T(best[2]), T(best[3]), T(best[4])
+        a[ci, cj], b[ci, cj], ell[ci, cj] = T(best[2]), T(best[3]), T(best[4]); fitted[ci, cj] = true
     end
-    return BackgroundCovariance(box, ny, nx, L, a, b, ell, acf)
+    return BackgroundCovariance(box, ny, nx, L, a, b, ell, acf, Matrix(fitted))
 end
 
 # Weighted nonnegative least squares of `y ≈ α u + β v` by enumerating the active

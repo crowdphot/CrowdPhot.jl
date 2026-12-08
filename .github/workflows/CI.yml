@@ -42,6 +42,13 @@ jobs:
         with:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
+      # The runner's CPU and Julia's view of it, for failures that depend on the hardware or the CPU target
+      - name: Runner CPU and Julia
+        run: |
+          lscpu | grep -E '^(Vendor ID|Model name)'
+          echo "vector extensions: $(grep -o -w -E 'avx2|avx512f|avx512bw|avx512vl|avx512fp16' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          echo "JULIA_CPU_TARGET: ${JULIA_CPU_TARGET:-(not set)}"
+          julia -e 'using InteractiveUtils; versioninfo(); println("Sys.CPU_NAME: ", Sys.CPU_NAME)'
       - uses: julia-actions/cache@v3
       # CRDS files the tests use, kept between runs.  An exact key hit is
       # never saved again: bump the version when a test needs new CRDS files (the new cache starts from the old one).
@@ -61,6 +68,53 @@ jobs:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
           files: lcov.info
+          fail_ci_if_error: false
+  cli:
+    # The command line, CrowdPhotCLI: a package of the repository's workspace, so CrowdPhot is this checkout's.
+    name: CrowdPhotCLI - Julia ${{ matrix.version }} - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions: # needed to allow julia-actions/cache to proactively delete old caches that it has created
+      actions: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1.12'   # CrowdPhotCLI's floor (a Pkg app needs it); 'min' would read CrowdPhot's 1.10
+          - '1'
+        os:
+          - ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+      # The runner's CPU and Julia's view of it, for failures that depend on the hardware or the CPU target
+      - name: Runner CPU and Julia
+        run: |
+          lscpu | grep -E '^(Vendor ID|Model name)'
+          echo "vector extensions: $(grep -o -w -E 'avx2|avx512f|avx512bw|avx512vl|avx512fp16' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          echo "JULIA_CPU_TARGET: ${JULIA_CPU_TARGET:-(not set)}"
+          julia -e 'using InteractiveUtils; versioninfo(); println("Sys.CPU_NAME: ", Sys.CPU_NAME)'
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+        with:
+          project: CrowdPhotCLI
+      - uses: julia-actions/julia-runtest@v1
+        with:
+          project: CrowdPhotCLI
+      - uses: julia-actions/julia-processcoverage@v1
+        with:
+          directories: CrowdPhotCLI/src
+      - uses: codecov/codecov-action@v7
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        with:
+          files: lcov.info
+          flags: crowdphotcli
           fail_ci_if_error: false
   aqua:
     name: Aqua tests

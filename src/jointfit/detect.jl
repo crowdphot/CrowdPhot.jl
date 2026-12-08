@@ -8,7 +8,7 @@
 #   free level b_i per image, profiled out (Schur complement), r = E/F:
 #                 Ñ = N - rG, D̃ = D - rE, Ṽ = V - 2r M12 + r² M22
 #                 E = g Σ cP iv, F = Σ c iv, G = Σ c e iv, M12 = g Σ c²P iv, M22 = Σ c² iv
-#   χ² inside c_χ with ivχ = 1/(1/iv + μ max(e,0)²), as a quadratic in s per image after
+#   χ² inside c_χ with ivχ = 1/(1/iv + (f max(e,0))²), f = model_error, as a quadratic in s per image after
 #   substituting b_i(s) = (G - sE)/F:  χ²_i(s) = α + βs + γs²  (summed over a band's images).
 #
 # Per band: s_f = ΣÑ/ΣD̃, ν_f = ΣÑ/√ΣṼ, χ²_f = Σα + Σβ s_f + Σγ s_f².
@@ -20,47 +20,54 @@
 # per-peak kernel and the host-side wing template.
 
 """
-    JointDetector(; method = :dolphot, rap = 1.4, rchi = 1.0, level = true, μ = 0.003,
-                    mf_half = 5, Q = 32, K = 2, psf_regions = 1)
+    JointDetectionOptions(; method = :dolphot, aperture_rad_fwhm = 1.4, chi2_rad_fwhm = 1.0, level = true,
+                    model_error = 0.055, kernel_rad = 5, subpixel_phases = 32, detection_oversampling = 2, psf_regions = 1)
 
 Joint detection settings.
 
-- `method`: `:dolphot` (PSF fit in an aperture of `rap` FWHM, χ² in `rchi` FWHM) or
-  `:matched_filter` (a `(2 mf_half + 1)²` unit box with the level, no χ²)
+- `method`: `:dolphot` (PSF fit in a circular aperture of radius `aperture_rad_fwhm` times the PSF's
+  FWHM, which also sets the stamps' half-width; χ² within `chi2_rad_fwhm` FWHM, at most the fit aperture) or
+  `:matched_filter` (a `(2 kernel_rad + 1)²` box of unit weights, native pixels, with the level, no χ²;
+  `kernel_rad` applies to this method only)
 - `level`: fit a local level per image (required with real ePSFs)
-- `μ`: model-error term of the χ² variance
-- `Q`: subpixel phase steps per native pixel of the stamp banks
-- `K`: detection grid oversampling relative to the fit frame
+- `model_error`: the model's error as a fraction of the signal: each pixel's variance in the χ²
+  gains `(model_error * signal)²`, so imperfect PSFs do not inflate the χ² of bright sources
+- `subpixel_phases`: subpixel phases per native pixel of the stamp banks: a source uses the stamp tabulated
+  nearest its offset, at steps of `1/subpixel_phases` pixel (the banks' memory grows as its square)
+- `detection_oversampling`: the detection grid's oversampling relative to the fit frame (the products'
+  grid is the same)
 - `psf_regions`: `n` builds an `n x n` grid of banks per image for a spatially varying PSF
 """
-Base.@kwdef struct JointDetector
+Base.@kwdef struct JointDetectionOptions
     method::Symbol = :dolphot
-    rap::Float64 = 1.4
-    rchi::Float64 = 1.0
+    aperture_rad_fwhm::Float64 = 1.4
+    chi2_rad_fwhm::Float64 = 1.0
     level::Bool = true
-    μ::Float64 = 0.003
-    mf_half::Int = 5
-    Q::Int = 32
-    K::Int = 2
+    model_error::Float64 = 0.055
+    kernel_rad::Int = 5
+    subpixel_phases::Int = 32
+    detection_oversampling::Int = 2
     psf_regions::Int = 1
-    function JointDetector(method, rap, rchi, level, μ, mf_half, Q, K, psf_regions)
+    function JointDetectionOptions(method, aperture_rad_fwhm, chi2_rad_fwhm, level, model_error, kernel_rad, subpixel_phases, detection_oversampling,
+                           psf_regions)
         method in (:dolphot, :matched_filter) || throw(ArgumentError("method must be :dolphot or :matched_filter, got $(repr(method))"))
-        (Q > 0 && K > 0 && psf_regions > 0 && mf_half > 0) || throw(ArgumentError("Q, K, psf_regions and mf_half must be positive"))
-        return new(method, rap, rchi, level, μ, mf_half, Q, K, psf_regions)
+        (subpixel_phases > 0 && detection_oversampling > 0 && psf_regions > 0 && kernel_rad > 0) ||
+            throw(ArgumentError("subpixel_phases, detection_oversampling, psf_regions and kernel_rad must be positive"))
+        return new(method, aperture_rad_fwhm, chi2_rad_fwhm, level, model_error, kernel_rad, subpixel_phases, detection_oversampling, psf_regions)
     end
 end
 
-uses_chi(det::JointDetector) = det.method === :dolphot
+uses_chi(det::JointDetectionOptions) = det.method === :dolphot
 
 # Stamps of the unit PRF and the apertures for a source at offset δ = k/Q - 1/2 (k = 0..Q per
 # axis) from the stamp's center pixel, index k + 1, built at PSF-frame position (Y, X).  The
 # aperture weights are stored as UInt8 (round(255 w)): interior weights of 1 stay exact, edge
 # weights move by at most 1/510, and the maps read a quarter (Float32) or eighth of the bytes.
-function _bank(psf, det::JointDetector, Y, X)
-    Q = det.Q
+function _bank(psf, det::JointDetectionOptions, Y, X)
+    Q = det.subpixel_phases
     fwhm = PSF.effective_fwhm(unit_psf(psf, Y, X))
     mf = det.method === :matched_filter
-    h = mf ? det.mf_half : ceil(Int, det.rap * fwhm + 0.5)
+    h = mf ? det.kernel_rad : ceil(Int, det.aperture_rad_fwhm * fwhm + 0.5)
     n = 2h + 1
     P = zeros(n, n, Q + 1, Q + 1); c = zeros(UInt8, size(P)); cχ = zero(c)   # cχ stays zero for :matched_filter (no χ²)
     ap(r, δy, δx) = (a = CrowdPhot.CircularAperture(h + 1 + δy, h + 1 + δx, float(r));
@@ -72,8 +79,8 @@ function _bank(psf, det::JointDetector, Y, X)
         if mf
             c[:, :, ky + 1, kx + 1] .= 0xff
         else
-            c[:, :, ky + 1, kx + 1] .= ap(det.rap * fwhm, δy, δx)
-            cχ[:, :, ky + 1, kx + 1] .= ap(min(det.rchi, det.rap) * fwhm, δy, δx)
+            c[:, :, ky + 1, kx + 1] .= ap(det.aperture_rad_fwhm * fwhm, δy, δx)
+            cχ[:, :, ky + 1, kx + 1] .= ap(min(det.chi2_rad_fwhm, det.aperture_rad_fwhm) * fwhm, δy, δx)
         end
     end
     return (; h, P, c, cχ)
@@ -85,7 +92,7 @@ Stamp banks of every image on the device, each at its own size.  Bank `k` (half-
 `c`, `cχ` (UInt8 aperture weights, `w = c / 255`) starting after element `off[k]`
 (`bank_entry`).  Image `e` uses bank `base[e] + region` of its `nr x nr` regions of `(sy, sx)`
 pixels (`reg` is `(4, E)` Int32: base, nr, sy, sx).  Images with identical bank inputs (dims,
-`psf_offset` and unit PSF, e.g. dithers of one detector and filter) share a base, so their
+`origin` and unit PSF, e.g. dithers of one detector and filter) share a base, so their
 banks are built and stored once.  `hmax` is the largest half-width (the reach of an image's
 apertures).  `rng` holds, per bank, phase and stamp column, the rows `(lo, hi)` (UInt8) where
 the fit aperture is nonzero, starting after element `roff[k]` (`_aperture_runs`); `image_terms`
@@ -124,7 +131,7 @@ function _aperture_runs(c::AbstractArray{UInt8, 4})
     return r
 end
 
-function DeviceBanks(sc::JointScene{T}, psfs, offsets, det::JointDetector) where {T}
+function DeviceBanks(sc::JointScene{T}, psfs, offsets, det::JointDetectionOptions) where {T}
     E = nimages(sc); nr = det.psf_regions
     # group images by bank inputs; unit_psf drops position, flux and background
     units = [unit_psf(p, 0, 0) for p in psfs]
@@ -145,7 +152,7 @@ function DeviceBanks(sc::JointScene{T}, psfs, offsets, det::JointDetector) where
     reg = Int32[k == 1 ? (slot[e] - 1) * nr * nr : k == 2 ? nr : k == 3 ? cld(sc.dims[e][1], nr) : cld(sc.dims[e][2], nr) for k in 1:4, e in 1:E]
     be = sc.backend
     return DeviceBanks(to_device(be, T, flat(b -> b.P)), to_device(be, flat(b -> b.c)), to_device(be, flat(b -> b.cχ)), to_device(be, Int32[b.h for b in banks]), to_device(be, off[1:end-1]),
-                       to_device(be, reg), to_device(be, reduce(vcat, vec.(runs))), to_device(be, roff[1:end-1]), Int32(maximum(b.h for b in banks)), Int32(det.Q))
+                       to_device(be, reg), to_device(be, reduce(vcat, vec.(runs))), to_device(be, roff[1:end-1]), Int32(maximum(b.h for b in banks)), Int32(det.subpixel_phases))
 end
 
 Base.@propagate_inbounds function bank_index(bk::DeviceBanks, e, py, px)
@@ -210,7 +217,7 @@ Base.@propagate_inbounds function image_terms(data, iv, off, ny, nx, y::T, x::T,
             V0 += c * cw; Vp += c * cw * p; Vpp += c * cw * p * p
             if chi
                 cx = T(bk.cχ[s]); ep = max(ev, z)
-                # cx / (1/w0 + μ ep²) with one division (exact for w0 > 0); precise division is slow on Metal
+                # μ = model_error².  cx / (1/w0 + μ ep²) with one division (exact for w0 > 0); precise division is slow on Metal
                 wχ = ifelse(m, Base.FastMath.div_fast(cx * w0, 1 + μ * ep * ep * w0), z)
                 W0 += wχ; We += wχ * e; Wee += wχ * e * e; Wp += wχ * p; Wpp += wχ * p * p; Wep += wχ * e * p
                 dd += ifelse(m, cx, z)
@@ -328,11 +335,11 @@ end
     JointDetection(sc, psfs, offsets, det; weights = Dict()) -> JointDetection
 
 Everything the detector reuses across passes: device banks, the detection grid
-(`oversample(sc.frame, det.K)`), per-tile image lists and band weights (missing bands weigh 1).
+(`oversample(sc.frame, det.detection_oversampling)`), per-tile image lists and band weights (missing bands weigh 1).
 `psfs`/`offsets` are the images' host PSFs and PSF offsets.
 """
 struct JointDetection{B, VI, V}
-    det::JointDetector
+    det::JointDetectionOptions
     grid::TanGrid
     banks::B
     tptr::VI
@@ -342,12 +349,12 @@ struct JointDetection{B, VI, V}
     ntr::Int
 end
 
-function JointDetection(sc::JointScene{T}, psfs, offsets, det::JointDetector; weights = Dict{Symbol, Float64}(), tile::Int = 64) where {T}
+function JointDetection(sc::JointScene{T}, psfs, offsets, det::JointDetectionOptions; weights = Dict{Symbol, Float64}(), tile::Int = 64) where {T}
     be = sc.backend
-    grid = oversample(sc.frame, det.K)
+    grid = oversample(sc.frame, det.detection_oversampling)
     banks = DeviceBanks(sc, psfs, offsets, det)
     hpad = maximum(Array(banks.h)) + 1           # an image reaches nodes within its aperture's half-width
-    tptr, timg, ntr = _tile_lists(sc.footprints, Array(sc.dev.band), grid, det.K, hpad, tile)
+    tptr, timg, ntr = _tile_lists(sc.footprints, Array(sc.dev.band), grid, det.detection_oversampling, hpad, tile)
     wf = T[get(weights, b, 1.0) for b in sc.bands]
     return JointDetection(det, grid, banks, to_device(be, tptr), to_device(be, timg), to_device(be, wf), tile, ntr)
 end
@@ -389,7 +396,7 @@ function joint_maps(jd::JointDetection, sc::JointScene{T}, data::AbstractVector,
     nimg = KA.zeros(be, Int32, g.ny, g.nx)
     det = jd.det
     joint_maps_kernel!(be, is_cpu(be) ? (64, 1) : (16, 16))(ν, snm, χ2, nimg, data, iv, sc.dev, jd.banks, jd.tptr, jd.timg, jd.wf,
-        T(det.K), jd.tile, jd.ntr, Val(det.level), Val(uses_chi(det)), T(det.μ), Val(nbands(sc)); ndrange = (g.ny, g.nx))
+        T(det.detection_oversampling), jd.tile, jd.ntr, Val(det.level), Val(uses_chi(det)), T(det.model_error^2), Val(nbands(sc)); ndrange = (g.ny, g.nx))
     return (; ν, snm, χ2, nimg)
 end
 
@@ -402,8 +409,8 @@ image: rows `ν, snm, χ²_red, s_1..s_B` (per-band flux, NaN without data) and 
 function joint_point(jd::JointDetection, sc::JointScene{T}, data, iv, uv::AbstractMatrix) where {T}
     be = sc.backend; B = nbands(sc); det = jd.det
     out = KA.allocate(be, T, 3 + 2B, size(uv, 2))
-    launch!(joint_point_kernel!, be, size(uv, 2), out, uv, data, iv, sc.dev, jd.banks, jd.tptr, jd.timg, jd.wf, T(det.K), jd.tile,
-            jd.ntr, jd.grid.ny, jd.grid.nx, Val(det.level), Val(uses_chi(det)), T(det.μ), Val(B))
+    launch!(joint_point_kernel!, be, size(uv, 2), out, uv, data, iv, sc.dev, jd.banks, jd.tptr, jd.timg, jd.wf, T(det.detection_oversampling), jd.tile,
+            jd.ntr, jd.grid.ny, jd.grid.nx, Val(det.level), Val(uses_chi(det)), T(det.model_error^2), Val(B))
     return out
 end
 
@@ -450,7 +457,7 @@ each term a per-pixel S/N, so one image reduces to the single-image blend gate's
 function blend_terms(jd::JointDetection, sc::JointScene{T}, model, iv, uv::AbstractMatrix, flux::AbstractMatrix) where {T}
     be = sc.backend
     out = KA.allocate(be, T, 3, size(uv, 2))
-    launch!(blend_terms_kernel!, be, size(uv, 2), out, uv, flux, model, iv, sc.dev, jd.banks, jd.tptr, jd.timg, jd.wf, T(jd.det.K),
+    launch!(blend_terms_kernel!, be, size(uv, 2), out, uv, flux, model, iv, sc.dev, jd.banks, jd.tptr, jd.timg, jd.wf, T(jd.det.detection_oversampling),
             jd.tile, jd.ntr, jd.grid.ny, jd.grid.nx)
     return out
 end
@@ -550,7 +557,7 @@ statistic evaluated with one `joint_point` launch; `data` and `iv` are scene-siz
 """
 function wing_template(jd::JointDetection, sc::JointScene{T}, ivs::AbstractVector; R::Real = 20.0, flux::Real = 1e6,
         data::AbstractVector = similar(sc.data), iv::AbstractVector = similar(sc.data)) where {T}
-    be = sc.backend; K = jd.det.K; E = nimages(sc)
+    be = sc.backend; K = jd.det.detection_oversampling; E = nimages(sc)
     # images covering (u, v), by the per-image test `joint_point` applies
     covered(u, v) = count(1:E) do e
         m = sc.maps[e]; ny, nx = sc.dims[e]

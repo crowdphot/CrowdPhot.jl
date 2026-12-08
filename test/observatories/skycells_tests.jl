@@ -1,10 +1,12 @@
 import CrowdPhot
-using CrowdPhot.Roman: projection_regions, projection_region, region_to_world, skycells, SKYCELL_NXY, SKYCELL_BORDER, SKYCELL_SCALE
+using CrowdPhot.Roman: projection_regions, projection_region, region_to_world, skycells, SKYCELL_NXY, SKYCELL_BORDER, SKYCELL_SCALE, SKYCELL_CORE,
+    region_name, skycell_name, parse_skycell, skycell_at, skycell_frame, skycell_core
+using CrowdPhot.Joint: grid_to_world
 using CRDSClient: best_references, fetch_reference
 using Test
 
 # The bundled projection-region table and the skycell rules, against values read from the SKYCELLS reference
-# (roman_wfi_skycells_0001.asdf).  With CROWDPHOT_TEST_SKYCELLS=true, CRDS must still select that file, and every
+# (roman_wfi_skycells_0002.asdf).  With CROWDPHOT_TEST_SKYCELLS=true, CRDS must still select that file, and every
 # one of its 8,045,034 skycells is checked against it (fetched with CRDSClient into $CRDS_PATH: 1.3 GB, once).
 
 @testset "bundled projection regions" begin
@@ -23,18 +25,60 @@ end
     @test region_to_world(r, r.x_tangent, r.y_tangent) == (r.ra_tangent, r.dec_tangent)
     c = skycells(r)
     @test length(c) == r.skycell_end - r.skycell_start == 1978
-    @test c.name[1:2] == ["270m27x27y29", "270m27x27y30"]
-    k = findfirst(==("270m27x50y29"), c.name)
-    @test k == 990    # 989 0-based in the file's region slice
-    @test (c.x_tangent[k], c.y_tangent[k]) == (103299.5, 2499.5)
+    @test c.name[1:2] == ["270m27x29y27", "270m27x29y28"]
+    # 21 cells west of the tangent point (roman_wfi_skycells_0001 named it 270m27x50y29)
+    k = findfirst(==("270m27x71y50"), c.name)
+    @test k == 1956 && (c.i[k], c.j[k]) == (21, 0)    # 1955 0-based in the file's region slice
+    @test (c.x_tangent[k], c.y_tangent[k]) == (-98300.5, 2499.5)
     @test c.ra_center[k] ≈ 268.26457673661304 atol = 1e-11
     @test c.dec_center[k] ≈ -27.475665122431217 atol = 1e-11
-    @test all(isapprox.((c.ra_corn1[k], c.dec_corn1[k]), (268.2209461776189, -27.513301091531943); atol = 1e-11))
-    @test all(isapprox.((c.ra_corn3[k], c.dec_corn3[k]), (268.30817905357026, -27.43801421428674); atol = 1e-11))
+    @test all(isapprox.((c.ra_corn1[k], c.dec_corn1[k]), (268.307005817775, -27.514369769709532); atol = 1e-11))
+    @test all(isapprox.((c.ra_corn3[k], c.dec_corn3[k]), (268.2221789775288, -27.43694900965203); atol = 1e-11))
     @test c.orientat[k] == 1.73542320728302f0
-    # +x east, +y north
-    @test c.ra_corn2[k] > c.ra_corn1[k] && c.dec_corn4[k] > c.dec_corn1[k]
+    # +x west, +y north (vparity -1)
+    @test c.ra_corn2[k] < c.ra_corn1[k] && c.dec_corn4[k] > c.dec_corn1[k]
     @test skycells(projection_regions()[1]).name[1:2] == ["135p90x25y49", "135p90x25y50"]
+end
+
+@testset "skycell names, lookup, and region frames" begin
+    r = projection_region(268.5872, -28.5918)
+    c = skycells(r)
+    @test region_name(r) == "270m27"
+    @test parse_skycell("270m27x71y50") == (r, 21, 0) && parse_skycell("270m27x50y51") == (r, 0, 1)
+    @test all(n -> skycell_name(parse_skycell(n)...) == n, c.name[1:97:end])
+    @test_throws "is not a skycell name" parse_skycell("270m27x5y29")
+    @test_throws "no projection region is named" parse_skycell("271m27x50y29")
+    # each cell's center lies in that cell, found from far away (no hint) and from a neighbor's region (a hint); a cell on the
+    # region's edge exists when a corner of its core is inside, so its center can be the next region's (and its cell's)
+    inside = [k for k in 1:131:length(c) if CrowdPhot.Roman._in_region(r, c.ra_center[k], c.dec_center[k])]
+    @test length(inside) > 10
+    for k in inside
+        @test skycell_at(c.ra_center[k], c.dec_center[k]) == (r, c.i[k], c.j[k])
+        @test skycell_at(c.ra_center[k], c.dec_center[k]; hint = projection_regions()[1]) == (r, c.i[k], c.j[k])
+    end
+    k = findfirst(m -> !CrowdPhot.Roman._in_region(r, c.ra_center[m], c.dec_center[m]), eachindex(c.name))
+    r2, i2, j2 = skycell_at(c.ra_center[k], c.dec_center[k])
+    @test r2.index != r.index && skycell_name(r2, i2, j2) != c.name[k]
+    # near a high-declination region's edge, a core can meet the region with no corner inside, and the skymap has no such
+    # cell: the point is in a neighboring region's cell (000p76's would-be x67y76 here)
+    r3, i3, j3 = skycell_at(354.385, 77.37839899913209)
+    @test CrowdPhot.Roman.region_name(r3) != "000p76" && skycell_name(r3, i3, j3) in skycells(r3).name
+    @test CrowdPhot.Roman.region_name(projection_region(354.385, 77.37839899913209)) == "000p76"
+    for n in (2400, 2064)
+        f = skycell_frame(r, n)
+        @test f.scale * n ≈ SKYCELL_CORE
+        for k in 1:211:length(c)
+            i, j = c.i[k], c.j[k]
+            rows, cols = skycell_core(r, n, i, j)
+            @test length(rows) == length(cols) == n
+            @test all(isapprox.(grid_to_world(f, (first(rows) + last(rows)) / 2, (first(cols) + last(cols)) / 2), (c.ra_center[k], c.dec_center[k]); atol = 1e-9))
+            # the core's south-east corner: cell pixel (border - 1/2) on both axes, the frame's row below and column left of it
+            x0, y0 = CrowdPhot.Roman._cell_origin(r, i, j)
+            @test all(isapprox.(grid_to_world(f, first(rows) - 0.5, first(cols) - 0.5), region_to_world(r, x0 + SKYCELL_BORDER - 0.5, y0 + SKYCELL_BORDER - 0.5); atol = 1e-9))
+            # neighbors' cores are adjacent: west (i + 1) is right, north is up
+            @test first(skycell_core(r, n, i + 1, j)[2]) == last(cols) + 1 && first(skycell_core(r, n, i, j + 1)[1]) == last(rows) + 1
+        end
+    end
 end
 
 # --- the full check against the reference file ---
@@ -57,19 +101,19 @@ if get(ENV, "CROWDPHOT_TEST_SKYCELLS", "false") == "true"
         # a far-future date selects the newest delivery: a new skycells file fails here, before the comparison
         sel = best_references(Dict("ROMAN.META.INSTRUMENT.NAME" => "WFI", "ROMAN.META.EXPOSURE.START_TIME" => "2100-01-01 00:00:00");
                               reftypes = ["skycells"], observatory = "roman")
-        @test sel["skycells"] == "roman_wfi_skycells_0001.asdf"
-        path = fetch_reference("roman_wfi_skycells_0001.asdf")
+        @test sel["skycells"] == CrowdPhot.Roman.SKYCELLS_REFERENCE == "roman_wfi_skycells_0002.asdf"
+        path = fetch_reference(CrowdPhot.Roman.SKYCELLS_REFERENCE)
         b = read(path)
         first_block = findfirst([0xd3, UInt8('B'), UInt8('L'), UInt8('K')], b)
         tree = String(b[1:(first(first_block) - 1)])
         @test occursin("nxy_skycell: $SKYCELL_NXY", tree) && occursin("skycell_border_pixels: $SKYCELL_BORDER", tree)
-        @test occursin("pixel_scale: $SKYCELL_SCALE", tree)
+        @test occursin("pixel_scale: $SKYCELL_SCALE", tree) && occursin("vparity: -1", tree)
         @test occursin("shape: [4058]", tree) && occursin("shape: [8045034]", tree)
         h0 = block_header(b, first(first_block) - 1)
         h1 = block_header(b, h0.data + h0.alloc)
         @test all(iszero, h0.compression) && all(iszero, h1.compression)
         @test h1.used == 8045034 * SC_RECORD
-        bundled = read(joinpath(pkgdir(CrowdPhot), "data", "roman_wfi_skycells_0001_projection_regions.bin"))
+        bundled = read(joinpath(pkgdir(CrowdPhot), "data", "roman_wfi_skycells_0002_projection_regions.bin"))
         @test b[(h0.data + 1):(h0.data + h0.used)] == bundled
 
         P = projection_regions()

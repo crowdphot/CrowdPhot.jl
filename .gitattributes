@@ -1,0 +1,2 @@
+# STScI's file as published (CRLF): the reference-data registry pins its SHA-256, so git must not convert its line endings
+test/observatories/data/ir_ee_corrections.txt -text

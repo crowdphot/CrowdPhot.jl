@@ -14,6 +14,32 @@ using Test
 # `AbstractPSFModel` fitting machinery works once `evaluate_fg` and the
 # `ConstructionBase` interface exist).
 
+@testset "shift_nodes" begin
+    nodes = [CircularGaussianPRF(y = 0.0, x = 0.0, fwhm = f, flux = 1.0, bkg = 0.0) for f in (2.0, 2.5, 3.0, 3.5)]
+    g = GriddedPSFModel(nodes, [0.0, 0.0, 10.0, 10.0], [0.0, 10.0, 0.0, 10.0]; y = 4.0, x = 6.0, flux = 3.0, bkg = 0.5)
+    s = CrowdPhot.PSF.shift_nodes(g, (3, -2))
+    # the nodes moved, everything else kept
+    @test s.grid_y == g.grid_y .+ 3 && s.grid_x == g.grid_x .- 2 && s.psfs == g.psfs && (s.y, s.x, s.flux, s.bkg) == (g.y, g.x, g.flux, g.bkg)
+    # a star moved with its nodes is the same PSF: the node weights follow it
+    m = ConstructionBase.setproperties(s, (y = g.y + 3, x = g.x - 2))
+    @test all(evaluate(m, py + 3, px - 2) ≈ evaluate(g, py, px) for py in 2.0:1.5:7.0, px in 3.0:1.5:9.0)
+    @test CrowdPhot.PSF.shift_nodes(CrowdPhot.PSF.shift_nodes(g, (3, -2)), (-3, 2)).grid_y == g.grid_y
+    p = ImagePSF(ones(9, 9); oversampling = 1)
+    @test CrowdPhot.PSF.shift_nodes(p, (3, -2)) === p      # the same everywhere: no nodes to move
+end
+
+@testset "interpolate_nodes" begin
+    nodes = [CircularGaussianPRF(y = 0.0, x = 0.0, fwhm = 2.0, flux = 1.0, bkg = 0.0) for _ in 1:4]
+    g = GriddedPSFModel(nodes, [0.0, 0.0, 10.0, 10.0], [0.0, 10.0, 0.0, 10.0])
+    v = [1.0, 2.0, 3.0, 4.0]
+    # each node's own value at it, the bilinear blend between, the nearest edge's beyond the grid (as the PSF blends)
+    @test CrowdPhot.PSF.interpolate_nodes(g, v, 0.0, 0.0) == 1.0 && CrowdPhot.PSF.interpolate_nodes(g, v, 10.0, 10.0) == 4.0
+    @test CrowdPhot.PSF.interpolate_nodes(g, v, 5.0, 5.0) ≈ 2.5 && CrowdPhot.PSF.interpolate_nodes(g, v, 2.0, 7.0) ≈ 0.8 * (0.3 * 1 + 0.7 * 2) + 0.2 * (0.3 * 3 + 0.7 * 4)
+    @test CrowdPhot.PSF.interpolate_nodes(g, v, -5.0, 0.0) ≈ 1.0
+    @test_throws DimensionMismatch CrowdPhot.PSF.interpolate_nodes(g, v[1:3], 1.0, 1.0)
+    @test CrowdPhot.PSF.interpolate_nodes(ImagePSF(ones(9, 9); oversampling = 1), [1.5], 3.0, 4.0) == 1.5
+end
+
 @testset "GriddedPSFModel construction and validation" begin
     psfs4 = [GaussianPRF(y = 0.0, x = 0.0, y_fwhm = 3.0, x_fwhm = 3.0, theta = 0.0, flux = 1.0, bkg = 0.0) for _ in 1:4]
     gy4 = [0.0, 0.0, 10.0, 10.0]

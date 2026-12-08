@@ -1,113 +1,43 @@
-```@meta
-CurrentModule = CrowdPhot
-```
-
 # CrowdPhot.jl
 
-CrowdPhot is a Julia package for crowded-field stellar photometry. It provides
-tools for point-spread-function (PSF) modeling and fitting, robust
-Levenberg-Marquardt optimization, source detection and centroiding, background
-estimation, and synthetic-image simulation.
+CrowdPhot measures the brightnesses and positions of stars in crowded fields by fitting them with point-spread function
+(PSF) models. It fits many overlapping exposures of a field together, so each star's flux and position are measured
+from every exposure that covers it at once. It runs on CPUs and GPUs, on a single computer or across the nodes of a
+SLURM cluster. It reads images from the Roman Wide Field Instrument, from HST's WFC3/IR, and in a generic FITS format.
 
-!!! note "Coordinate convention"
-    CrowdPhot uses matrix-index coordinates throughout the package. A position
-    `(x, y)` maps to `image[y, x]`: `y` is the first matrix dimension and
-    `x` is the second matrix dimension. This convention applies to source
-    positions, peaks, centroids, PSF model centers, fitting, simulation, and
-    internal calculations. For consistency between matrix indexing operations
-    and coordinate ordering, we use `(y, x)` order for coordinate inputs and
-    outputs from functions. These are the same *quantities* as in most other
-    software (i.e., our `x` is the same as the `x` in photutils)  but we order
-    them differently for consistency between callsites, return values, and
-    matrix operations. See [here](@ref pixel_coords) for more information.
+## Two ways to use it
 
-The package is organized around a few composable pieces:
+**The command line.** The `crowdphot` command runs a whole reduction as a sequence of stages: photometry of each image
+alone, registration of the images on Gaia, and a joint fit of all of them, with large mosaics broken up into smaller
+chunks for parallel processing. Each stage reads its inputs
+from disk and writes everything the next one needs, so a run can be spread over the nodes of a cluster and picked up
+again after a failure. Use the CLI for standard photometric processing. Start with the [command-line overview](@ref cli), whose diagram
+shows the stages and the files that connect them.
 
-- **PSF models and fitting:** analytic PSF/PRF models, image-backed empirical
-  PSFs, rendering utilities, and specialized methods for fast
-  single-star least-squares fits.
-- **Robust nonlinear least squares:** a Levenberg-Marquardt implementation with
-  configurable damping, iteratively reweighted least squares (IRLS), robust
-  scale estimators, and covariance estimation.
-- **Background estimation:** scalar background/RMS estimates and spatially
-  varying 2-D background maps with masking, sigma clipping, robust location
-  estimators, and bicubic interpolation.
-- **Detection and centroiding:** matched-filter source detection, local-maximum
-  finding, polynomial centroid refinement, and morphological measurements.
-- **Simulation:** source-list generation, PSF rendering, Poisson/read-noise
-  injection, and convenience routines for Gaussian-star test images.
+**The Julia API.** The stages of the CLI are built from functions in the package: PSF models and PSF fitting, background
+estimation and detection, joint photometry of many images, astrometric registration, and so on. You can use them to build
+a pipeline of your own, or to study one step of a reduction. Start with the [Julia API overview](@ref api).
 
-## PSF Modeling
+## Installing
 
-CrowdPhot's PSF interface is defined by [`AbstractPSFModel`](@ref). Models
-support common operations such as evaluation, gradients, centroids, fluxes,
-effective areas, extents, rendering, and image addition/subtraction.
+CrowdPhot is a Julia package. In Julia's package manager (press `]` at the `julia>` prompt), add it to a project:
 
-Available parametric models include:
+```
+pkg> add CrowdPhot
+```
 
-| Model | Description |
-|-------|-------------|
-| [`CircularGaussianPSF`](@ref) | Circular sampled Gaussian PSF |
-| [`GaussianPSF`](@ref) | Elliptical sampled Gaussian PSF with rotation |
-| [`CircularGaussianPRF`](@ref) | Circular Gaussian pixel-response function integrated over pixels |
-| [`GaussianPRF`](@ref) | Elliptical Gaussian pixel-response function integrated over pixels |
-| [`CircularMoffatPSF`](@ref) | Circular Moffat PSF |
-| [`MoffatPSF`](@ref) | Elliptical Moffat PSF with rotation |
-| [`AiryPSF`](@ref) | Airy-disk PSF parameterized by first-dark-ring radius |
-| [`ImagePSF`](@ref) | Empirical image-backed PSF with bicubic interpolation |
+The command line is a separate package, CrowdPhotCLI, installed as an app through Julia's package manager. It puts the
+command `crowdphot` in `~/.julia/bin`, which must be on your `PATH`:
 
-Empirical PSF support includes [`ImagePSF`](@ref) for tabulated PSFs and
-[`fit_psf`](@ref) for building image-backed ePSFs from stellar cutouts.
+```
+pkg> app add CrowdPhotCLI
+```
 
-## Fitting
+CrowdPhot works with Julia 1.10 or later, and the command line needs Julia 1.12 or later. The command line's
+[Installing](@ref cli_install) section has the details, including its GPU support.
 
-[`fit_star`](@ref) fits the free parameters of a PSF model to an image cutout.
-Parameters can be frozen with the `fixed` keyword, and per-pixel inverse
-variance weights can be supplied with `inv_var`.
+## How these pages are organized
 
-The underlying LM engine supports:
-
-- Marquardt, Levenberg, and no-damping strategies.
-- Optional IRLS reweighting with losses such as [`TukeyLoss`](@ref).
-- Robust scale estimators including [`MADScale`](@ref), [`FixedScale`](@ref),
-  and [`MScale`](@ref).
-- Known-weight and reweighted covariance estimators.
-
-## Image Analysis Tools
-
-CrowdPhot includes image-processing utilities needed before and after PSF
-fitting:
-
-- [`estimate_background`](@ref) for scalar background and RMS estimates.
-- [`Background2D`](@ref) for mesh-based spatial background models.
-- [`matched_filter`](@ref) for point-source detection with uniform or
-  inverse-variance weighting.
-- [`centroid_poly`](@ref) and [`choose_centroid`](@ref) for subpixel centroid
-  refinement.
-
-## Simulation
-
-Simulation utilities are available for tests, examples, and benchmarking:
-
-- [`simulate_sources`](@ref) generates source positions and fluxes with optional
-  separation constraints.
-- [`simulate_image`](@ref) renders sources through a PSF model and adds noise.
-- [`flux_for_snr`](@ref) converts target SNR values into model fluxes, and
-  [`snr_for_flux`](@ref) performs the inverse conversion.
-- `make_gaussians_image` provides a compact convenience interface for
-  Gaussian-star images.
-
-## Documentation Map
-
-| Page | Description |
-|------|-------------|
-| [Background Estimation](background.md) | Scalar and 2-D background/RMS estimation |
-| [Detection](detection.md) | Matched-filter source detection |
-| [Centroid Refinement and Morphology](morphology.md) | Sub-pixel centroiding and shape diagnostics |
-| [PSF API](psf/psf_api.md) | Abstract PSF interface and shared utilities |
-| [Parametric PSF Models](psf/parametric_models.md) | Gaussian, PRF, Moffat, and Airy models |
-| [Effective PSF Models](psf/empirical/epsf_overview.md) | Image-backed empirical PSF modeling |
-| [ImagePSF](psf/empirical/image_psf.md) | Bicubic interpolation for tabulated PSFs |
-| [Levenberg-Marquardt Fitter](lm_fitter.md) | LM optimizer with IRLS robust fitting |
-| [Simulation](simulation.md) | Synthetic image and source generation |
-| [API Index](doc_index.md) | Complete documented symbol index |
+The pages read in order from top to bottom. [Reference Data](@ref reference_data) comes first: the calibrated loaders,
+used by the command line and the Julia API alike, download the calibration files it describes. The command line's pages follow, then the Julia API's,
+and last the design notes, such as what makes a run [reproducible](@ref reproducibility).

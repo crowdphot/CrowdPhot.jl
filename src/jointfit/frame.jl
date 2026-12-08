@@ -6,8 +6,8 @@ pixel grid of `scale` arcsec per pixel, north up and east left; `(row, col)` are
 `(cy, cx)` is the grid position of the tangent point (default: the grid center).
 
 Joint-fit source positions live on one of these (the *fit frame*); the joint detector
-samples a finer one with the same tangent point.  A Roman skycell has the opposite
-handedness (`+x` east; see `Roman.region_to_world`).
+samples a finer one with the same tangent point.  A Roman skycell (`roman_wfi_skycells_0002`) has the same
+handedness, `+x` west (see `Roman.region_to_world`).
 """
 struct TanGrid
     ra0::Float64
@@ -44,6 +44,27 @@ function grid_to_world(g::TanGrid, row, col)
     return (mod(g.ra0 + rad2deg(atan(ξ, d)), 360.0), rad2deg(atan(sδ0 + η * cδ0, hypot(ξ, d))))
 end
 
+# The local Jacobian (cos δ ∂α, ∂δ)/∂(row, col) of `grid_to_world` at `(row, col)`, in degrees per pixel (an angle on
+# the sky in α, Gaia's convention, not the derivative of the product α cos δ): the tangent-plane derivatives of the TAN
+# deprojection (ρ² = ξ² + d², and N² + ρ² = 1 + ξ² + η²) times the grid's scale.
+function _sky_jacobian(g::TanGrid, row, col)
+    s = g.scale / ARCSEC_PER_RAD
+    η = (row - g.cy) * s; ξ = -(col - g.cx) * s
+    sδ0, cδ0 = sincos(deg2rad(g.dec0))
+    d = cδ0 - η * sδ0; N = sδ0 + η * cδ0; ρ2 = ξ^2 + d^2; ρ = sqrt(ρ2); Q = 1 + ξ^2 + η^2
+    cδ = ρ / sqrt(Q)                                    # cos δ at the point
+    # ∂α/∂η = ξ sin δ0 / ρ², ∂α/∂ξ = d / ρ²; ∂δ/∂η = (ρ² cos δ0 + N d sin δ0) / (Q ρ), ∂δ/∂ξ = -N ξ / (Q ρ); ∂η/∂row = s, ∂ξ/∂col = -s
+    return rad2deg(s) * SMatrix{2, 2}(cδ * ξ * sδ0 / ρ2, (ρ2 * cδ0 + N * d * sδ0) / (Q * ρ), -cδ * d / ρ2, N * ξ / (Q * ρ))
+end
+
+# A frame position's covariance carried to the sky: `(ra_err, dec_err, radec_cov)` in degrees (and degrees²), with
+# `ra_err` cos δ times the error of α.  NaN in, NaN out.
+function _sky_errors(g::TanGrid, row, col, σu, σv, cuv)
+    J = _sky_jacobian(g, row, col)
+    C = J * SMatrix{2, 2}(σu^2, cuv, cuv, σv^2) * J'
+    return sqrt(C[1, 1]), sqrt(C[2, 2]), C[1, 2]
+end
+
 """
     oversample(g::TanGrid, K) -> TanGrid
 
@@ -56,13 +77,13 @@ oversample(g::TanGrid, K::Integer) =
 """
     fits_wcs(g::TanGrid) -> Vector{Tuple{String, Any, String}}
 
-FITS WCS keywords `(keyword, value, comment)` for a matrix `A` on `g` in the usual FITS layout:
-axis 1 is `g`'s column and axis 2 its row, so north is up and east left in a viewer.  FITS
-writers put Julia's first index on axis 1, so the data written is `permutedims(A)`, the inverse
-of reading an image into CrowdPhot's `(y, x)` convention with `permutedims(read(hdu))`.  With
-FITSIO loaded, `write(f, A, g)` writes both and `FITSHeader(g)` builds the header alone.  The
-projection is exactly `g`'s gnomonic one; the celestial frame is whatever `to_sky` returned
-(FITS assumes ICRS when `RADESYS` is absent).
+The FITS WCS keywords of `g`, as `(keyword, value, comment)` tuples, for a matrix on `g` written in the usual FITS
+layout. In that layout, FITS axis 1 runs along `g`'s columns and axis 2 along its rows, so an image viewer shows north
+up and east to the left. FITS libraries write a Julia array's first dimension as axis 1, so a matrix `A` on `g`, which
+CrowdPhot stores in `(row, col)` order, is written as `permutedims(A)`. [`write_fits`](@ref) writes these keywords and
+the permuted matrix together, and `permutedims(read(hdu))` reads such an image back in CrowdPhot's order. The
+projection is exactly `g`'s gnomonic projection. The celestial frame is the one the images' `to_sky` returned; FITS
+assumes ICRS when `RADESYS` is absent.
 """
 function fits_wcs(g::TanGrid)
     s = g.scale / 3600
@@ -80,4 +101,38 @@ function fits_wcs(g::TanGrid)
         ("CD2_2", s, "[deg/px] Dec-like coordinate along axis 2 (north is +row)"),
         ("CUNIT1", "deg", "units of CRVAL1 and CD1_j"),
         ("CUNIT2", "deg", "units of CRVAL2 and CD2_j")]
+end
+
+"""
+    write_fits(path, g::TanGrid, hdus) -> path
+
+Write matrices on `g` to the FITS file `path`, replacing it if it exists. Each matrix is written as an image HDU
+named by its key in `hdus`, in order, each with [`fits_wcs`](@ref)`(g)` in its header. The first entry in `hdus` is
+written to the primary HDU.
+
+`hdus` is preferably a `NamedTuple`, such as `(; SCI = A, WHT = W)`. For names made at run time, it may instead be an
+ordered collection of `name => A` pairs (a tuple, a vector or a generator), or a single pair. A vector literal of
+pairs promotes its matrices to one element type, so an `Int` matrix in one would be written as `Float32`; a
+`NamedTuple` or a tuple keeps each matrix's own type. A dictionary is an error, because its order is not the caller's.
+
+Each `A` is stored in CrowdPhot's `(row, col)` order and is written in the usual FITS layout as `permutedims(A)`, in
+its own element type (see [`fits_wcs`](@ref)), and `permutedims(read(f[name]))` reads it back. The size check cannot
+catch an already transposed `A` on a square grid.
+"""
+function write_fits(path::AbstractString, g::TanGrid, hdus)
+    hdus isa AbstractDict && throw(ArgumentError("hdus is a dictionary, whose order cannot be guaranteed: pass a NamedTuple, or a tuple or vector of name => matrix pairs"))
+    items = [String(k) => A for (k, A) in (hdus isa NamedTuple ? pairs(hdus) : hdus isa Pair ? (hdus,) : hdus)]
+    isempty(items) && throw(ArgumentError("no arrays to write to $path"))
+    for (name, A) in items
+        A isa AbstractMatrix{<:Real} || throw(ArgumentError("HDU $(repr(name)): a matrix of real numbers, not a $(typeof(A))"))
+        size(A) == (g.ny, g.nx) || throw(DimensionMismatch("HDU $(repr(name)): a $(size(A, 1)) x $(size(A, 2)) matrix is not on a $(g.ny) x $(g.nx) TanGrid"))
+    end
+    cards = fits_wcs(g)
+    header = FITSIO.FITSHeader(String[c[1] for c in cards], Any[c[2] for c in cards], String[c[3] for c in cards])
+    FITSIO.FITS(path, "w") do f
+        for (name, A) in items
+            write(f, permutedims(A); header, name)
+        end
+    end
+    return path
 end

@@ -1,7 +1,7 @@
 """
-    JointImage(data, weight, psf, to_sky; band, flux_scale = 1, psf_offset = (0, 0))
+    JointImage(data, weight, psf, to_sky; band, flux_scale = 1, origin = (0, 0), epoch = NaN)
 
-One exposure (or detector cutout) of a joint fit, on the host.
+One exposure (or a window of one, a cutout) of a joint fit, on the host.
 
 - `data`: the image (background is estimated and subtracted per pass).
 - `weight`: the full per-pixel inverse variance, which must include the sources' Poisson
@@ -9,14 +9,18 @@ One exposure (or detector cutout) of a joint fit, on the host.
   array); `0` masks a pixel, as do a non-finite weight or datum.  The fit's χ² and the coadd's outlier test rely on it.
 - `psf`: unit-flux PRF in this image's pixel frame (`CircularGaussianPRF`, `ImagePSF`, or
   `GriddedPSFModel` of `ImagePSF` nodes).
-- `to_sky(y, x) -> (ra, dec)`: degrees, for 1-based pixel centers; the only thing needed from
-  the WCS (see [`PolyMap`](@ref)).
+- `to_sky(y, x) -> (ra, dec)`: degrees, for 1-based pixel centers of the parent image (see `origin`); the
+  only thing needed from the WCS (see [`PolyMap`](@ref)).
 - `band`: filter identifier; images sharing it share one flux per source.
 - `flux_scale`: data units per unit of the band's common flux (exposure time, zero point, ...),
   so a source's model in this image is `flux_scale` times its band flux; `1` when the images of a
   band are already in common units.  Not a detector gain: no noise model uses it.
-- `psf_offset`: added to pixel positions for the PSF's spatial (node) lookup, for cutouts of a
-  larger detector.
+- `origin = (r0, c0)`: where `data` lies in its parent image: its pixel `(i, j)` is the parent's
+  `(i + r0, j + c0)`.  `to_sky` and `psf` are the parent's, in the parent's pixels; only `data` and
+  `weight` are the window.  The fit shifts them itself, and reports positions in the parent's pixels
+  (the result's `maps`).  `(0, 0)` for a whole image; [`cutout`](@ref) makes windows.
+- `epoch`: the exposure's time, in any time scale the caller chooses (for example MJD), or `NaN` if unknown.  Only
+  the catalog's optional `:epoch` statistic uses it.
 """
 struct JointImage{M <: AbstractMatrix, W <: AbstractMatrix, P, F}
     data::M
@@ -25,13 +29,39 @@ struct JointImage{M <: AbstractMatrix, W <: AbstractMatrix, P, F}
     to_sky::F
     band::Symbol
     flux_scale::Float64
-    psf_offset::NTuple{2, Float64}
+    origin::NTuple{2, Int}
+    epoch::Float64
 end
 
-function JointImage(data::AbstractMatrix, weight::AbstractMatrix, psf, to_sky; band, flux_scale::Real = 1, psf_offset = (0, 0))
+function JointImage(data::AbstractMatrix, weight::AbstractMatrix, psf, to_sky; band, flux_scale::Real = 1, origin = (0, 0), epoch::Real = NaN)
+    Base.require_one_based_indexing(data, weight)
     size(data) == size(weight) || throw(DimensionMismatch("`data` and `weight` sizes differ: $(size(data)) vs $(size(weight))"))
     flux_scale > 0 || throw(ArgumentError("`flux_scale` must be positive"))
-    return JointImage(data, weight, psf, to_sky, Symbol(band), Float64(flux_scale), Float64.(Tuple(psf_offset)))
+    (isnan(epoch) || isfinite(epoch)) || throw(ArgumentError("`epoch` must be finite, or NaN when unknown, got $epoch"))
+    (length(origin) == 2 && all(o -> o isa Integer, origin)) || throw(ArgumentError("`origin` must be two integers (rows, columns), got $(repr(origin))"))
+    return JointImage(data, weight, psf, to_sky, Symbol(band), Float64(flux_scale), NTuple{2, Int}(Tuple(origin)), Float64(epoch))
+end
+
+"""
+    cutout(im::JointImage, rows, cols) -> JointImage
+
+The window `rows × cols` of `im` (ranges of `im`'s own pixels, so cutouts of cutouts compose): `data` and
+`weight` are each read once as `[rows, cols]` (a parent may be a reader of part of a file), the `origin` is
+`im`'s plus the window's, and `psf`, `to_sky`, `band`, `flux_scale` and `epoch` are `im`'s.
+"""
+function cutout(im::JointImage, rows::AbstractUnitRange{<:Integer}, cols::AbstractUnitRange{<:Integer})
+    rows, cols = UnitRange{Int}(rows), UnitRange{Int}(cols)     # an offset-indexed range would slice to offset axes
+    (!isempty(rows) && !isempty(cols) && issubset(rows, axes(im.data, 1)) && issubset(cols, axes(im.data, 2))) ||
+        throw(ArgumentError("cutout rows $rows, cols $cols must be non-empty and within the image's axes $(axes(im.data))"))
+    return JointImage(im.data[rows, cols], im.weight[rows, cols], im.psf, im.to_sky; im.band, im.flux_scale, im.epoch,
+                      origin = im.origin .+ (first(rows) - 1, first(cols) - 1))
+end
+
+# The image's map from its own (window) pixels to the sky: the parent's `to_sky`, shifted by the origin.
+function _window_sky(im::JointImage)
+    im.origin == (0, 0) && return im.to_sky
+    f = im.to_sky; r0, c0 = im.origin
+    return (i, j) -> f(i + r0, j + c0)
 end
 
 """
@@ -39,7 +69,8 @@ end
     ImageFootprint(im::JointImage, name)
 
 What planning a tiled fit needs of an image, without its pixels or PSF: its size `dims = (ny, nx)`,
-`to_sky(y, x) -> (ra, dec)` as a `JointImage`'s, its `band`, and the `name` a plan refers to it by.
+`to_sky(y, x) -> (ra, dec)` on its own pixels, its `band`, and the `name` a plan refers to it by.  Of a
+`JointImage` that is a window (an `origin`), the window's footprint, through its parent's `to_sky` shifted.
 """
 struct ImageFootprint{F}
     dims::NTuple{2, Int}
@@ -52,7 +83,7 @@ function ImageFootprint(dims, to_sky; band, name)
     all(>(0), dims) || throw(ArgumentError("image dims must be positive, got $dims"))
     return ImageFootprint(NTuple{2, Int}(dims), to_sky, Symbol(band), String(name))
 end
-ImageFootprint(im::JointImage, name) = ImageFootprint(size(im.data), im.to_sky; im.band, name)
+ImageFootprint(im::JointImage, name) = ImageFootprint(size(im.data), _window_sky(im); im.band, name)
 
 # The footprints of `JointImage`s, named by their index.
 _footprints(images) = [ImageFootprint(im, string(e)) for (e, im) in enumerate(images)]
@@ -108,7 +139,7 @@ Base.eltype(::JointScene{T}) where {T} = T
 function JointScene(images::AbstractVector{<:JointImage}, frame::TanGrid; backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64,
         degree::Integer = 5, max_degree::Integer = 9, margin::Real = 40, tol::Real = 1e-4)
     g = _image_geometry(images, frame, backend, T; degree, max_degree, margin, tol)
-    psf = device_psf(backend, T, [im.psf for im in images], [im.psf_offset for im in images])
+    psf = device_psf(backend, T, [im.psf for im in images], [Float64.(im.origin) for im in images])
     dev = DeviceImages(g.dev.ip, g.dev.cy, g.dev.cx, g.dev.dims, g.dev.band, g.dev.degree, psf)
     data = _flat(backend, T, im -> im.data, images); weight = _flat(backend, T, im -> im.weight, images)
     launch!(clean_kernel!, backend, length(data), data, weight)
@@ -155,7 +186,7 @@ function _image_geometry(images, frame::TanGrid, backend, ::Type{T}; degree, max
     offsets[end] < typemax(Int32) || throw(ArgumentError("more than typemax(Int32) pixels in total"))
     maps = Vector{PolyMap}(undef, E)
     Threads.@threads for e in 1:E
-        maps[e] = PolyMap(images[e].to_sky, dims[e], frame; degree, max_degree, margin, tol)
+        maps[e] = PolyMap(_window_sky(images[e]), dims[e], frame; degree, max_degree, margin, tol)
     end
     ip = Matrix{T}(undef, N_IP, E)
     for (e, m) in enumerate(maps)
@@ -167,7 +198,7 @@ function _image_geometry(images, frame::TanGrid, backend, ::Type{T}; degree, max
     band = Int32[findfirst(==(im.band), bands) for im in images]
     dev = DeviceImages(to_device(backend, T, ip), to_device(backend, T, cy), to_device(backend, T, cx), to_device(backend, dm),
                        to_device(backend, band), Int32(D), nothing)
-    footprints = [_footprint(im.to_sky, d, frame) for (im, d) in zip(images, dims)]
+    footprints = [_footprint(_window_sky(im), d, frame) for (im, d) in zip(images, dims)]
     return (; bands, dims, offsets, maps, footprints, dev)
 end
 
@@ -186,18 +217,25 @@ end
 
 The north-up `TanGrid` just covering the pixel areas of `images` (`JointImage`s, whose `psf` may be
 `nothing`, or [`ImageFootprint`](@ref)s): tangent point at the mean direction of their boundaries,
-extent from those boundaries.  `scale` (arcsec per pixel) defaults to the median of the images'
-native scales at their centers; `oversample` refines the result.
+extent from those boundaries.  `scale` (arcsec per frame pixel) defaults to the finest of the images'
+native scales at their centers, so that no image is coarsened on the frame (the command line's `plan` chooses
+its frame scale the same way).  [`oversample`](@ref)`(frame, K)` makes a grid `K` times finer of the result, as
+the detection grid is.  The frame's scale is also the unit of the distance options given in frame pixels
+(`min_separation`, `prune_separation`, `dedup`, a tile's `overlap`).
 """
 TanGrid(images::AbstractVector{<:JointImage}; scale = nothing) = TanGrid(_footprints(images); scale)
 
 function TanGrid(footprints::AbstractVector{<:ImageFootprint}; scale = nothing)
     isempty(footprints) && throw(ArgumentError("no images"))
     edge = [fp.to_sky(p...) for fp in footprints for p in _edge_points(fp.dims)]
+    return _tan_covering(edge, scale === nothing ? minimum(_native_scale(fp) for fp in footprints) : Float64(scale))
+end
+
+# The north-up TanGrid at scale `s` (arcsec) covering sky points `edge` (degrees): tangent point at their mean direction.
+function _tan_covering(edge, s)
+    s > 0 || throw(ArgumentError("scale must be positive"))
     m = reduce((a, b) -> a .+ b, ((cosd(d) * cosd(r), cosd(d) * sind(r), sind(d)) for (r, d) in edge))
     ra0 = mod(atand(m[2], m[1]), 360); dec0 = atand(m[3], hypot(m[1], m[2]))
-    s = scale === nothing ? median(_native_scale(fp) for fp in footprints) : Float64(scale)
-    s > 0 || throw(ArgumentError("scale must be positive"))
     uv = [world_to_grid(TanGrid(ra0, dec0, s, 1, 1, 0.0, 0.0), p...) for p in edge]
     umin, umax = extrema(first, uv); vmin, vmax = extrema(last, uv)
     return TanGrid(ra0, dec0, s, max(1, ceil(Int, umax - umin)), max(1, ceil(Int, vmax - vmin)), 0.5 - umin, 0.5 - vmin)

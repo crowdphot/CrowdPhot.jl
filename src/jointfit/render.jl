@@ -26,39 +26,39 @@ struct Footprint{MI}
     mR::MI
 end
 
-# `nothing`: the PSFs' largest extent (±10 FWHM for an analytic PSF), no less than R_fit; smaller PSFs stop
+# `nothing`: the PSFs' largest extent (±10 FWHM for an analytic PSF), no less than fit_rad; smaller PSFs stop
 # at their own edge, where sb is 0
-_resolve_R_cap(R_cap, psfs, R_fit) = R_cap === nothing ? max(Int(R_fit), maximum(p -> CrowdPhot.PSF.box_half_width(p, 20), psfs)) : Int(R_cap)
+_resolve_model_rad_max(model_rad_max, psfs, fit_rad) = model_rad_max === nothing ? max(Int(fit_rad), maximum(p -> CrowdPhot.PSF.box_half_width(p, 20), psfs)) : Int(model_rad_max)
 
 """
 `:auto` model-radius rule of the single-image fitter per image (`_model_radius_table`):
-`sb` `(R_cap, E)` and `thresh` `(E,)` on the device.  A scalar `model_rad` is the table that
-gives that radius to every source.  `R_cap = nothing` is the largest of the PSFs' extents
-(`_resolve_R_cap`).
+`sb` `(model_rad_max, E)` and `thresh` `(E,)` on the device.  A scalar `model_rad` is the table that
+gives that radius to every source.  `model_rad_max = nothing` is the largest of the PSFs' extents
+(`_resolve_model_rad_max`).
 """
 struct RadiusTable{M, V}
     sb::M
     thresh::V
-    R_fit::Int32
-    R_cap::Int32
+    fit_rad::Int32
+    model_rad_max::Int32
 end
 
-function RadiusTable(sc::JointScene{T}, psfs, weights; model_rad = :auto, nsigma = 1, R_fit::Integer, R_cap::Union{Nothing, Integer}) where {T}
-    E = nimages(sc); R_cap = _resolve_R_cap(R_cap, psfs, R_fit)
+function RadiusTable(sc::JointScene{T}, psfs, weights; model_rad = :auto, nsigma = 1, fit_rad::Integer, model_rad_max::Union{Nothing, Integer}) where {T}
+    E = nimages(sc); model_rad_max = _resolve_model_rad_max(model_rad_max, psfs, fit_rad)
     if model_rad isa Real
-        r = clamp(round(Int, round(model_rad, RoundUp)), R_fit, R_cap)
+        r = clamp(round(Int, round(model_rad, RoundUp)), fit_rad, model_rad_max)
         return RadiusTable(KA.zeros(sc.backend, T, max(r, 1), E), KA.zeros(sc.backend, T, E), Int32(r), Int32(r))
     end
     model_rad === :auto || throw(ArgumentError("`model_rad` must be a number or :auto"))
-    sb = Matrix{T}(undef, R_cap, E); th = Vector{T}(undef, E)
+    sb = Matrix{T}(undef, model_rad_max, E); th = Vector{T}(undef, E)
     Threads.@threads for e in 1:E
-        s, t = CrowdPhot._model_radius_table(psfs[e], nsigma, R_cap, vec(weights[e]), T)
+        s, t = CrowdPhot._model_radius_table(psfs[e], nsigma, model_rad_max, vec(weights[e]), T)
         sb[:, e] .= s; th[e] = t
     end
-    return RadiusTable(to_device(sc.backend, sb), to_device(sc.backend, th), Int32(R_fit), Int32(R_cap))
+    return RadiusTable(to_device(sc.backend, sb), to_device(sc.backend, th), Int32(fit_rad), Int32(model_rad_max))
 end
 
-@kernel function footprint_kernel!(ay, ax, mR, @Const(θ), d, @Const(sb), @Const(thresh), R_fit, R_cap)
+@kernel function footprint_kernel!(ay, ax, mR, @Const(θ), d, @Const(sb), @Const(thresh), fit_rad, model_rad_max)
     t = @index(Global)
     N = size(θ, 2)
     s = (t - 1) % N + 1; e = (t - 1) ÷ N + 1
@@ -68,8 +68,8 @@ end
     if ok & isfinite(y) & isfinite(x)
         a = unsafe_trunc(Int32, round(y)); b = unsafe_trunc(Int32, round(x))
         F = max(d.ip[IP_SCALE, e] * θ[2 + d.band[e], s], zero(T))
-        r = R_fit
-        while r < R_cap && F * sb[r, e] > thresh[e]
+        r = fit_rad
+        while r < model_rad_max && F * sb[r, e] > thresh[e]
             r += Int32(1)
         end
         ny = d.dims[1, e]; nx = d.dims[2, e]
@@ -83,7 +83,7 @@ end
 function footprint(sc::JointScene, θ::AbstractMatrix, rt::RadiusTable)
     N, E = size(θ, 2), nimages(sc)
     fp = Footprint(KA.zeros(sc.backend, Int32, N, E), KA.zeros(sc.backend, Int32, N, E), KA.zeros(sc.backend, Int32, N, E))
-    launch!(footprint_kernel!, sc.backend, N * E, fp.ay, fp.ax, fp.mR, θ, sc.dev, rt.sb, rt.thresh, rt.R_fit, rt.R_cap)
+    launch!(footprint_kernel!, sc.backend, N * E, fp.ay, fp.ax, fp.mR, θ, sc.dev, rt.sb, rt.thresh, rt.fit_rad, rt.model_rad_max)
     return fp
 end
 
@@ -98,9 +98,20 @@ struct RenderOp{TH, D}
 end
 Adapt.@adapt_structure RenderOp
 
-@inline box_radius(::RenderOp, mR, s, e) = mR[s, e]
+"Add each source's model at `θ` squared, `(f P)²`: the shape of a per-pixel PSF-model error's variance (`background_covariance`'s)."
+struct RenderSqOp{TH, D}
+    θ::TH
+    d::D
+end
+Adapt.@adapt_structure RenderSqOp
 
-@inline function box_prepare(op::RenderOp, s, e)
+const RenderOps = Union{RenderOp, RenderSqOp}
+_stamp_value(::RenderOp, f, p) = f * p
+_stamp_value(::RenderSqOp, f, p) = (f * p)^2
+
+@inline box_radius(::RenderOps, mR, s, e) = mR[s, e]
+
+@inline function box_prepare(op::RenderOps, s, e)
     d = op.d
     _, y, x = source_pixel(d, e, op.θ[1, s], op.θ[2, s])
     f = d.ip[IP_SCALE, e] * op.θ[2 + d.band[e], s]
@@ -108,20 +119,20 @@ Adapt.@adapt_structure RenderOp
 end
 
 # The CPU row kernel's per-pixel add (the GPU render is `render_tiles!`).
-@inline function box_pixel!(op::RenderOp, out, c, q, gy, gx)
+@inline function box_pixel!(op::RenderOps, out, c, q, gy, gx)
     y, x, f, pc = c
-    @inbounds out[q] += f * psf_value(op.d.psf, pc, gy, gx, y, x)
+    @inbounds out[q] += _stamp_value(op, f, psf_value(op.d.psf, pc, gy, gx, y, x))
     return nothing
 end
 
-"Mark the usable pixels (`w > 0`) of every fit stamp (half-width `R_fit`) of sources that reach the image."
+"Mark the usable pixels (`w > 0`) of every fit stamp (half-width `fit_rad`) of sources that reach the image."
 struct MaskOp{V}
     w::V
-    R_fit::Int32
+    fit_rad::Int32
 end
 Adapt.@adapt_structure MaskOp
 
-@inline box_radius(op::MaskOp, mR, s, e) = ifelse(mR[s, e] > 0, op.R_fit, Int32(0))
+@inline box_radius(op::MaskOp, mR, s, e) = ifelse(mR[s, e] > 0, op.fit_rad, Int32(0))
 @inline box_prepare(::MaskOp, s, e) = nothing
 @inline function box_pixel!(op::MaskOp, out, c, q, gy, gx)
     # concurrent GPU writes all store `true`
@@ -448,7 +459,7 @@ end
         while m <= S * S
             gy = a - R + (m - Int32(1)) % S; gx = b - R + (m - Int32(1)) ÷ S
             v = zero(eltype(stamp))
-            ((Int32(1) <= gy <= ny) & (Int32(1) <= gx <= nx)) && (v = f * psf_value(d.psf, c, gy, gx, y, x))
+            ((Int32(1) <= gy <= ny) & (Int32(1) <= gx <= nx)) && (v = _stamp_value(op, f, psf_value(d.psf, c, gy, gx, y, x)))
             stamp[o + m] = v
             m += Int32(RENDER_G)
         end
@@ -497,7 +508,7 @@ Add the model of footprint `fp`'s sources into `out`: per-box stamps evaluated b
 a buffer of `words` (at least the fullest tile column's stamps), then the tile gather (any
 backend; the GPU render).
 """
-function render_tiles!(out, op::RenderOp, sc::JointScene, fp::Footprint; words::Integer = RENDER_WORDS)
+function render_tiles!(out, op::RenderOps, sc::JointScene, fp::Footprint; words::Integer = RENDER_WORDS)
     be = sc.backend; N, E = size(fp.ay); T = eltype(out)
     N == 0 && return out
     t = tile_bins(sc, fp)
@@ -557,7 +568,7 @@ function box_apply!(op, out, sc::JointScene, fp::Footprint)
     elseif is_cpu(be)
         nchunk = max(1, cld(8 * Threads.nthreads(), E))
         launch!(box_rows_kernel!, be, nchunk * E, op, out, fp.ay, fp.ax, fp.mR, sc.dev, nchunk)
-    elseif op isa RenderOp
+    elseif op isa RenderOps                # the box-group kernel's adds would race: only MaskOp's writes are idempotent
         render_tiles!(out, op, sc, fp)
     else
         box_groups_kernel!(be, BOX_GROUP)(op, out, fp.ay, fp.ax, fp.mR, sc.dev, N; ndrange = BOX_GROUP * N * E)
@@ -572,9 +583,9 @@ function render!(model::AbstractVector, sc::JointScene, θ::AbstractMatrix, fp::
 end
 
 "Union of the fit stamps' usable pixels, as a flat Bool mask (the cost's support)."
-function fit_mask!(mask::AbstractVector{Bool}, sc::JointScene, fp::Footprint, R_fit::Integer)
+function fit_mask!(mask::AbstractVector{Bool}, sc::JointScene, fp::Footprint, fit_rad::Integer)
     fill!(mask, false)
-    return box_apply!(MaskOp(sc.weight, Int32(R_fit)), mask, sc, fp)
+    return box_apply!(MaskOp(sc.weight, Int32(fit_rad)), mask, sc, fp)
 end
 
 const COST_GROUP = 256

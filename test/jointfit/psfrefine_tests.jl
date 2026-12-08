@@ -11,21 +11,23 @@ affine_sky(frame, ang, t) = (A = [cosd(ang) -sind(ang); sind(ang) cosd(ang)]; (y
 gauss_node(fwhm; os = 4, n = 61) = (c = (n + 1) / 2;
     ImagePSF([evaluate(CircularGaussianPRF(y = c, x = c, fwhm = fwhm * os, flux = os^2, bkg = 0), i, j) for i in 1:n, j in 1:n]; oversampling = os))
 gridded(f; os = 4) = GriddedPSFModel([gauss_node(x; os) for x in (f, f + 0.2, f + 0.1, f + 0.3)], [0.0, 0.0, 90.0, 90.0], [0.0, 90.0, 0.0, 90.0])
+# 3 x 3 nodes (the bootstrap's spatial builds) over parent pixels 0-100, the FWHM varying with both coordinates
+gridded9(f; os = 4) = GriddedPSFModel([gauss_node(f + 0.1i + 0.05j; os) for i in 0:2 for j in 0:2], [50.0i for i in 0:2 for j in 0:2], [50.0j for i in 0:2 for j in 0:2])
 
 "Two dithers of one band (one PSF group) and `N` stars, noiseless data rendered with `truth` PSFs (default the reference); `extra` sources are in the data only."
-function refine_field(; ref = gridded(2.2), truth = ref, N = 40, seed = 3, T = Float64, sky = 0.0, noise = 0.0, extra = zeros(3, 0))
+function refine_field(; ref = gridded(2.2), truth = ref, N = 40, seed = 3, T = Float64, sky = 0.0, noise = 0.0, extra = zeros(3, 0), origin = (0, 0))
     frame = TanGrid(80.0, -69.0, 0.11, 110, 110)
     rng = StableRNG(seed)
     θ = vcat(rand(rng, 2, N) .* 70 .+ 20, exp.(randn(rng, 1, N) .* 0.5 .+ 9))
     specs = ((0.0, [18.0, 20.0]), (23.0, [24.0, 14.0]))
-    mk(psf) = [JointImage(zeros(90, 90), ones(90, 90), psf, affine_sky(frame, a, t); band = :A) for (a, t) in specs]
+    mk(psf) = [JointImage(zeros(90, 90), ones(90, 90), psf, affine_sky(frame, a, t); band = :A, origin) for (a, t) in specs]
     sct = JointScene(mk(truth), frame)
-    rt = J.RadiusTable(sct, [truth, truth], [ones(90, 90), ones(90, 90)]; model_rad = 3, R_fit = 3, R_cap = 30)
+    rt = J.RadiusTable(sct, [truth, truth], [ones(90, 90), ones(90, 90)]; model_rad = 3, fit_rad = 3, model_rad_max = 30)
     θt = hcat(θ, extra)
     model = zeros(length(sct.data)); J.render!(model, sct, θt, J.footprint(sct, θt, rt))
     imgs = map(enumerate(mk(ref))) do (e, im)
         d = J.image_view(sct, model, e) .+ sky .+ noise .* randn(rng, 90, 90)
-        JointImage(d, fill(noise > 0 ? 1 / noise^2 : 1.0, 90, 90), ref, im.to_sky; band = :A)
+        JointImage(d, fill(noise > 0 ? 1 / noise^2 : 1.0, 90, 90), ref, im.to_sky; band = :A, origin)
     end
     return (; frame, imgs, θ)
 end
@@ -34,7 +36,7 @@ end
 function refine_state(f; T = Float64, o = PSFRefineOptions(window = 3), reserve = nothing)
     sc = JointScene(f.imgs, f.frame; T)
     psfs = [im.psf for im in f.imgs]
-    rt = J.RadiusTable(sc, psfs, [im.weight for im in f.imgs]; model_rad = 3, R_fit = 3, R_cap = 30)
+    rt = J.RadiusTable(sc, psfs, [im.weight for im in f.imgs]; model_rad = 3, fit_rad = 3, model_rad_max = 30)
     st = (; sc, images = f.imgs, rt, bkg = J.KA.zeros(sc.backend, T, length(sc.data)), work = (; model = similar(sc.data)))
     θd = T.(f.θ); fp = J.footprint(sc, θd, rt); J.render!(st.work.model, sc, θd, fp)
     groups = J._refine_setup(sc, psfs, o, 3)
@@ -52,9 +54,11 @@ end
     end
 end
 
-@testset "PSF refinement operator, oversampling $os" for os in (2, 3, 4, 5)
-    f = refine_field(; ref = gridded(2.2; os))
-    s = refine_state(f)
+@testset "PSF refinement operator, oversampling $os, $(length(ref.psfs)) nodes, gauge $gauge" for (os, ref, gauge, origin) in
+        [[(os, gridded(2.2; os), :moment, (0, 0)) for os in (2, 3, 4, 5)]; [(4, gridded9(2.2), :phase_sums, (7, 4))];
+         [(os, gridded9(2.2; os), :equal_split, (7, 4)) for os in (2, 4)]]
+    f = refine_field(; ref, origin)
+    s = refine_state(f; o = PSFRefineOptions(; window = 3, gauge))
     g, p, buf, sc = s.g, s.p, s.buf, s.sc
     np = g.N * g.nw^2; be = sc.backend
     rng = StableRNG(7)
@@ -65,7 +69,7 @@ end
     for (n, nd) in enumerate(pert.psfs), c in 1:g.nw, r in 1:g.nw
         nd.data[g.r0 + r - 1, g.c0 + c - 1] += x[(n - 1) * g.nw^2 + (c - 1) * g.nw + r]
     end
-    sc2 = JointScene([JointImage(im.data, im.weight, pert, im.to_sky; band = im.band) for im in f.imgs], f.frame)
+    sc2 = JointScene([JointImage(im.data, im.weight, pert, im.to_sky; band = im.band, im.origin) for im in f.imgs], f.frame)
     m2 = zeros(length(sc.data)); J.render!(m2, sc2, f.θ, J.footprint(sc2, f.θ, s.st.rt))
     rows = Array(p.d.rowpix)
     @test Jx ≈ m2[rows] .- s.st.work.model[rows] rtol = 1e-9
@@ -81,15 +85,19 @@ end
     mp = zeros(length(sc.data)); mm = zeros(length(sc.data))
     J.render!(mp, sc, f.θ .+ h .* δ, fp); J.render!(mm, sc, f.θ .- h .* δ, fp)
     @test J._rf_J!(zeros(p.nr), nothing, y, p, g, buf, be) ≈ (mp[rows] .- mm[rows]) ./ 2h rtol = 1e-7
-    # the gauge projection leaves no sum or first moment on any phase sub-lattice
+    # the gauge projection leaves no sum on any phase sub-lattice; with :moment, no first moment; with :equal_split, no
+    # difference between the samples half a native pixel either side of the origin, on its row and on its column
     o0 = round(Int, (size(g.hpsf.psfs[1].data, 1) + 1) / 2)
+    at(v, n, i, j) = v[(n - 1) * g.nw^2 + (j - g.c0) * g.nw + (i - g.r0) + 1]           # table position (i, j)
     function gauge_ok(v; tol = 1e-9)
+        h = os ÷ 2
         all(Iterators.product(1:g.N, 0:(os - 1), 0:(os - 1))) do (n, a, b)
             idx = [(r, c) for r in 1:g.nw, c in 1:g.nw if mod(g.r0 + r - 1 - o0, os) == a && mod(g.c0 + c - 1 - o0, os) == b]
             vals = [v[(n - 1) * g.nw^2 + (c - 1) * g.nw + r] for (r, c) in idx]
-            abs(sum(vals)) < tol && abs(sum(vals .* [g.c0 + c - 1 - o0 for (r, c) in idx])) < tol &&
-                abs(sum(vals .* [g.r0 + r - 1 - o0 for (r, c) in idx])) < tol
-        end
+            abs(sum(vals)) < tol && (gauge in (:phase_sums, :equal_split) || abs(sum(vals .* [g.c0 + c - 1 - o0 for (r, c) in idx])) < tol &&
+                abs(sum(vals .* [g.r0 + r - 1 - o0 for (r, c) in idx])) < tol)
+        end && (gauge !== :equal_split || all(n -> abs(at(v, n, o0, o0 - h) - at(v, n, o0, o0 + h)) < tol &&
+                                                  abs(at(v, n, o0 - h, o0) - at(v, n, o0 + h, o0)) < tol, 1:g.N))
     end
     v = randn(rng, np)
     J.launch!(J.rf_proj_kernel!, be, g.N * g.sy * g.sx, v, g.gq, g.ra, g.ca, g.nw, g.sy, g.sx)
@@ -134,7 +142,7 @@ end
             abs(sum(val(r, c) * (at(r + 1, c) - at(r - 1, c)) for (r, c) in idx)) < 1e-9
     end
     @test !(Array(g.gq) ≈ Array(refine_state(f).g.gq))
-    @test_throws "gauge must be :moment or :derivative" J._check_refine_options(PSFRefineOptions(gauge = :centroid))
+    @test_throws "gauge must be :moment, :derivative, :phase_sums or :equal_split" J._check_refine_options(PSFRefineOptions(gauge = :centroid))
 end
 
 @testset "PSF star selection" begin
@@ -176,6 +184,36 @@ end
     sl = J._refine_solve(s3.p, s3.g, ol, s3.sc.backend, Float64); sl30 = J._refine_solve(s3.p, s3.g, ol30, s3.sc.backend, Float64)
     @test all(in(1:9), sl.iters) && sl30.iters == sl.iters
     @test sl30.x == sl.x && sl30.d == sl.d
+    # :phase_sums on 9 nodes (the moment penalty in the solve and its low-rank term in the preconditioner): CG
+    # converges, the correction moves each node toward a broader truth, and every node's phase sums are kept
+    op = PSFRefineOptions(window = 3, gauge = :phase_sums, cg_iterations = 300, cg_tol = 1e-8)
+    ref9 = gridded9(2.2); truth9 = gridded9(2.3)
+    s9 = refine_state(refine_field(; ref = ref9, truth = truth9, origin = (7, 4)); o = op)
+    sol9 = J._refine_solve(s9.p, s9.g, op, s9.sc.backend, Float64); g9 = s9.g
+    @test sol9.cg_converged && all(<(300), sol9.iters)
+    o0 = round(Int, (size(g9.hpsf.psfs[1].data, 1) + 1) / 2)
+    D9(gp, n) = [Float64(gp.psfs[n].data[g9.r0 + r - 1, g9.c0 + c - 1]) for r in 1:g9.nw, c in 1:g9.nw]
+    for n in 1:g9.N
+        x = reshape(sol9.x[(n - 1) * g9.nw^2 + 1:n * g9.nw^2], g9.nw, g9.nw)
+        @test sum(abs2, D9(ref9, n) .+ x .- D9(truth9, n)) < 0.5 * sum(abs2, D9(ref9, n) .- D9(truth9, n))
+        @test all(abs(sum(x[r, c] for r in 1:g9.nw, c in 1:g9.nw if mod(g9.r0 + r - 1 - o0, 4) == a && mod(g9.c0 + c - 1 - o0, 4) == b)) < 1e-10
+                  for a in 0:3, b in 0:3)
+    end
+    # :equal_split on the same nodes: CG converges, the correction still moves each node toward the truth, and every
+    # node keeps the reference's differences half a native pixel (2 samples) either side of the origin
+    # (at this tolerance it takes ~350 iterations to :phase_sums's ~290: the bootstrap's default of 1000 covers both)
+    oe = PSFRefineOptions(window = 3, gauge = :equal_split, cg_iterations = 1000, cg_tol = 1e-8)
+    se = refine_state(refine_field(; ref = ref9, truth = truth9, origin = (7, 4)); o = oe)
+    sole = J._refine_solve(se.p, se.g, oe, se.sc.backend, Float64)
+    @test sole.cg_converged && all(<(1000), sole.iters)
+    for n in 1:g9.N
+        x = reshape(sole.x[(n - 1) * g9.nw^2 + 1:n * g9.nw^2], g9.nw, g9.nw)
+        @test sum(abs2, D9(ref9, n) .+ x .- D9(truth9, n)) < 0.5 * sum(abs2, D9(ref9, n) .- D9(truth9, n))
+        r, c = o0 - g9.r0 + 1, o0 - g9.c0 + 1
+        @test abs(x[r, c - 2] - x[r, c + 2]) < 1e-10 && abs(x[r - 2, c] - x[r + 2, c]) < 1e-10
+    end
+    # it needs an even oversampling
+    @test_throws "gauge = :equal_split needs an even oversampling" refine_state(refine_field(; ref = gridded(2.2; os = 3)); o = PSFRefineOptions(window = 3, gauge = :equal_split))
 end
 
 @testset "star blocks in Float32" begin
@@ -208,7 +246,9 @@ end
     # an unmodeled companion beside the brightest star: the test rejects that star, and only it
     θ0 = refine_field(; noise = sqrt(20.0), sky = 20.0).θ; b = argmax(θ0[3, :])
     fc = refine_field(; noise = sqrt(20.0), sky = 20.0, extra = [θ0[1, b] + 1.3; θ0[2, b] - 0.8; 0.4 * θ0[3, b];;])
-    ot = PSFRefineOptions(window = 3, star_nsigma = 5.5)
+    # model_error 0.02: at the default (0.002) the companion's pixels are rejected one by one (|z| > reject_z) before
+    # the star-level test, which this exercises, sees them
+    ot = PSFRefineOptions(window = 3, star_nsigma = 5.5, model_error = 0.02)
     sc_ = refine_state(fc; o = ot)
     solc = J._refine_solve(sc_.p, sc_.g, ot, sc_.sc.backend, Float64)
     @test solc.rejected == (sc_.p.stars .== b)
@@ -227,11 +267,11 @@ end
     @test J._refine_solve(sm.p, sm.g, o, sm.sc.backend, Float64).rejected == sm.p.masked
     om = PSFRefineOptions(window = 3, max_masked = 0.6)
     @test !any(refine_state(f; o = om).p.masked)
-    # options: the window defaults to R_fit; a wider one warns
+    # options: the window defaults to fit_rad; a wider one warns
     psfs = [im.psf for im in f.imgs]
     @test only(J._refine_setup(s.sc, psfs, PSFRefineOptions(), 2)).window == 2
     @test only(@test_logs J._refine_setup(s.sc, psfs, PSFRefineOptions(window = 2), 3)).window == 2
-    @test only(@test_logs (:warn, r"window \(4 px\) exceeds R_fit \(3 px\)") J._refine_setup(s.sc, psfs, PSFRefineOptions(window = 4), 3)).window == 4
+    @test only(@test_logs (:warn, r"window \(4 px\) exceeds fit_rad \(3 px\)") J._refine_setup(s.sc, psfs, PSFRefineOptions(window = 4), 3)).window == 4
     @test_throws "max_masked must be in [0, 1]" J._refine_setup(s.sc, [im.psf for im in f.imgs], PSFRefineOptions(max_masked = 1.5), 3)
     @test_throws "psf_refine needs irls >= 1" J._refine_setup(s.sc, [im.psf for im in f.imgs], PSFRefineOptions(irls = 0), 3)
     @test_throws "reserve_frac must be in [0, 1)" J._refine_setup(s.sc, [im.psf for im in f.imgs], PSFRefineOptions(reserve_frac = 1.0), 3)
@@ -268,7 +308,7 @@ end
     orr = JointLoopOptions(psf_refine = PSFRefineOptions(window = 3, reserve_frac = 0.3, star_nsigma = 5.5))
     Ra = fit_joint_multipass(f.imgs, f.frame; options = orr); Rb = fit_joint_multipass(f.imgs, f.frame; options = orr)
     @test 0 < count(Ra.psf_stars.reserve) < length(Ra.psf_stars)
-    @test Ra.psf_stars == Rb.psf_stars && Ra.catalog == Rb.catalog
+    @test Ra.psf_stars == Rb.psf_stars && isequal(Ra.catalog, Rb.catalog)     # isequal: undefined statistics are NaN
     @test all(h -> only(h.refine).n_reserve > 0 && isfinite(only(h.refine).chi2_reserve), Ra.history)
     @test R.psfs[1] === R.psfs[2]                          # one refined model per group
     # the node the stars constrain (the others lie beyond the star field) moves toward the truth,

@@ -1,94 +1,10 @@
 ```@meta
 CurrentModule = CrowdPhot.Roman
 ```
+# [Roman tools](@id roman)
 
-# [Roman](@id roman)
-
-Everything specific to the Nancy Grace Roman Space Telescope lives in the
-`CrowdPhot.Roman` submodule.
-
-## Reading Level 2 data
-
-[`load_l2`](@ref) reads a WFI Level 2 (calibrated rate) file and returns its
-science array, error array, Poisson variance and a boolean bad-pixel mask
-built from the file's DQ array:
-
-```julia
-using CrowdPhot: Roman
-
-l2 = Roman.load_l2("r0000101001001001001_0001_wfi01_cal.asdf")
-l2.data          # Matrix{Float32}, in (y, x) order
-l2.dq            # BitMatrix, `true` where the pixel is unusable
-```
-
-Roman files are written in Python/C dimension order, and ASDF.jl reads arrays
-back in reverse, so every array is transposed on the way out into CrowdPhot's
-`(y, x)` convention. You shouldn't have to do any additional transposition
-of the matrices or output pixel positions.
-`dq` is `true` for bad pixels, matching the `bkg_mask`
-convention of [`CrowdPhot.fit_all_stars_multipass`](@ref), so it can be passed
-straight through.
-
-Which flags count as unusable is the `dq_flags` keyword.
-See [Data quality flags](@ref roman_dq) below. With `bad_pixels = true`,
-`load_l2` also marks unusable pixels that the DQ array does not
-flag, with [`bad_pixel_mask`](@ref); this is mostly needed for `romanisim`
-simulations, whose DQ arrays may miss defective pixels.
-`ramp_weights = :uniform` returns the uniformly weighted ramp fit instead of
-the optimally weighted one. romancal's uniform fit keeps the cosmic rays the
-optimal fit removed, so on JUMP_DET pixels [`uniform_delta`](@ref) keeps the
-uniform value only where it is within a cosmic ray's worth of the optimal one
-(`uniform_jumps = :clip`, the default; `:keep` and `:data` keep or replace all
-of them).
-
-[`load_area`](@ref) reads a pixel area map (PAM) reference file the same way.
-
-## Calibrating fluxes to AB magnitudes
-
-A fitted flux is in the data units of the image it was measured on. Every Level 2
-exposure carries its own photometric calibration information, which
-[`jansky_per_flux_unit`](@ref) reads and combines into the single scalar that
-converts a flux to janskys:
-
-```julia
-using CrowdPhot: Roman
-
-l2 = Roman.load_l2(path)
-pam = Roman.load_area(area_path)
-l2.data .*= pam.data # required; see the warning below
-
-res = fit_all_stars_simultaneous_multipass(l2.data, psf, fit_rad)
-
-f = Roman.jansky_per_flux_unit(l2.meta)
-tbl = to_table(res;
-    ABmag = abmag.(res.phot.flux .* f),
-    ABmag_err = abmag_err.(res.phot.flux, res.phot.flux_err))
-```
-
-[`CrowdPhot.abmag`](@ref) and [`CrowdPhot.abmag_err`](@ref) are generic and
-documented under [Utilities](@ref). `abmag_err` takes the *uncalibrated* flux and
-its error, since the magnitude error depends only on their ratio.
-
-!!! warning
-    The pixel area map must already be multiplied into the image, as in the third
-    line above. Roman L2 data are in surface brightness units, so a flux fitted to
-    an uncorrected frame is not on the scale this factor assumes, and the
-    magnitudes will be wrong by a position-dependent amount.
-
-## [Data quality flags](@id roman_dq)
-
-[`DQ_FLAGS`](@ref) mirrors the `pixel` enum owned by
-[`roman_datamodels`](https://github.com/spacetelescope/roman_datamodels).
-[`parse_dq_mask`](@ref) turns a raw `UInt32` DQ array into a boolean mask of
-the pixels carrying any of the named flags:
-
-```julia
-using CrowdPhot: Roman
-
-bad = Roman.parse_dq_mask(dq_array; flags = (:DO_NOT_USE, :DEAD, :NON_SCIENCE))
-```
-
-An unrecognized flag name raises an `ArgumentError` and lists the valid names.
+The `CrowdPhot.Roman` submodule's tools beyond reading images: its CRDS ePSF reference files and its filters' band
+limits. Reading Level 2 files is the [Roman loader](@ref cli_roman_loader)'s.
 
 ## Reading CRDS ePSF reference files
 
@@ -101,6 +17,12 @@ using CrowdPhot: Roman
 
 model = Roman.crds_gridded_epsf("roman_wfi_epsf_0182.asdf")
 ```
+
+[`is_crds_epsf`](@ref) tells such a file apart from other ASDF files (an L2 image, say) by its `roman` node's tag.
+
+The model's nodes are placed in an L2 image's pixels (1-based, as CrowdPhot numbers them). The file gives them as
+STPSF's detector positions, 0-based pixels of the full 4096 × 4096 detector with its 4-pixel reference border, so
+`crds_gridded_epsf` subtracts 3: the file's 4.0, 2047.5 and 4091.0 are L2 pixels 1, 2044.5 and 4088.
 
 ## Selecting a node PSF slice
 
@@ -189,19 +111,47 @@ afr = af["roman"]
 data = afr["psf"][]  # Julia order: (x, y, grid_index, spectral_type, defocus)
 stamps = [ImagePSF(permutedims(view(data, :, :, i, spectral_idx, defocus_idx));
                     oversampling = afr["meta"]["oversample"]) for i in 1:size(data, 3)]
-model = GriddedPSFModel(stamps, afr["meta"]["pixel_y"], afr["meta"]["pixel_x"])
+# the file's node positions are 0-based full-detector pixels: less 3 for an L2 image's 1-based pixels (above)
+model = GriddedPSFModel(stamps, afr["meta"]["pixel_y"] .- 3, afr["meta"]["pixel_x"] .- 3)
+```
+
+## The filters' band limits
+
+[`band_limit`](@ref) gives an imaging filter's optical cutoff in cycles per native pixel, the frequency above which
+its ePSF has no power: `D θ / λ`, with `D = 2.36` m the aperture stop's diameter, `θ` the 0.11″ pixel scale in radians,
+and `λ` the filter's short-wavelength edge. For F062, 2.36 m × 5.33e-7 / 0.48 µm = 2.62 cycles per pixel.
+It is the `band_limit` of the PSF bootstrap's band prior ([`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf)):
+for F146, 1.36 cycles per pixel; F158, 0.91; F087, 1.66.
+
+## The skymap
+
+The Roman skymap divides the sky into 4058 projection regions of about 3.2°, each a gnomonic projection holding a lattice
+of skycells of 4.6′ (5000 pixels of 0.055″), whose 4.4′ cores tile the region ([`projection_regions`](@ref),
+[`skycells`](@ref)). The command line's [`plan`](@ref cli_plan) reports sources by skycell core: [`skycell_at`](@ref)
+finds the cell holding a sky position (in the region whose bounds hold it), and [`skycell_frame`](@ref) is a region's
+north-up frame at a whole number of pixels per core, on which [`skycell_core`](@ref) gives each cell's core as a
+block of whole pixels, so that tiles of neighboring cells stitch exactly. The skymap is that of the CRDS reference
+`roman_wfi_skycells_0002.asdf` (`SKYCELLS_REFERENCE`), whose cells' pixel x runs west (`vparity = -1`): a name's `x` counts
+cells west of the region's tangent point and its `y` cells north, each from 50.
+
+```@docs
+ProjectionRegion
+projection_regions
+projection_region
+region_to_world
+skycells
+region_name
+skycell_name
+parse_skycell
+skycell_at
+skycell_frame
+skycell_core
 ```
 
 ## Public API
 
 ```@docs
-load_l2
-uniform_delta
-load_area
-jansky_per_flux_unit
-DQ_FLAGS
-dq_mask_value
-parse_dq_mask
-bad_pixel_mask
 crds_gridded_epsf
+is_crds_epsf
+band_limit
 ```

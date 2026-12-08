@@ -10,7 +10,7 @@ The fit is least squares on an `n x n` lattice spanning the image plus `margin` 
 model wings of sources just off the image), in monomials of the normalized `((u - u0) / s,
 (v - v0) / s)`, ordered `(i, j)` for `i in 0:degree`, `j in 0:degree-i`.  It is validated on
 the staggered lattice.  If the maximum error exceeds `tol` pixels the degree is raised by 2
-(with a warning) up to `max_degree`; construction throws if that is not enough either.
+(logged at debug level) up to `max_degree`; construction throws if that is not enough either.
 """
 struct PolyMap
     degree::Int
@@ -73,7 +73,7 @@ function PolyMap(to_sky, dims::NTuple{2, Integer}, frame::TanGrid; degree::Integ
         Aq = _poly_design(d, u0, v0, s, first.(uq), last.(uq))
         err = max(maximum(abs, Aq * cy .- first.(Q)), maximum(abs, Aq * cx .- last.(Q)))
         err <= tol && return PolyMap(d, u0, v0, s, cy, cx, (minimum(us), maximum(us), minimum(vs), maximum(vs)), err)
-        d + 2 <= max_degree && @warn "PolyMap: validation error $(round(err; sigdigits = 3)) px exceeds tol = $tol px at degree $d; retrying at degree $(d + 2)"
+        d + 2 <= max_degree && @debug "PolyMap: validation error $(round(err; sigdigits = 3)) px exceeds tol = $tol px at degree $d; retrying at degree $(d + 2)"
     end
     throw(ArgumentError("PolyMap: validation error $err px exceeds tol = $tol px up to max_degree = $max_degree; check `to_sky`, " *
                         "or split the image into smaller cutouts"))
@@ -106,10 +106,41 @@ its derivatives.  Powers are built incrementally (no `^`) so the same code runs 
     return y, x, ya, yb, xa, xb
 end
 
+# `pm` with its pixel positions shifted by `(dy, dx)` (a window's origin in its parent: the constant terms, the first
+# coefficients, gain it) and taking positions on a frame whose pixel `(u, v)` is `pm`'s `(u - du, v - dv)` (a tile
+# frame's offset); the Jacobian is unchanged.
+function _shift(pm::PolyMap, (dy, dx), (du, dv) = (0, 0))
+    (dy, dx, du, dv) == (0, 0, 0, 0) && return pm
+    cy = copy(pm.cy); cx = copy(pm.cx); cy[1] += dy; cx[1] += dx
+    b = pm.bbox
+    return PolyMap(pm.degree, pm.u0 + du, pm.v0 + dv, pm.s, cy, cx, (b[1] + du, b[2] + du, b[3] + dv, b[4] + dv), pm.maxerr)
+end
+
 "Pixel position and Jacobian `[dy/du dy/dv; dx/du dx/dv]` of frame position `(u, v)` (host)."
 function (pm::PolyMap)(u, v)
     a = (u - pm.u0) / pm.s; b = (v - pm.v0) / pm.s
     y, x, ya, yb, xa, xb = poly_eval(reshape(pm.cy, :, 1), reshape(pm.cx, :, 1), 1, pm.degree, a, b)
     is = 1 / pm.s
     return y, x, SMatrix{2, 2, Float64, 4}(ya * is, xa * is, yb * is, xb * is)
+end
+
+"""
+    image_positions(catalog, map::PolyMap; origin = 1) -> (; x, y, x_err, y_err, xy_cov)
+
+The positions of `catalog`'s sources in the pixels of one image: its columns `u`, `v`, `u_err`, `v_err`, and `uv_cov`
+(frame px, read by name) through `map`, the image's map from the frame (`maps[e]` of a [`fit_joint_multipass`](@ref)
+result, in the parent image's pixels).  The errors and covariance are the frame's carried by the map's Jacobian `J`,
+`[y_err² xy_cov; xy_cov x_err²] = J [u_err² uv_cov; uv_cov v_err²] Jᵀ`.  `origin` is the result's pixel origin: 1,
+CrowdPhot's own, or 0, a GWCS's.  NaN in, NaN out.
+"""
+function image_positions(catalog, m::PolyMap; origin::Real = 1)
+    n = length(catalog.u)
+    x, y, x_err, y_err, xy_cov = (Vector{Float64}(undef, n) for _ in 1:5)
+    for k in 1:n
+        py, px, J = m(catalog.u[k], catalog.v[k])
+        C = J * SMatrix{2, 2}(catalog.u_err[k]^2, catalog.uv_cov[k], catalog.uv_cov[k], catalog.v_err[k]^2) * J'
+        y[k], x[k] = py - 1 + origin, px - 1 + origin
+        y_err[k], x_err[k], xy_cov[k] = sqrt(C[1, 1]), sqrt(C[2, 2]), C[1, 2]
+    end
+    return (; x, y, x_err, y_err, xy_cov)
 end

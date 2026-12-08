@@ -143,6 +143,10 @@ function GriddedPSFModel(
     return GriddedPSFModel{T, M}(psfs_owned, gy, gx, ygrid, xgrid, index_grid, T(y), T(x), T(flux), T(bkg))
 end
 
+# Each node broadened ([`broaden`](@ref)); grid and fit parameters kept.
+broaden(psf::GriddedPSFModel, σ) = _broaden_sigmas(σ) == (0, 0) ? psf :
+    GriddedPSFModel([broaden(n, σ) for n in psf.psfs], psf.grid_y, psf.grid_x; psf.y, psf.x, psf.flux, psf.bkg)
+
 ConstructionBase.getproperties(model::GriddedPSFModel) = (y = model.y, x = model.x, flux = model.flux, bkg = model.bkg)
 
 function ConstructionBase.setproperties(model::GriddedPSFModel{T, M}, patch::NamedTuple) where {T, M}
@@ -296,3 +300,43 @@ function extent(model::GriddedPSFModel{T}, fwhm_factor = 5) where {T}
     end
     return (ymin, ymax), (xmin, xmax)
 end
+
+"""
+    scale_nodes(psf, scale) -> psf
+
+`psf` with its samples multiplied: an `ImagePSF`'s by `scale` (a number, or a vector of one), a `GriddedPSFModel`'s
+nodes each by its own entry of `scale` (a vector, one per node, in `psf.psfs`' order).  A loader's PSF calibration
+scales the nodes this way, and the same with `inv.(scale)` undoes it.
+"""
+scale_nodes(psf::ImagePSF, scale::Real) =
+    ImagePSF(psf.data .* scale; psf.y, psf.x, psf.flux, psf.bkg, psf.origin, psf.oversampling, psf.fill_value)
+scale_nodes(psf::ImagePSF, scale::AbstractVector) = scale_nodes(psf, only(scale))
+function scale_nodes(psf::GriddedPSFModel, scale::AbstractVector)
+    length(scale) == length(psf.psfs) || throw(DimensionMismatch("scale has $(length(scale)) entries, and the PSF $(length(psf.psfs)) nodes"))
+    return GriddedPSFModel([scale_nodes(n, s) for (n, s) in zip(psf.psfs, scale)], psf.grid_y, psf.grid_x; psf.y, psf.x, psf.flux, psf.bkg)
+end
+
+"""
+    interpolate_nodes(psf, values, y, x) -> Real
+
+`values`, one per node of `psf` (a `GriddedPSFModel`, in `psf.psfs`' order), interpolated at the position `(y, x)` with
+the weights the model blends its nodes by there; for an `ImagePSF`, the same everywhere, its one value.  A per-node
+quantity, such as the factors of a calibration ([`scale_nodes`](@ref)), so takes the value it has for a source at
+`(y, x)`.
+"""
+interpolate_nodes(psf::ImagePSF, values::AbstractVector, y, x) = only(values)
+function interpolate_nodes(psf::GriddedPSFModel, values::AbstractVector, y, x)
+    length(values) == length(psf.psfs) || throw(DimensionMismatch("values has $(length(values)) entries, and the PSF $(length(psf.psfs)) nodes"))
+    return sum(w * values[i] for (i, w) in _grid_corners(psf, y, x) if w != 0)
+end
+
+"""
+    shift_nodes(psf, (dy, dx)) -> psf
+
+`psf` with its nodes' positions moved by `(dy, dx)`, its node PSFs and fit parameters kept.  A PSF whose nodes are
+placed on one frame's pixels (a detector's full frame) goes onto a smaller frame that starts `(y0, x0)` pixels into
+it (a subarray, or a cutout, whose first pixel is `(y0 + 1, x0 + 1)` of the larger) by `shift_nodes(psf, (-y0, -x0))`,
+and back by `(y0, x0)`.  An `ImagePSF`, the same everywhere, has no nodes and is returned as it is.
+"""
+shift_nodes(psf::ImagePSF, d) = psf
+shift_nodes(psf::GriddedPSFModel, d) = GriddedPSFModel(psf.psfs, psf.grid_y .+ d[1], psf.grid_x .+ d[2]; psf.y, psf.x, psf.flux, psf.bkg)

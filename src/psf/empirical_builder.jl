@@ -126,43 +126,62 @@ end
 # ==============================================================================
 
 """
-    estimate_local_sky(image, inds)
+    estimate_local_sky(image, inds; badmask = nothing)
 
-Use finite edge pixels of a cutout as a simple local sky estimate.
+Use finite edge pixels of a cutout as a simple local sky estimate (those `badmask` marks left out).
 """
-function estimate_local_sky(image, inds)
+function estimate_local_sky(image, inds; badmask = nothing)
     yr, xr = inds
     vals = Float64[]
     for i in yr, j in xr
         if i == first(yr) || i == last(yr) || j == first(xr) || j == last(xr)
             v = image[i, j]
-            isfinite(v) && push!(vals, float(v))
+            isfinite(v) && (badmask === nothing || !badmask[i, j]) && push!(vals, float(v))
         end
     end
     return isempty(vals) ? zero(float(eltype(image))) : median(vals)
 end
 
 """
-    estimate_initial_star_params(star, image) -> EmpiricalStar
+    estimate_initial_star_params(star, image; rad = nothing, local_bkg = true, badmask = nothing) -> EmpiricalStar
 
-Estimate a star's background from the cutout edge and its flux from a
+Estimate a star's background from the cutout edge (or 0 with `local_bkg = false`) and its flux from a
 winsorized (98th-percentile-capped) aperture sum of background-subtracted
-pixels. Returns a new `EmpiricalStar` with updated `bkg` and `flux`.
+pixels: within the circle of radius `rad` about the star (exact pixel overlap),
+or the whole cutout without one. Pixels `badmask` marks are left out of both, as the builder leaves them out of the
+stack. Returns a new `EmpiricalStar` with updated `bkg` and `flux`.
 """
-function estimate_initial_star_params(star::EmpiricalStar{T}, image) where {T}
-    bkg = estimate_local_sky(image, star.inds)
-    vals = T[]
-    for idx in star.pixels
-        v = image[idx]
-        isfinite(v) && push!(vals, max(zero(T), T(v - bkg)))
+function estimate_initial_star_params(star::EmpiricalStar{T}, image; rad = nothing, local_bkg::Bool = true, badmask = nothing) where {T}
+    ok(i) = badmask === nothing || !badmask[i]
+    bkg = local_bkg ? estimate_local_sky(image, star.inds; badmask) : zero(T)
+    # The pixels as they are, negative ones included: clipping them at zero would add the noise's positive half over
+    # the whole aperture (for a faint star in a 31 x 31 px cutout, several times its flux).  The circle of the builder's
+    # fit_rad keeps that noise to the star's core.
+    vals = T[]; ws = T[]
+    if rad === nothing
+        for idx in star.pixels
+            v = image[idx]
+            isfinite(v) && ok(idx) && (push!(vals, T(v - bkg)); push!(ws, one(T)))
+        end
+    else
+        ap = CircularAperture(star.y, star.x, rad)
+        yr, xr = clipped_axes(ap, image)
+        yr, xr = intersect(yr, star.inds[1]), intersect(xr, star.inds[2])     # within the star's cutout only
+        for j in xr, i in yr
+            w = T(aperture_weight(ap, i, j, ExactOverlap()))
+            v = image[i, j]
+            w > 0 && isfinite(v) && ok(CartesianIndex(i, j)) && (push!(vals, T(v - bkg)); push!(ws, w))
+        end
     end
     # Winsorize the brightest pixels so hot defects do not set the aperture flux.
-    sort!(vals)
-    cap = isempty(vals) ? zero(T) : vals[clamp(ceil(Int, 0.98 * length(vals)), 1, length(vals))]
-    flux = sum(v -> min(v, cap), vals; init = zero(T))
-    # Fall back to a peak estimate if the aperture sum is unusable.
+    srt = sort(vals)
+    cap = isempty(srt) ? zero(T) : srt[clamp(ceil(Int, 0.98 * length(srt)), 1, length(srt))]
+    flux = sum((w * min(v, cap) for (v, w) in zip(vals, ws)); init = zero(T))
+    # Fall back to a peak estimate if the aperture sum is unusable (with negative pixels kept, it can be <= 0); the peak of
+    # the cutout's finite pixels, and without any, a flux of eps, which leaves the star out of the stack.
     if !(isfinite(flux) && flux > eps(T))
-        flux = max(eps(T), T(maximum(image[star.inds...] .- bkg)))
+        pk = maximum((T(image[i] - bkg) for i in CartesianIndices(star.inds) if isfinite(image[i]) && ok(i)); init = T(-Inf))
+        flux = max(eps(T), pk)
     end
     return ConstructionBase.setproperties(star, (bkg = T(bkg), flux = T(flux)))
 end
@@ -176,15 +195,15 @@ function _normalize_cutout_inds(inds)
 end
 
 """
-    extract_stars(image, y, x, psf_rad; drop_edge=false) -> Vector{EmpiricalStar}
+    extract_stars(image, y, x, psf_rad; drop_edge=false, rad=nothing, local_bkg=true, badmask=nothing) -> Vector{EmpiricalStar}
 
 Build per-star cutouts from an image and initial detector-pixel coordinates
 `y` and `x` (row and column, respectively).  The cutout bounding box extends
 ±`psf_rad` around each star center; all pixels within that box are stored for
 ePSF construction. Each cutout gets initial centroid, flux, and background
-estimates.
+estimates, the flux within radius `rad` ([`estimate_initial_star_params`](@ref), the pixels `badmask` marks left out).
 """
-function extract_stars(image, y, x, psf_rad; drop_edge::Bool)
+function extract_stars(image, y, x, psf_rad; drop_edge::Bool, rad = nothing, local_bkg::Bool = true, badmask = nothing)
     ys = collect(y)
     xs = collect(x)
     length(xs) == length(ys) || throw(ArgumentError("`x` and `y` must have the same length"))
@@ -208,7 +227,7 @@ function extract_stars(image, y, x, psf_rad; drop_edge::Bool)
         pix = vec(collect(CartesianIndices((ylo:yhi, xlo:xhi))))
         isempty(pix) && throw(ArgumentError("`psf_rad` leaves no usable pixels for star $k"))
         star = EmpiricalStar((ylo:yhi, xlo:xhi), pix, xk, yk, one(T), zero(T), true, false, T(Inf))
-        star = estimate_initial_star_params(star, image)
+        star = estimate_initial_star_params(star, image; rad, local_bkg, badmask)
         push!(stars, star)
     end
     isempty(stars) && throw(ArgumentError("no usable stars remain after cutout extraction"))
@@ -216,13 +235,13 @@ function extract_stars(image, y, x, psf_rad; drop_edge::Bool)
 end
 
 """
-    extract_stars(image, inds; x=nothing, y=nothing) -> Vector{EmpiricalStar}
+    extract_stars(image, inds; x=nothing, y=nothing, rad=nothing, local_bkg=true, badmask=nothing) -> Vector{EmpiricalStar}
 
 Build per-star cutouts from explicit pixel ranges. `inds` may be one cutout
 `(yrange, xrange)` or an iterable of such cutouts. If `x` and `y` are omitted,
 each initial center is the midpoint of its cutout.
 """
-function extract_stars(image, inds; x = nothing, y = nothing)
+function extract_stars(image, inds; x = nothing, y = nothing, rad = nothing, local_bkg::Bool = true, badmask = nothing)
     cutouts = _normalize_cutout_inds(inds)
     n = length(cutouts)
     if !isnothing(x) || !isnothing(y)
@@ -245,7 +264,7 @@ function extract_stars(image, inds; x = nothing, y = nothing)
         yk = isnothing(y) ? T((first(yr) + last(yr)) / 2) : T(y[k])
         pix = vec(collect(CartesianIndices((yr, xr))))
         star = EmpiricalStar((yr, xr), pix, xk, yk, one(T), zero(T), true, false, T(Inf))
-        star = estimate_initial_star_params(star, image)
+        star = estimate_initial_star_params(star, image; rad, local_bkg, badmask)
         push!(stars, star)
     end
     isempty(stars) && throw(ArgumentError("`inds` must contain at least one cutout"))
@@ -514,9 +533,11 @@ with NaN markers for unfilled cells.
 function robust_combine_grid_cells(cells, state::BuilderState{T}) where {T}
     ny, nx = state.shape
     data = fill(T(NaN), ny, nx)
-    for gx in 1:nx, gy in 1:ny
-        vals = cells[gy + (gx - 1) * ny]
-        isempty(vals) || (data[gy, gx] = _robust_location(vals, state.sigma_clip))
+    Threads.@threads for gx in 1:nx                         # independent cells
+        for gy in 1:ny
+            vals = cells[gy + (gx - 1) * ny]
+            isempty(vals) || (data[gy, gx] = _robust_location(vals, state.sigma_clip))
+        end
     end
     return data
 end
@@ -549,7 +570,8 @@ end
 Return a bicubic-shifted copy of an empirical ePSF grid whose positive
 mass-weighted centroid is aligned with `origin`. Very small shifts are skipped,
 and shifts larger than two detector pixels in oversampled coordinates are
-ignored as likely failed stacks.
+ignored as likely failed stacks. The grid is extended beyond its edges by repeating its edge samples, so the rows and
+columns the shift moves away from are not emptied (a PSF's wings need not reach zero at the grid's edge).
 """
 function recenter_grid_to_origin!(data, origin, oversampling)
     T = eltype(data)
@@ -574,22 +596,26 @@ function recenter_grid_to_origin!(data, origin, oversampling)
     if abs(dx) > T(2 * oversampling[1]) || abs(dy) > T(2 * oversampling[2])
         return data
     end
+    # the grid extended by the shift plus the bicubic stencil's reach, each sample beyond an edge its nearest edge sample
+    p = ceil(Int, max(abs(dx), abs(dy))) + 2; n1, n2 = size(data)
+    padded = [data[clamp(i, 1, n1), clamp(j, 1, n2)] for i in (1 - p):(n1 + p), j in (1 - p):(n2 + p)]
     out = similar(data)
     for j in axes(data, 2), i in axes(data, 1)
-        out[i, j], _, _ = bicubic_interpolate(data, T(i) + dy, T(j) + dx; fill_value = zero(T))
+        out[i, j], _, _ = bicubic_interpolate(padded, T(i + p) + dy, T(j + p) + dx; fill_value = zero(T))
     end
     return out
 end
 
 """
-    normalize_grid_to_oversampling_area!(data, oversampling; clip_negative::Bool)
+    normalize_grid_to_oversampling_area!(data, oversampling; clip_negative::Bool, origin = nothing)
 
-Normalize an empirical ePSF grid in place so its sum equals
-`oversampling[1] * oversampling[2]`, matching the `ImagePSF` convention for a
-unit-flux star. When `clip_negative` is true, negative cells are set to zero
-before normalization.
+Normalize an empirical ePSF grid in place so that each sub-pixel phase bank (the samples whose offsets from `origin`,
+by default the grid's center, agree modulo the oversampling) sums to one, and so the whole grid to
+`oversampling[1] * oversampling[2]`, the `ImagePSF` convention for a unit-flux star. Every phase bank of an ePSF has
+the same sum: a star at any sub-pixel position puts its whole flux on the pixels (the pixel response's transform
+vanishes at every nonzero integer frequency). When `clip_negative` is true, negative cells are set to zero first.
 """
-function normalize_grid_to_oversampling_area!(data, oversampling; clip_negative::Bool)
+function normalize_grid_to_oversampling_area!(data, oversampling; clip_negative::Bool, origin = nothing)
     T = eltype(data)
     if clip_negative
         for idx in eachindex(data)
@@ -600,7 +626,13 @@ function normalize_grid_to_oversampling_area!(data, oversampling; clip_negative:
     if !(isfinite(s) && s > eps(T))
         throw(ArgumentError("empirical PSF stack has non-positive finite sum"))
     end
-    data .*= T(oversampling[1] * oversampling[2]) / s
+    sx, sy = oversampling
+    oy, ox = origin === nothing ? ((size(data, 1) + 1) / 2, (size(data, 2) + 1) / 2) : (origin.y, origin.x)
+    bank(i, j) = (mod(i - round(Int, oy), sy) + 1, mod(j - round(Int, ox), sx) + 1)
+    sums = zeros(T, sy, sx)
+    for j in axes(data, 2), i in axes(data, 1); sums[bank(i, j)...] += data[i, j]; end
+    all(b -> isfinite(b) && b > eps(T), sums) || throw(ArgumentError("empirical PSF stack has a sub-pixel phase bank with a non-positive sum"))
+    for j in axes(data, 2), i in axes(data, 1); data[i, j] /= sums[bank(i, j)...]; end
     return data
 end
 
@@ -608,8 +640,7 @@ end
     stack_epsf_grid(image, stars, state; badmask=nothing)
 
 Run the full ePSF stacking pipeline: project star pixels → robustly combine →
-fill holes → optionally smooth → optionally recenter → normalize to the
-oversampling area convention.
+fill holes → optionally smooth → optionally recenter → normalize each sub-pixel phase bank to one.
 """
 function stack_epsf_grid(image, stars, state::BuilderState; badmask = nothing)
     cells = project_star_pixels_to_grid(image, stars, state, badmask)
@@ -621,7 +652,7 @@ function stack_epsf_grid(image, stars, state::BuilderState; badmask = nothing)
         throw(ArgumentError("`smooth` must be true, false, `:quartic`, or `nothing`"))
     end
     state.recenter && (data = recenter_grid_to_origin!(data, state.origin, state.oversampling))
-    normalize_grid_to_oversampling_area!(data, state.oversampling; clip_negative = state.clip_negative)
+    normalize_grid_to_oversampling_area!(data, state.oversampling; clip_negative = state.clip_negative, state.origin)
     return data
 end
 
@@ -731,7 +762,7 @@ function fit_all_stars(
         star_max_iter::Integer = 100, fit_bkg::Bool = false, show_trace::Bool = false,
         fit_rad = nothing, kwargs...
     )
-    for k in eachindex(stars)
+    Threads.@threads for k in eachindex(stars)          # independent fits, each to its own slot
         stars[k].used || continue
         stars[k] = fit_star_against_epsf(
             stars[k], psf, image;
@@ -787,17 +818,19 @@ end
 """
     build_epsf(image, stars; kwargs...) -> (psf, result)
 
-Build a single empirical ePSF from per-star cutouts using the Anderson & King
-(2000) iterative residual-stacking method ([Anderson2000](@cite)).
+Build a single empirical ePSF from per-star cutouts, after the iterative method of Anderson & King (2000)
+([Anderson2000](@cite)), stacking the normalized samples themselves rather than their residuals.
 
 The algorithm:
-1. Projects normalized star pixels onto an oversampled grid.
+1. Projects normalized star pixels onto an oversampled grid (each pixel's nearest cell).
 2. Robustly combines samples (sigma-clipped median), fills holes, optionally
-   smooths and recenters, then normalizes.
+   smooths and recenters, then normalizes each sub-pixel phase bank to one.
 3. Fits each star's centroid and flux against the current ePSF using LM/IRLS.
 4. Removes the median centroid drift to break the PSF/centroid degeneracy.
 5. Restacks the ePSF grid from the updated star parameters.
 6. Repeats 3–5 until centroid shifts fall below `centroid_tol`.
+7. Fits every star once more against the returned ePSF, so that the result's positions and fluxes are the ones it
+   gives.
 """
 function build_epsf(
         image::AbstractMatrix,
@@ -874,6 +907,9 @@ function build_epsf(
         end
         max_shift ≤ T(centroid_tol) && break
     end
+    # The loop's star parameters were fitted against the previous stack, before restacking and recentering (and moved
+    # by the anchoring): one fit against the returned ePSF makes the result's positions and fluxes the ones it gives.
+    stars = fit_all_stars(stars, psf, image; badmask, reweight, star_max_iter, fit_bkg, show_trace, fit_rad, kwargs...)
     return psf, build_result(stars, psf, iterations)
 end
 
@@ -882,33 +918,57 @@ end
 # ==============================================================================
 
 """
-    fit_psf(ImagePSF, image, y, x; psf_rad, fit_rad=psf_rad, kwargs...) -> (psf, result)
+    fit_psf(ImagePSF, image, y, x; psf_rad, fit_rad=psf_rad, local_bkg=true, kwargs...) -> (psf, result)
 
 Build a single empirical ePSF from stars in `image`, starting from initial
-detector-pixel coordinates `y` and `x`.
+detector-pixel coordinates `y` and `x`. `kwargs` are passed to the ePSF builder
+`build_epsf`.
 
 `psf_rad` controls the cutout extent (±`psf_rad` around each star center);
 all pixels in the cutout are used for ePSF construction.  `fit_rad` controls
 the circular aperture (pixel-wholly-inside test) used when fitting each star's
 centroid and flux against the current ePSF; defaults to `psf_rad`.
+
+Each cell of the oversampled grid is a sigma-clipped median of the stars'
+flux-normalized samples, so every star has one vote whatever its S/N (as in
+[Anderson2000](@cite)): bright stars cannot dominate, and stars whose profiles
+depend on their brightness (brighter-fatter, non-linearity) weigh no more than
+the rest.  Without S/N weighting, faint stars add noise without adding much information;
+give only stars well above the noise (on simulated images, S/N above about 100
+gave an ePSF within a few percent of the truth, and stars down to S/N 10
+doubled its error).
+
+Each star's background is the median of its cutout's edge pixels (at `psf_rad`), held fixed while its position and
+flux are fitted.  That edge holds the star's own wings and, in a crowded field, unresolved stars, so the estimate is
+too high and the ePSF's wings come out too low (on a crowded Roman image they vanished beyond about 3.5 px, and their
+light went into the core).  For an image whose background has already been subtracted, `local_bkg = false` sets each
+star's background to 0.  `fit_bkg = true` fits each star's background in its cutout instead, which absorbs part of the
+PSF's wings (on simulated images the ePSF then held 75% of the light).
 """
 function fit_psf(
         ::Type{ImagePSF}, image::AbstractMatrix, y, x;
         psf_rad::Real,
         fit_rad::Real = psf_rad,
         drop_edge::Bool = true,
+        local_bkg::Bool = true,
+        badmask = nothing,
         kwargs...
     )
-    stars = extract_stars(image, y, x, psf_rad; drop_edge)
-    return build_epsf(image, stars; psf_radius = psf_rad, fit_rad, kwargs...)
+    # the mask applies from the start: a masked pixel in the aperture would otherwise set the initial flux
+    badmask === nothing || size(badmask) == size(image) || throw(ArgumentError("`badmask` must have the same size as `image`"))
+    stars = extract_stars(image, y, x, psf_rad; drop_edge, rad = fit_rad, local_bkg, badmask)
+    return build_epsf(image, stars; psf_radius = psf_rad, fit_rad, badmask, kwargs...)
 end
 
 function fit_psf(
         ::Type{ImagePSF}, image::AbstractMatrix, inds;
         x = nothing, y = nothing, psf_rad::Real,
         fit_rad::Real = psf_rad,
+        local_bkg::Bool = true,
+        badmask = nothing,
         kwargs...
     )
-    stars = extract_stars(image, inds; x, y)
-    return build_epsf(image, stars; psf_radius = psf_rad, fit_rad, kwargs...)
+    badmask === nothing || size(badmask) == size(image) || throw(ArgumentError("`badmask` must have the same size as `image`"))
+    stars = extract_stars(image, inds; x, y, rad = fit_rad, local_bkg, badmask)
+    return build_epsf(image, stars; psf_radius = psf_rad, fit_rad, badmask, kwargs...)
 end
