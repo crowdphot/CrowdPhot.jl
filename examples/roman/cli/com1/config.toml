@@ -2,6 +2,7 @@
 #   crowdphot check config.toml               # read the whole configuration, report every problem
 #   crowdphot query config.toml               # query Gaia DR3 over the images' footprints
 #   crowdphot photometry image config.toml    # run each image individually
+#   crowdphot register config.toml            # align all the images on each other and on Gaia DR3
 
 run_dir = "run"                 # every output goes under run/
 backend = ["gpu", "cpu"]        # run on a GPU when the machine has one, else the CPU
@@ -52,6 +53,7 @@ model_error = 0.055             # the PSF model's error, as a fraction of the si
 products = ["residual", "model"]   # per-image arrays beside the catalog, for 01_photometry_image_residuals.py
 
 [photometry.image.psf.refine]   # refine each image's ePSF during its fit
+band_prior = true              # keep the refinement from absorbing shifts that depend on a star's pixel phase
 reserve_frac = 0.15             # hold out 15% of the PSF stars to check the refined ePSF on
 snr_min = 20.0                  # the PSF stars: S/N at least this...
 snr_max = inf                   # ...and at most this (a finite value leaves out the brightest, if they fit worse)
