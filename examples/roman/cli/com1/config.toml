@@ -16,6 +16,8 @@ loader = "roman"
 [images.roman]
 # Use the CRDS context current on this date for ePSFs, pixel area maps
 crds_context = "2026-11-30"
+# Uniform weights give better bright-star astrometry (see README.md)
+ramp_weights = "uniform"
 
 [astrometry]
 # The brightest magnitude used in the astrometric fits, by band. Brighter stars are partly saturated in these exposures
