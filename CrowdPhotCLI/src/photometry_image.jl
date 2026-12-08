@@ -442,6 +442,17 @@ end
 
 _mags(f, zeropoint) = [x > 0 ? zeropoint - 2.5 * log10(x) : NaN for x in f]
 
+# Each source's factor calibrating the refined PSF `psf` anew at its position: the nodes' factors `after` interpolated
+# there as the PSF blends its nodes, the position through `m`, the frame-to-image map, from the catalog's `u` and `v`.
+source_factors(psf, after, cat, m) = [((y, x) = m(u, v); CrowdPhot.PSF.interpolate_nodes(psf, after, y, x)) for (u, v) in zip(cat.u, cat.v)]
+
+# The warning for an image whose refined PSF lost its calibration within `radius` (arcsec): a node's factor more than
+# 0.1% from 1 (the refinement's window reached past the circle); `nothing` otherwise.
+calibration_warning(name, radius, after) = maximum(x -> abs(x - 1), after) <= 1e-3 ? nothing :
+    "image $name: the catalog's fluxes are only approximately calibrated: PSF refinement moved light across the $(radius)\" radius of the " *
+    "encircled-energy calibration (node factors $(round(minimum(after); digits = 4)) to $(round(maximum(after); digits = 4))); each source's flux " *
+    "was corrected by the factor at its position. For an exact calibration, keep the refinement window inside that radius"
+
 # The astrometric fit's statistics, as the record holds them (its per-match table and warnings are left out: the
 # warnings are the record's own).
 function astrometry_record(rep)
@@ -455,8 +466,10 @@ end
 
 
 # The catalog's columns (docs: "catalog.parquet"): positions in the file's pixels (`origin`) and on the sky through
-# `to_sky`, fluxes and magnitudes, and the fitter's statistics but those one image cannot have.
-function image_catalog(cat, m, to_sky, band, origin, zeropoint)
+# `to_sky`, fluxes (`flux`, `flux_err`: the fit's, or corrected, each divided by its factor in `fcorr`) and magnitudes, and
+# the fitter's statistics but those one image cannot have (the flux-normalized `qfit` ones multiplied by `fcorr`).
+function image_catalog(cat, m, to_sky, band, origin, zeropoint; flux = getproperty(cat, Symbol(:flux_, band)), flux_err = getproperty(cat, Symbol(:flux_err_, band)),
+                       fcorr = nothing)
     p = image_positions(cat, m; origin)
     # the sky through `to_sky` at each source's pixel, and the frame covariance carried through the whole map from the
     # fit's frame to the sky
@@ -465,14 +478,18 @@ function image_catalog(cat, m, to_sky, band, origin, zeropoint)
     cols = Pair{String, AbstractVector}["source_id" => collect(cat.source_id)]
     append!(cols, ["x" => p.x, "y" => p.y, "x_err" => p.x_err, "y_err" => p.y_err, "xy_cov" => p.xy_cov])
     append!(cols, ["ra", "dec", "ra_err", "dec_err", "radec_cov"] .=> [getindex.(sky, i) for i in 1:5])
-    f, e = getproperty(cat, Symbol(:flux_, band)), getproperty(cat, Symbol(:flux_err_, band))
+    f, e = flux, flux_err
     append!(cols, ["flux_$band" => f, "flux_err_$band" => e, "mag_$band" => _mags(f, zeropoint),
                    "mag_err_$band" => [x > 0 ? 2.5 / log(10) * s / x : NaN for (x, s) in zip(f, e)]])
     # the frame's positions are replaced above; the scatter between images, or between bands, is always NaN with one
     skip = Set(Symbol.(("u", "v", "u_err", "v_err", "uv_cov", "ra", "dec", "ra_err", "dec_err", "radec_cov", "nimg", "shift_chi2", "source_id",
                         "flux_$band", "flux_err_$band", "flux_chi2_$band")))
     for c in propertynames(cat)
-        c in skip || push!(cols, string(c) => collect(getproperty(cat, c)))
+        c in skip && continue
+        v = collect(getproperty(cat, c))
+        # qfit and qfit_expected are per unit of the source's flux: they follow its correction (qfit_z, a ratio, does not)
+        fcorr === nothing || !(c in (Symbol(:qfit_, band), Symbol(:qfit_expected_, band))) || (v = v .* fcorr)
+        push!(cols, string(c) => v)
     end
     return cols
 end
@@ -596,14 +613,27 @@ function image_stage_run(ctx, u, dir)
     R = CrowdPhot.Joint.fit_joint_multipass([ji], frame; backend = dev.backend, T = precision_type(ctx), options = o, show_trace = true,
                                             products = Tuple(Symbol.(s.products)), columns = Tuple(Symbol.(s.columns)))
     origin = img.pixel_origin
+    # refinement keeps its window's sums, not the calibration circle's: each source's flux is divided by the factor that
+    # calibrates the refined PSF anew at its position, 1 while the window stays inside the circle
+    refined = o.psf_refine !== nothing
+    final = refined ? only(R.psfs) : psf
+    # refinement makes a constant start (an ImagePSF) a grid of one node at (0, 0): it is the same everywhere, as the start
+    # (calibrated, and written, at the image's center, not at that node)
+    psf isa CrowdPhot.PSF.ImagePSF && final isa CrowdPhot.PSF.GriddedPSFModel && length(final.psfs) == 1 && (final = only(final.psfs))
+    after = refined && pc !== nothing ? CrowdPhot.calibrate_psf(final, img; loader = Symbol(loader)).calibration.node_scale : nothing
+    fcorr = after === nothing ? ones(length(R.catalog)) : source_factors(final, after, R.catalog, only(R.maps))
+    frange = isempty(fcorr) ? [1.0, 1.0] : collect(extrema(fcorr))
+    msg = after === nothing ? nothing : calibration_warning(im.name, pc.radius, after)
+    msg === nothing || @warn msg
+    b = img.band
+    flux, flux_err = getproperty(R.catalog, Symbol(:flux_, b)) ./ fcorr, getproperty(R.catalog, Symbol(:flux_err_, b)) ./ fcorr
     # the astrometric correction, from the catalog's stars in the image's pixels; the catalog's sky positions take it
     a = s.astrometry
     to_sky, sky_map, arec = img.to_sky, "wcs", nothing
     if a !== nothing
         t_astrometry = @elapsed begin
-            b = img.band; f, e = getproperty(R.catalog, Symbol(:flux_, b)), getproperty(R.catalog, Symbol(:flux_err_, b))
             stars = merge(image_positions(R.catalog, only(R.maps); origin),
-                          NamedTuple{(Symbol(:flux_, b), Symbol(:flux_err_, b), Symbol(:mag_, b))}((f, e, _mags(f, img.zeropoint))))
+                          NamedTuple{(Symbol(:flux_, b), Symbol(:flux_err_, b), Symbol(:mag_, b))}((flux, flux_err, _mags(flux, img.zeropoint))))
             gaia = reference_catalog(a, img)
             A = fit_image_astrometry(stars, gaia, img; a.options, a.reference, pixel_origin = origin, observer_fallback = roman ? :l2 : :earth)
         end
@@ -617,7 +647,7 @@ function image_stage_run(ctx, u, dir)
         end
     end
     t_write = time()
-    write_catalog(joinpath(dir, "catalog.parquet"), image_catalog(R.catalog, only(R.maps), to_sky, img.band, origin, img.zeropoint);
+    write_catalog(joinpath(dir, "catalog.parquet"), image_catalog(R.catalog, only(R.maps), to_sky, img.band, origin, img.zeropoint; flux, flux_err, fcorr);
                   units = Dict("x" => "pix", "y" => "pix", "x_err" => "pix", "y_err" => "pix", "xy_cov" => "pix2", "ra" => "deg", "dec" => "deg",
                                "ra_err" => "deg", "dec_err" => "deg", "radec_cov" => "deg2", "flux_$(img.band)" => img.flux_unit,
                                "flux_err_$(img.band)" => img.flux_unit, "mag_$(img.band)" => "mag", "mag_err_$(img.band)" => "mag"),
@@ -628,12 +658,12 @@ function image_stage_run(ctx, u, dir)
                               (haskey(refs, "abvegaoffset") ? ("zeropoint_source" => "the AB-Vega offset of $(basename(refs["abvegaoffset"])), CRDS context $context",) : ())...,
                               (something(get(img, :zeropoint_source, nothing), "") == "" ? () : ("zeropoint_source" => img.zeropoint_source,))...,
                               (pc === nothing ? () : ("psf_calibration" => "each PSF node scaled to $(pc.encircled_energy) within $(pc.radius)\" of its center on the sky, the encircled energy there of $(pc.table)" *
-                                                                         (haskey(img, :reference_set) ? " (reference set $(img.reference_set))" : ""),))...,
+                                                                         (haskey(img, :reference_set) ? " (reference set $(img.reference_set))" : "") *
+                                                                         (after === nothing ? "" : "; refined in the fit, each source's flux divided by the factor calibrating the refined PSF anew at its position ($(round(frange[1]; digits = 5)) to $(round(frange[2]; digits = 5)))"),))...,
                               (calibrate ? () : ("psf_calibration" => "none ([images.$loader].total_fluxes = false): the fluxes are in the PSF's own normalization",))...,
                               (haskey(img, :pixel_area_map) ? ("pixel_area_map" => img.pixel_area_map,) : ())...,
                               (offset == (0, 0) ? () : ("detector_offset" => join(offset, " "),))...))
     write_catalog(joinpath(dir, "history.parquet"), history_columns(R.history))
-    refined = o.psf_refine !== nothing
     refined && write_refine_files(dir, R)
     # each product on the image's own pixels, in its file's format with its file's WCS (an L2 file's layout for Roman, a
     # FITS image's WCS keywords for a FITS image), in the catalog's flux unit per pixel: the fit's products are in the
@@ -650,9 +680,6 @@ function image_stage_run(ctx, u, dir)
         end
     end
     card(k) = string(something(get(img.meta, k, nothing), ""))
-    final = refined ? only(R.psfs) : psf
-    # refinement makes a constant start (an ImagePSF) a grid of one node at (0, 0): written, as the start, at the center
-    psf isa CrowdPhot.PSF.ImagePSF && final isa CrowdPhot.PSF.GriddedPSFModel && length(final.psfs) == 1 && (final = only(final.psfs))
     # psf.fits in the normalization the fit started from: the calibration undone, node by node, so that any later fit
     # calibrates it as it would its own start; and on the full frame's pixels, as PSF files are
     written = shift_nodes(pc === nothing ? final : CrowdPhot.PSF.scale_nodes(final, inv.(pc.node_scale)), offset)
@@ -683,9 +710,9 @@ function image_stage_run(ctx, u, dir)
         (boot === nothing ? () : ("bootstrap" => boot,))...,
         (pc === nothing ? () : ("psf_calibration" => Dict{String, Any}(
             "radius" => pc.radius, "encircled_energy" => pc.encircled_energy, "table" => pc.table, "node_scale" => pc.node_scale,
-            # the factor that would calibrate the refined PSF anew, each node: 1 where the refinement kept the calibration
-            # (it keeps its window's sum, not exactly the circle's)
-            (refined ? ("node_scale_after_refinement" => CrowdPhot.calibrate_psf(final, img; loader = Symbol(loader)).calibration.node_scale,) : ())...),))...,
+            # the factor that calibrates the refined PSF anew, each node (1 where the refinement kept the calibration: it keeps
+            # its window's sum, not the circle's), and the range of the sources' corrections, which it sets
+            (after === nothing ? () : ("node_scale_after_refinement" => after, "flux_correction" => frange))...),))...,
         (crds === nothing ? () : ("crds" => crds,))...,
         "fit" => Dict{String, Any}("converged" => R.converged, "sources" => length(R.catalog), "passes" => length(R.history),
                                    "seconds_setup" => R.t_setup, "seconds_final" => R.t_final),

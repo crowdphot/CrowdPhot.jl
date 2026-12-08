@@ -2,7 +2,8 @@
 
 !!! warning "Partly implemented"
     Part of the command-line contract, being built to. Not built yet: the `catalog`, `mean` and `image` references
-    (planned).
+    (planned); on multi-detector instruments, group per-detector for common part, shared distortion model
+    (test data set: 1054's p1_wfi02_box2_all.txt)
 
 ```
 crowdphot register <config.toml>
@@ -15,8 +16,8 @@ polynomial correction to the image's pixel coordinates, applied before the file'
 on its own, so two images line up only as well as their reference stars allow. `register` instead uses every star the
 images share to line them up with each other, and uses the reference to place the whole set on the sky.
 
-The stage's unit is the whole image set, so it takes no unit flag. It runs in one process on the CPU, with Julia's
-threads, in `Float64`; `backend` and `precision` do not apply (set in `[register]`, they warn).
+It runs once over all the images, in one process on the CPU, so it takes none of the `--image`, `--job`, `--cell`, or
+`--task` flags. It uses Julia's threads and computes in `Float64`; `backend` and `precision` do not apply (set in `[register]`, they warn).
 
 The later stages use this stage's maps when it has run, and otherwise each image's `astrometry.toml` from
 `photometry image`. With a reference configured, an image with neither is an error. With no reference, they use each
@@ -60,9 +61,11 @@ held and its stars are never clipped ([details](@ref register_few)).
 ### [Stars' motions](@id cli_register_motions)
 
 With `fit_proper_motions` (run-wide, `true` by default, [Configuration](@ref cli)) and images in two or more
-[epochs](@ref cli_register_epochs), `register` fits each star's motion along with its position. A detection's position
-in an image is then the star's position plus its motion multiplied by the time from the reference's epoch to the image's
-epoch. This keeps the stars' motions between the epochs from being absorbed into the later epochs'
+[epochs](@ref cli_register_epochs), `register` fits each star's motion along with its position. A star's position is
+at the solve's reference time, `reference_time`: the midpoint between the earliest and the latest image's middle times
+([Epochs](@ref cli_images_epoch)), an MJD in UTC. A detection's position in an image is then the star's position plus
+its motion multiplied by the time from `reference_time` to the image's middle time; the reference catalog's stars are
+moved to `reference_time` before they are matched. This keeps the stars' motions between the epochs from being absorbed into the later epochs'
 maps, and it gives every star a proper motion: `pmra`, `pmdec` and their errors in `stars.parquet`, the motion from the
 star's own data alone (`pmra_data`, `pmdec_data`), and the populations of motions the solve found
 (`populations.parquet`). The typical use case for this is when the target population has detectable proper motion
@@ -83,6 +86,15 @@ With `fit_proper_motions = false`, or with one epoch, each star has one position
 their Gaia proper motion to the reference's time; any other stellar motions are clipped or absorbed by the fitted floors, and a motion that unmatched
 stars share, a cluster's, remains as an offset between the epochs, which the epoch check shows. Exposures more than
 `epoch_gap` days apart then give a warning stating the span.
+
+**When to turn motions off.** Fit motions when the target's stars move measurably between the epochs, as a Galactic
+cluster's do. When they don't, as for a nearby galaxy whose stars are too faint for Gaia, set `fit_proper_motions =
+false`. The populations are fitted to every star whose own data measure its motion (detections in two or more epochs,
+or a Gaia match), so the target's brighter stars can form a population of their own near zero motion. But a star whose
+data say little gets the populations' motion, weighted by their shares. Where the foreground stars Gaia measures
+dominate those shares, many of the target's faint stars would be given foreground motions they don't have. With
+motions off, each star has one position, which is right for a target that doesn't move, and the Gaia stars are still
+moved by their own proper motions.
 
 [**Epochs.**](@id cli_register_epochs) The images are grouped into epochs by time: sorted by their middle times ([Epochs](@ref cli_images_epoch)), a new epoch starts wherever two
 consecutive exposures are more than `epoch_gap` days apart (30 by default; a year suits fields whose stars move a few
@@ -170,7 +182,7 @@ Every map is made here, so this stage must run.
 | `memberships.parquet` | with motions and `full_memberships`, every star's probability of belonging to each of its group's populations: `star`, `population`, `probability` |
 | `images.parquet` | per image: the fit's statistics and checks (below) |
 | `matches.parquet` | every detection in the solve (below) |
-| `record.toml` | as every stage's (the [rules](@ref cli)), plus the resolved `exclude` list (and the file it came from, if any), the orders chosen and their held-out losses, the reference's fitted scale and floor, the plane, the time the reference is propagated to, each epoch's time range and number of images, with motions each group's number of populations and the criterion of each number tried, and the number of solves |
+| `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), plus the resolved `exclude` list (and the file it came from, if any), the orders chosen and their held-out losses, the reference's fitted scale and floor, the plane, the time the reference is propagated to, each epoch's time range and number of images, with motions each group's number of populations and the criterion of each number tried, and the number of solves |
 
 **Photometric offsets.** `images.parquet` always reports each image's offset from its band (`dmag`), as a check on the
 images: a large one flags an image worth looking at. With
@@ -206,7 +218,7 @@ One row per image. Offsets are in image pixels, statistics in mpx, and each pair
 | `excluded` | | whether the image was in `exclude`: fitted after the solve, against the others; its `band_x`, `band_y`, `epoch_x`, `epoch_y` are `NaN` |
 | `epoch` | | the image's epoch, numbered from 1 in time order |
 | `epoch_x`, `epoch_y` | mpx | with `epoch_check`: the epoch-alone increment minus the all-epoch one, rms over the detector; `NaN` with one epoch |
-| `dmag`, `dmag_err` | mmag | the image's median magnitude offset from its stars' means, with the band's mean offset removed (positive is fainter); `NaN` for an image sharing no stars within its band |
+| `dmag`, `dmag_err` | mmag | the image's median magnitude offset from its stars' means over the solve's images, less the band's offset (the median over the solve's images); positive is fainter; `NaN` for an image sharing no stars within its band. An excluded image is measured against those means but enters neither |
 | `dmag_bf` | mmag | that offset over the band's brighter half minus its fainter half |
 | `dmag_rms`, `dmag_rms_bright`, `n_bright` | mmag, mmag, | robust scatter of the detections about `dmag`: all, and at S/N of 200 or more (`n_bright` of them) |
 
@@ -229,8 +241,9 @@ columns carry no band suffix.
 
 ### `stars.parquet`
 
-One row per star of the solve. Positions and motions are on the sky, at the reference's time (in the record), as seen
-from the solar system's barycenter.
+One row per star of the solve. Positions and motions are on the sky, as seen from the solar system's barycenter;
+the positions are at the solve's `reference_time` ([Stars' motions](@ref cli_register_motions)), which the file's
+metadata and the stage's record (`register.reference_time`) give as an MJD.
 
 | Column | Unit | Meaning |
 |:--|:--|:--|

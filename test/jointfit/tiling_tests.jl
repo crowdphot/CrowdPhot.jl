@@ -162,6 +162,9 @@ end
         @test_throws "needs a numeric options.fit.model_rad_max" plan_tiles(fps, f.frame)
         oc = JointLoopOptions(fit = JointFitOptions(model_rad_max = 30))
         @test plan_tiles(fps, f.frame; options = oc).overlap == plan_tiles(f.imgs, f.frame; options = oc).overlap
+        # or the images' PSFs, given beside the footprints
+        @test plan_tiles(fps, f.frame; psfs = [im.psf for im in f.imgs]).overlap == plan_tiles(f.imgs, f.frame).overlap
+        @test_throws "psfs must be one per image" plan_tiles(fps, f.frame; psfs = [f.imgs[1].psf])
         # given cores: one tile each in their order, padded on every side, past the frame's edges too
         ny, nx = f.frame.ny, f.frame.nx
         cores = [(1:(ny ÷ 2), 1:(nx ÷ 2)), ((ny ÷ 2 + 1):ny, 1:(nx ÷ 2)), ((ny ÷ 2 - 30):(ny ÷ 2 + 30), (3nx ÷ 4 - 30):(3nx ÷ 4 + 30))]
@@ -178,6 +181,12 @@ end
         @test p.tiles[1].core == pc.tiles[1].core && p.tiles[1].padded == (1:(ny ÷ 2 + 80), 1:(nx ÷ 2 + 80))
         @test_throws "cores 1 and 2 overlap" plan_tiles(f.imgs, f.frame; cores = [(1:150, 1:200), (150:300, 1:200)])
         @test_throws "non-empty list of non-empty" plan_tiles(f.imgs, f.frame; cores = [(1:0, 1:10)])
+        # cells are named "1", "2", ... unless named: unique, non-empty, one per cell
+        @test pc.cell_names == ["1", "2", "3"] && p.cell_names == ["1"]
+        @test plan_tiles(f.imgs, f.frame; cores, cell_names = ["a", "b", "c"], overlap = 80).cell_names == ["a", "b", "c"]
+        @test_throws "cell_names has 2 names for 3 cells" plan_tiles(f.imgs, f.frame; cores, cell_names = ["a", "b"], overlap = 80)
+        @test_throws "cell_names must be unique and non-empty" plan_tiles(f.imgs, f.frame; cores, cell_names = ["a", "a", "c"], overlap = 80)
+        @test_throws "cell_names must be unique and non-empty" plan_tiles(f.imgs, f.frame; cores, cell_names = ["a", "", "c"], overlap = 80)
         # a cell over max_memory is split into near-equal parts, the fewest whose tiles all fit: with a cap
         # between the cell's estimate and its best split in two's, in two
         cell = (61:(ny - 60), 61:(nx - 60))
@@ -190,6 +199,17 @@ end
         ps = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = cap, density = 0)
         @test length(ps.tiles) == 2 && all(t -> t.mem_est <= cap && t.cell == 1, ps.tiles)
         @test sort(vcat([vec([(r, c) for r in t.core[1], c in t.core[2]]) for t in ps.tiles]...)) == sort(vec([(r, c) for r in cell[1], c in cell[2]]))
+        # a budget per backend: every tile fits each, and carries its estimate on each (`:gpu` for any GPU, whose estimate
+        # differs: fewer bytes per pixel, plus the render's stamp buffer)
+        pb = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = [J.KA.CPU() => cap, :gpu => Inf], density = 0)
+        @test [t.core for t in pb.tiles] == [t.core for t in ps.tiles] && all(t -> length(t.mem_ests) == 2 && t.mem_ests[1] == t.mem_est, pb.tiles)
+        @test only(p1.tiles).mem_ests == [only(p1.tiles).mem_est]
+        gpu(cs) = maximum(t -> only(t.mem_ests), plan_tiles(f.imgs, f.frame; cores = cs, overlap = 80, max_memory = [:gpu => Inf]).tiles)
+        capg = (minimum(gpu, halves) + gpu([cell])) / 2
+        @test minimum(gpu, halves) < gpu([cell]) != only(p1.tiles).mem_est
+        pg = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = [J.KA.CPU() => Inf, :gpu => capg], density = 0)
+        @test length(pg.tiles) == 2 && all(t -> t.mem_ests[2] <= capg, pg.tiles)
+        @test_throws "max_memory must be positive" plan_tiles(f.imgs, f.frame; cores = [cell], max_memory = [:gpu => 0], density = 0)
         # a density adds the sources' H; a function of frame position is taken at the padded tile's center
         @test plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, density = 0.01).tiles[1].mem_est > only(p1.tiles).mem_est
         at = NTuple{2, Float64}[]
@@ -198,6 +218,14 @@ end
         # every tile's center is queried (a split search may query other points too)
         centers = [((first(t.padded[1]) + last(t.padded[1])) / 2, (first(t.padded[2]) + last(t.padded[2])) / 2) for t in pd.tiles]
         @test issubset(centers, at)
+        # a function of the padded tile's ranges (one with no method for two numbers) is given each tile's
+        boxes = Tuple{UnitRange{Int}, UnitRange{Int}}[]
+        pbox = plan_tiles(f.imgs, f.frame; cores = [(1:(ny ÷ 2), 1:nx), ((ny ÷ 2 + 1):ny, 1:nx)], overlap = 80,
+                          density = (r::UnitRange{Int}, c::UnitRange{Int}) -> (push!(boxes, (r, c)); first(r) < ny / 4 ? 0.0 : 0.01))
+        @test issubset([t.padded for t in pbox.tiles], boxes) && [t.mem_est for t in pbox.tiles] == [t.mem_est for t in pd.tiles]
+        # with (mean, density-weighted mean), the pairs come from the second: a concentrated density has more of them
+        est(d) = only(plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, density = (r::UnitRange{Int}, c::UnitRange{Int}) -> d).tiles).mem_est
+        @test est((0.01, 0.04)) > est((0.01, 0.01)) == est(0.01) > est((0.0, 0.0))
         npix(t) = 87 * sum(c -> length(c.rows) * length(c.cols), t.cutouts)
         @test pd.tiles[1].mem_est == npix(pd.tiles[1]) && pd.tiles[2].mem_est > npix(pd.tiles[2])
         @test_throws "max_memory needs density" plan_tiles(f.imgs, f.frame; cores = [cell], max_memory = cap)
@@ -538,8 +566,8 @@ end
     @testset "write, read back, refuse edits" begin
         root = mktempdir()
         cores = [(1:(ny ÷ 2), 1:nx), ((ny ÷ 2 + 1):ny, 1:nx), ((ny + 500):(ny + 520), 1:20)]
-        p = plan_tiles(fps, f.frame; cores, overlap = 80, options = o3, products = (:nu, :coadd), coadd_options = (; clip = 3, pixfrac = 0.8),
-                       product_eltype = Float64, exclude = ["img4" => "a test"])
+        p = plan_tiles(fps, f.frame; cores, cell_names = ["north", "south", "far"], overlap = 80, options = o3, products = (:nu, :coadd),
+                       coadd_options = (; clip = 3, pixfrac = 0.8), product_eltype = Float64, exclude = ["img4" => "a test"])
         # coadd_options in their canonical order and types, as the file reads them back; a value of the wrong type
         # is an error naming the option
         @test p.coadd_options === (; pixfrac = 0.8, clip = 3.0) && p.uncovered == [3]
@@ -555,13 +583,18 @@ end
         rp = read_plan(dir)
         @test rp.hash == h && (rp.N, rp.M, rp.tile_size, rp.overlap) == (p.N, p.M, p.tile_size, p.overlap)
         @test (rp.bands, rp.products, rp.coadd_options, rp.product_eltype, rp.frame) == (p.bands, p.products, p.coadd_options, p.product_eltype, p.frame)
-        @test (rp.images, rp.excluded, rp.cells, rp.uncovered) == (p.images, p.excluded, p.cells, p.uncovered) && J._toml(rp.options) == J._toml(p.options)
+        @test (rp.images, rp.excluded, rp.cells, rp.cell_names, rp.uncovered) == (p.images, p.excluded, p.cells, p.cell_names, p.uncovered) &&
+              J._toml(rp.options) == J._toml(p.options) && rp.info === nothing
+        # each cell a table: its name, core and whether it is uncovered; the pixel convention stated
+        ix = J.TOML.parsefile(joinpath(dir, "plan.toml"))
+        @test ix["cells"][3] == Dict("name" => "far", "core" => [[ny + 500, ny + 520], [1, 20]], "uncovered" => true) && ix["pixel_indices"] == "1-based"
         # the index's tiles are the plan's without cutouts, frames exact, with each one's shard and hash
         @test [Base.structdiff(t, NamedTuple{(:shard, :hash)}) for t in rp.tiles] == [Base.structdiff(t, NamedTuple{(:cutouts,)}) for t in p.tiles]
         @test [t.shard for t in rp.tiles] == collect(eachindex(p.tiles)) && allunique(t.hash for t in rp.tiles)
         # one job per cell, read from its shards alone: the tiles exactly as planned, and the images they use
         jobs = [read_job(dir, j) for j in eachindex(p.cells)]
         @test [jb.cells for jb in jobs] == [[1], [2], [3]] && all(jb -> jb.plan_hash == h, jobs) && isempty(jobs[3].tiles)
+        @test [jb.cell_names for jb in jobs] == [["north"], ["south"], ["far"]] && all(jb -> jb.info === nothing, jobs)
         @test sort(vcat([collect(keys(jb.tiles)) for jb in jobs]...)) == collect(eachindex(p.tiles))
         @test all(jb -> all(k -> Base.structdiff(jb.tiles[k], NamedTuple{(:hash,)}) == p.tiles[k] && jb.tiles[k].hash == rp.tiles[k].hash &&
                                  p.tiles[k].cell == only(jb.cells), keys(jb.tiles)), jobs)
@@ -598,6 +631,11 @@ end
                                  ("rehashed_plan", "max_iter = 3" => "max_iter = 4", "plan table differs from"))
             bad = copied(name); edit!(shard1(bad), pat); rehash!(shard1(bad))
             @test_throws msg read_job(bad, 1)
+        end
+        # another pixel convention, stated consistently, is refused by both readers
+        for (file, reader) in (("plan.toml", read_plan), ("jobs.toml", d -> read_job(d, 1)))
+            bad = copied("pixels_" * file); edit!(joinpath(bad, file), "pixel_indices = \"1-based\"" => "pixel_indices = \"0-based\""); rehash!(joinpath(bad, file))
+            @test_throws "states pixel indices \"0-based\"; this CrowdPhot reads \"1-based\"" reader(bad)
         end
         @test any(c -> c.image == 1, p.tiles[1].cutouts) && p.images[1].dims == p.images[2].dims && p.images[1].band == p.images[2].band
         bad = copied("other_version"); edit!(joinpath(bad, "plan.toml"), r"^version = 1$"m => "version = 2")
@@ -661,6 +699,10 @@ end
         gfps = [ImageFootprint(im, "img$e") for (e, im) in enumerate(g.imgs)]
         pa = plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80)
         pb = plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80, exclude = ["img2" => "a test"])
+        # the bands keep the list's order when the first image is excluded (img2, a B, is then the first kept); a band
+        # whose every image is excluded is dropped
+        @test pa.bands == [:A, :B] && plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80, exclude = ["img1" => "t"]).bands == [:A, :B]
+        @test plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80, exclude = ["img1" => "t", "img4" => "t"]).bands == [:B]
         @test !any(c -> c.name == "img2", pa.tiles[1].cutouts) && any(c -> c.name == "img2", pa.tiles[3].cutouts)
         root = mktempdir()
         da = joinpath(root, "with_img2"); db = joinpath(root, "without_img2")
@@ -676,5 +718,24 @@ end
         @test only(c.image for c in pa.tiles[1].cutouts if c.name == "img4") == 4
         dc = joinpath(root, "list_without_img2"); write_plan(dc, pc)
         @test read_plan(dc).tiles[1].hash == ra.tiles[1].hash
+        # an image's meta (its calibration) is in the hash of exactly the tiles using it; the plan's meta in every tile's
+        cal(v) = [Dict{String, Any}("flux_scale" => e == 2 ? v : 1.0) for e in eachindex(gfps)]
+        dm1 = joinpath(root, "meta1"); dm2 = joinpath(root, "meta2"); dm3 = joinpath(root, "meta3")
+        write_plan(dm1, pa; meta = Dict("precision" => "float32"), image_meta = cal(1.0))
+        write_plan(dm2, pa; meta = Dict("precision" => "float32"), image_meta = cal(1.1))
+        write_plan(dm3, pa; meta = Dict("precision" => "float64"), image_meta = cal(1.0))
+        r1, r2, r3 = read_plan(dm1), read_plan(dm2), read_plan(dm3)
+        @test r1.meta == Dict("precision" => "float32") && ra.meta === nothing && r1.images[2].meta == Dict("flux_scale" => 1.0) && ra.images == pa.images
+        @test r1.tiles[1].hash == r2.tiles[1].hash != ra.tiles[1].hash && r1.tiles[3].hash != r2.tiles[3].hash
+        @test all(k -> r3.tiles[k].hash != r1.tiles[k].hash, eachindex(r1.tiles))
+        jb = read_job(dm2, 1)
+        @test jb.meta == r2.meta && all(e -> jb.images[e].meta == cal(1.1)[e], keys(jb.images))
+        @test_throws "image_meta must be one table per image" write_plan(joinpath(root, "meta4"), pa; image_meta = cal(1.0)[1:2])
+        # info (how the plan names things) and the cells' names are in no tile's identity hash
+        pn = plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80, cell_names = ["renamed"])
+        di = joinpath(root, "info"); write_plan(di, pn; meta = Dict("precision" => "float32"), image_meta = cal(1.0), info = Dict("region" => "r1"))
+        ri = read_plan(di)
+        @test ri.info == Dict("region" => "r1") && read_job(di, 1).info == ri.info && ri.cell_names == ["renamed"]
+        @test [t.hash for t in ri.tiles] == [t.hash for t in r1.tiles] && ri.hash != r1.hash
     end
 end

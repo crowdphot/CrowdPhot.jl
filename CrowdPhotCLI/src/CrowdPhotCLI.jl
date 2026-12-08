@@ -8,14 +8,15 @@ module CrowdPhotCLI
 
 using CrowdPhot
 using CrowdPhot: write_catalog, read_catalog      # their methods: CrowdPhot's Parquet2 extension, loaded with Parquet2 and Tables below
-using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetectionOptions, PSFRefineOptions, image_positions, read_options, options_table, check_options, option_subtables
+using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetectionOptions, PSFRefineOptions, image_positions, read_options, options_table, check_options, option_subtables,
+    ImageFootprint, TanGrid, plan_tiles, write_plan, world_to_grid, grid_to_world
 using CrowdPhot.PSF: write_stpsf, shift_nodes
 using CrowdPhot.Astrometry: AstrometryOptions, GaiaDR3Reference, RegisterOptions, fit_image_astrometry, register_images, corrected_to_sky, write_astrometry, read_astrometry
 using CRDSClient: CRDSError, CRDSOfflineError, CRDSLookupError, get_references, flatten_header, resolve_context, default_mode
 using CrowdPhot.Sky: SkyArea, SkyCone, SkyPolygon, footprint_polygon, healpix_cover, query_gaia_dr3, gaia_pixel, gaia_source_range, gaia_source_ranges, tap_request, sky_errors
 import Dates
 import KernelAbstractions
-using LinearAlgebra: BLAS
+using LinearAlgebra: BLAS, cross, normalize
 using Logging: Logging, AbstractLogger, ConsoleLogger, current_logger, with_logger, @warn, @info, @error, @debug
 import Parquet2
 using PrecompileTools: @setup_workload, @compile_workload
@@ -51,6 +52,7 @@ include("stage.jl")
 include("query.jl")
 include("photometry_image.jl")
 include("register.jl")
+include("plan.jl")
 include("commands.jl")
 include("main.jl")
 

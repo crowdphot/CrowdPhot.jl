@@ -86,15 +86,16 @@ end
 _box_dims(o::JointLoopOptions) = (b = _background_settings(o.background).box; b isa Integer ? (b, b) : Tuple(b))
 
 """
-    plan_tiles(images, frame; cores = nothing, tile_size = $TILE_SIZE, max_memory = Inf, density = nothing,
+    plan_tiles(images, frame; cores = nothing, cell_names = nothing, tile_size = $TILE_SIZE, max_memory = Inf, density = nothing,
                overlap = :auto, options = JointLoopOptions(), products = (), coadd_options = (;),
                product_eltype = Float32, exclude = (), backend = KernelAbstractions.CPU(), T = Float64, columns = ()) -> NamedTuple
+    plan_tiles(footprints, frame; psfs = nothing, kw...) -> NamedTuple
 
 The tiles of a tiled fit ([`fit_joint_tiled`](@ref), or [`fit_tile`](@ref) per tile and
 [`merge_tiles`](@ref) per cell), from the images' sizes and `to_sky` only (no pixel is read): `images`
 are `JointImage`s or [`ImageFootprint`](@ref)s, with unique names.  Returns
 `(; N, M, tile_size, overlap, bands, options, products, coadd_options, product_eltype, frame, images, excluded, cells,
-uncovered, tiles)`.  [`write_plan`](@ref) writes it as a plan folder.
+cell_names, uncovered, tiles)`.  [`write_plan`](@ref) writes it as a plan folder.
 
 `images` lists every image given, `(; name, dims, band)`, and cutouts refer to them by their index
 there, so a plan made from a list is fitted with that same list.  `exclude`, pairs `name => reason`,
@@ -110,26 +111,31 @@ whose sources it reports, padded by `overlap` frame px.
   every side, past the frame's edges too (so `offset` may be negative).  A cell is split into the
   fewest near-equal parts (then the least padded area), none narrower than the overlap, whose
   tiles' `mem_est` are at most `max_memory` bytes (a cap no split can satisfy throws, early once the finest
-  split is seen to exceed it); with the default `Inf` every cell is one tile.
+  split is seen to exceed it); with the default `Inf` every cell is one tile.  `max_memory` may instead be a list of
+  `backend => bytes`, one budget per backend the tiles may run on (`:gpu` stands for any GPU): every tile then fits
+  each, and its `mem_ests` are its estimates on them in order.
   `N`, `M` and `tile_size` are then `nothing`.
 
 `mem_est` is the tile's estimated peak memory on `backend` in `T` (as a pass's `history.mem_est`
 counts it): its cutouts' pixels, plus `H` for the sources and pairs of `density` (sources per frame
 px², a number or a function of frame `(u, v)` taken at the tile's center, e.g. from pre-pass
-catalogs).  A finite `max_memory` needs `density`; without one `mem_est` counts the pixels alone.
+catalogs, or a function of the padded tile's frame ranges `(rows, cols)` giving its mean density, used when it has no
+method for two numbers; such a function may return `(mean, weighted)`, where `weighted` is the density-weighted mean
+density ∑ρ²/∑ρ, by which the source pairs are counted where the density varies).  A finite `max_memory` needs `density`; without one `mem_est` counts the pixels alone.
 
-`cells` are the cells' `(rows, cols)`, and `uncovered` the indices of those no image reaches, which
-have no tiles (their merge is empty).  Each entry of `tiles` (in the order of the cells, each
+`cells` are the cells' `(rows, cols)`, `cell_names` their names (unique: skycells' names, say; by default `"1"`,
+`"2"`, ...), and `uncovered` the indices of those no image reaches, which have no tiles (their merge is empty).  Each entry of `tiles` (in the order of the cells, each
 cell's tiles column-major; tiles no image reaches are left out) has
 - `core`, `padded`: `(rows, cols)` frame ranges; a cell's cores partition it;
 - `offset`: the tile frame's position on `frame` minus its own, `(first.(padded) .- 1)`;
 - `frame`: the tile's `TanGrid` (same projection and scale, reference pixel shifted by `offset`);
 - `cell`: the index of its cell in `cells`;
-- `mem_est`: as above;
+- `mem_est`: as above, on `backend`; `mem_ests`: on each budget's backend (`[mem_est]` for a single `max_memory`);
 - `cutouts`: per image reaching the padded tile, `(; image, name, rows, cols)`: its index in the
   plan's `images` and its name (`"1"`, `"2"`, ... for `JointImage`s), and its pixels covering the
   tile, snapped outward to the `bkg_box_size` grid.
-`bands` are the images' bands in order of first appearance, the order of the catalog's columns.
+`bands` are the kept images' bands in order of first appearance in `images` (excluded images count for the order, so
+excluding one doesn't reorder them), the order of the catalog's columns.
 `options`, `products` (as [`fit_joint_multipass`](@ref) takes them, with `:coadd` expanded),
 `coadd_options`, `product_eltype` and `columns` (the optional catalog statistics, with those `options` turn on) are
 the fit's: `fit_tile` and `merge_tiles` take them from the plan, so every tile and cell has the same products in the
@@ -138,13 +144,14 @@ where and in what precision a worker runs, so they are not in the plan (here the
 
 `overlap = :auto` is the reach of a core pixel's inputs (the background mesh, three boxes, plus
 one box: 80 native px with the defaults); from `ImageFootprint`s, which have no PSFs, it needs a
-numeric `options.fit.model_rad_max`.  A smaller integer (frame px) is accepted with a warning, for
+numeric `options.fit.model_rad_max`, or the images' PSFs as `psfs` (one per footprint), which also check the PSFs'
+extent as `JointImage`s' are.  A smaller integer (frame px) is accepted with a warning, for
 validation studies of the boundary.
 """
 plan_tiles(images::AbstractVector{<:JointImage}, frame::TanGrid; kw...) = first(_plan_tiles(_footprints(images), frame, [im.psf for im in images]; kw...))
-plan_tiles(footprints::AbstractVector{<:ImageFootprint}, frame::TanGrid; kw...) = first(_plan_tiles(footprints, frame, nothing; kw...))
+plan_tiles(footprints::AbstractVector{<:ImageFootprint}, frame::TanGrid; psfs = nothing, kw...) = first(_plan_tiles(footprints, frame, psfs; kw...))
 
-function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Integer = TILE_SIZE, max_memory::Real = Inf, density = nothing,
+function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = nothing, tile_size::Integer = TILE_SIZE, max_memory = Inf, density = nothing,
         overlap = :auto, options::JointLoopOptions = JointLoopOptions(), products = (), coadd_options::NamedTuple = (;),
         product_eltype::Type{<:AbstractFloat} = Float32, exclude = (), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, columns = ())
     isempty(fps) && throw(ArgumentError("no images"))
@@ -165,9 +172,13 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
     keep = findall(n -> !any(x -> x.name == n, excluded), imnames)
     isempty(keep) && throw(ArgumentError("every image is excluded"))
     tile_size > 0 || throw(ArgumentError("tile_size must be positive"))
-    max_memory > 0 || throw(ArgumentError("max_memory must be positive"))
-    isfinite(max_memory) && cores === nothing && throw(ArgumentError("max_memory splits given cores; the frame's even split (cores = nothing) is set by tile_size"))
-    isfinite(max_memory) && density === nothing &&
+    psfs === nothing || length(psfs) == length(fps) || throw(ArgumentError("psfs must be one per image, got $(length(psfs)) for $(length(fps))"))
+    # the budgets a tile must fit, one per backend it may run on
+    budgets = max_memory isa Real ? [backend => Float64(max_memory)] : [b => Float64(m) for (b, m) in max_memory]
+    (!isempty(budgets) && all(b -> last(b) > 0, budgets)) || throw(ArgumentError("max_memory must be positive"))
+    capped = any(b -> isfinite(last(b)), budgets)
+    capped && cores === nothing && throw(ArgumentError("max_memory splits given cores; the frame's even split (cores = nothing) is set by tile_size"))
+    capped && density === nothing &&
         throw(ArgumentError("max_memory needs density: sources per frame px², a number or a function of frame (u, v), e.g. from pre-pass catalogs"))
     # each tile would refine its own copy of a detector's PSF, discontinuous at tile edges
     options.psf_refine === nothing || throw(ArgumentError("psf_refine is not supported by tiled fits; refine with fit_joint_multipass"))
@@ -195,6 +206,9 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
                 throw(ArgumentError("cores $a and $b overlap: a source must have one owner"))
         end
     end
+    cnames = cell_names === nothing ? string.(eachindex(cells)) : String.(collect(cell_names))
+    length(cnames) == length(cells) || throw(ArgumentError("cell_names has $(length(cnames)) names for $(length(cells)) cells"))
+    allunique(cnames) && !any(isempty, cnames) || throw(ArgumentError("cell_names must be unique and non-empty"))
     lats = Vector{Any}(nothing, length(fps))                 # `nothing` for an excluded image
     Threads.@threads for e in keep
         lats[e] = _pixel_lattice(fps[e], frame)
@@ -217,11 +231,15 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
         isempty(cutouts) && return nothing
         offset = (first(pr) - 1, first(pc) - 1)
         tf = _tile_frame(frame, (pr, pc), offset)
-        ρ = density === nothing ? 0.0 : density isa Function ? density((first(pr) + last(pr)) / 2, (first(pc) + last(pc)) / 2) : density
+        d = density === nothing ? 0.0 : !(density isa Function) ? density : !applicable(density, 0.5, 0.5) ? density(pr, pc) :
+            density((first(pr) + last(pr)) / 2, (first(pc) + last(pc)) / 2)
+        # a mean density, or (mean, the density-weighted mean density) so that crowded patches' pairs count fully
+        ρ, ρp = d isa Tuple ? d : (d, d)
         ns = ρ * length(pr) * length(pc)
-        mem_est = _memory_estimate(sum(c -> length(c.rows) * length(c.cols), cutouts), length(cutouts), length(unique(fps[c.image].band for c in cutouts)),
-                                   ns, ns * ρ * (2reach)^2 / 2, backend, T)
-        return (; core = (cr, cc), padded = (pr, pc), offset, frame = tf, cell = ic, mem_est, cutouts = [c for c in cutouts])
+        est(b) = _memory_estimate(sum(c -> length(c.rows) * length(c.cols), cutouts), length(cutouts), length(unique(fps[c.image].band for c in cutouts)),
+                                  ns, ns * ρp * (2reach)^2 / 2, b, T)
+        mem_ests = [est(first(b)) for b in budgets]
+        return (; core = (cr, cc), padded = (pr, pc), offset, frame = tf, cell = ic, mem_est = est(backend), mem_ests, cutouts = [c for c in cutouts])
     end
     # cell ic's tiles: its core split into the fewest near-equal parts, then the least padded area, whose
     # estimates fit max_memory; no part narrower than the overlap, where the ring would dominate
@@ -232,6 +250,7 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
         es = [e for e in keep if _cutout_box(lats[e], (first(cr) - o - 0.5, last(cr) + o + 0.5, first(cc) - o - 0.5, last(cc) + o + 0.5), box, fps[e].dims) !== nothing]
         # the tiles of the cell's core split into n1 x n2 near-equal parts, less those no image reaches
         parts(n1, n2) = filter(!isnothing, [tile_at((first(cr) - 1) .+ _part(h, n1, k), (first(cc) - 1) .+ _part(w, n2, l), ic, es) for l in 1:n2 for k in 1:n1])
+        fits(t) = all(t.mem_ests .<= last.(budgets))
         fail(why) = throw(ArgumentError("cell $ic ($cr, $cc): no split into parts at least the overlap ($o px) across has every tile within max_memory = $max_memory bytes$why"))
         spent = 0; checked = false
         for n in 1:prod(nmax)
@@ -239,7 +258,7 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
             for n1 in 1:min(n, nmax[1])
                 (n % n1 == 0 && n ÷ n1 <= nmax[2]) || continue
                 ts = parts(n1, n ÷ n1); spent += n
-                all(t -> t.mem_est <= max_memory, ts) || continue
+                all(fits, ts) || continue
                 a = sum(t -> length(t.padded[1]) * length(t.padded[2]), ts; init = 0)
                 a < area && ((best, area) = (ts, a))
             end
@@ -248,8 +267,8 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
             # stop if even it exceeds the cap (mem_est shrinks with the parts, though not strictly: cutouts snap to boxes)
             if !checked && spent >= prod(nmax) && n < prod(nmax)
                 checked = true
-                m = maximum(t -> t.mem_est, parts(nmax...); init = 0)
-                m <= max_memory || fail("; even the finest split's ($(nmax[1]) x $(nmax[2])) largest tile is $(round(Int, m)) bytes")
+                ts = parts(nmax...)
+                all(fits, ts) || fail("; even the finest split's ($(nmax[1]) x $(nmax[2])) largest tile is $(round(Int, maximum(t -> maximum(t.mem_ests), ts))) bytes")
             end
         end
         fail("")
@@ -267,8 +286,12 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, tile_size::Inte
     end
     uncovered = [ic for ic in eachindex(cells) if !any(t -> t.cell == ic, tiles)]
     images = [(; fp.name, fp.dims, fp.band) for fp in fps]
-    plan = (; N, M, tile_size = cores === nothing ? Int(tile_size) : nothing, overlap = o, bands = unique(fps[e].band for e in keep), options,
-            products = prods, coadd_options = copts, product_eltype, columns = request, frame, images, excluded, cells, uncovered, tiles = [t for t in tiles])
+    plan = (; N, M, tile_size = cores === nothing ? Int(tile_size) : nothing, overlap = o,
+            # the kept images' bands in the order of the whole list, so an exclusion can't reorder the catalog's columns (and so
+            # change every tile's identity hash)
+            bands = [b for b in unique(fp.band for fp in fps) if any(e -> fps[e].band == b, keep)], options,
+            products = prods, coadd_options = copts, product_eltype, columns = request, frame, images, excluded, cells,
+            cell_names = cnames, uncovered, tiles = [t for t in tiles])
     return plan, lats
 end
 

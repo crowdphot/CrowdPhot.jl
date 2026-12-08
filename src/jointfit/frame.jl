@@ -6,8 +6,8 @@ pixel grid of `scale` arcsec per pixel, north up and east left; `(row, col)` are
 `(cy, cx)` is the grid position of the tangent point (default: the grid center).
 
 Joint-fit source positions live on one of these (the *fit frame*); the joint detector
-samples a finer one with the same tangent point.  A Roman skycell has the opposite
-handedness (`+x` east; see `Roman.region_to_world`).
+samples a finer one with the same tangent point.  A Roman skycell (`roman_wfi_skycells_0002`) has the same
+handedness, `+x` west (see `Roman.region_to_world`).
 """
 struct TanGrid
     ra0::Float64

@@ -8,26 +8,26 @@ const CATALOG_VERSION = 1
 const TAP_REQUEST = Ref{Any}(tap_request)
 
 # `[query].area`: a cone or a polygon, as a shape and as recorded.
-function _query_area(a)
+function _query_area(a, table = "query")
     form = "{cone = [ra, dec, radius]} (degrees, degrees, arcmin) or {polygon = [[ra, dec], ...]} (degrees)"
-    a isa AbstractDict || cli_error("[query].area must be $form, not $(repr(a))")
-    check_keys(a, "query.area", ("cone", "polygon"))
-    check_conflicts(a, "query.area", (("cone", "polygon"),))
-    isempty(a) && cli_error("[query].area must be $form")
+    a isa AbstractDict || cli_error("[$table].area must be $form, not $(repr(a))")
+    check_keys(a, "$table.area", ("cone", "polygon"))
+    check_conflicts(a, "$table.area", (("cone", "polygon"),))
+    isempty(a) && cli_error("[$table].area must be $form")
     num(x) = x isa Real && !(x isa Bool)
     try
         if haskey(a, "cone")
             c = a["cone"]
-            (c isa AbstractVector && length(c) == 3 && all(num, c)) || cli_error("[query.area].cone must be [ra, dec, radius] (degrees, degrees, arcmin), not $(repr(c))")
+            (c isa AbstractVector && length(c) == 3 && all(num, c)) || cli_error("[$table.area].cone must be [ra, dec, radius] (degrees, degrees, arcmin), not $(repr(c))")
             return SkyCone(c[1], c[2], c[3] / 60), Dict{String, Any}("cone" => Float64.(c))
         end
         p = a["polygon"]
         (p isa AbstractVector && all(v -> v isa AbstractVector && length(v) == 2 && all(num, v), p)) ||
-            cli_error("[query.area].polygon must be [[ra, dec], ...] (degrees), not $(repr(p))")
+            cli_error("[$table.area].polygon must be [[ra, dec], ...] (degrees), not $(repr(p))")
         return SkyPolygon(Float64[v[1] for v in p], Float64[v[2] for v in p]), Dict{String, Any}("polygon" => [Float64.(v) for v in p])
     catch err
         err isa ArgumentError || rethrow()
-        cli_error("[query].area: $(err.msg)")
+        cli_error("[$table].area: $(err.msg)")
     end
 end
 

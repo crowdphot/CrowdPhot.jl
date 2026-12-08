@@ -12,7 +12,7 @@ and Gaia DR3 from a TAP service by ranges of `source_id`.
 using CrowdPhot
 using CrowdPhot.Sky
 
-fp = CrowdPhot.Roman.load_metadata("r0105402002001002001_0001_wfi02_f146_cal.asdf")
+fp = CrowdPhot.Roman.load_metadata("r0000101001001001001_0001_wfi02_f146_cal.asdf")
 area = SkyArea([footprint_polygon(fp)]; margin = 1 / 60)      # degrees
 gaia = query_gaia_dr3(area)
 gaia.columns.source_id, gaia.columns.ra, gaia.units["ra"]

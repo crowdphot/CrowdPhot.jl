@@ -30,11 +30,7 @@ makedocs(;
     # repo = GitHub("crowdphot/CrowdPhot.jl"),
     pages = [
         "Home" => "index.md",
-        "Getting Started" => [
-            "Pixel Coordinate Conventions" => "pixel_conventions.md",
-            "Reproducibility" => "reproducibility.md",
-            "Reference Data" => "reference_data.md",
-        ],
+        "Reference Data" => "reference_data.md",
         "Command-Line Interface" => [
             "Overview" => "cli/index.md",
             "Images" => "cli/images.md",
@@ -50,43 +46,51 @@ makedocs(;
             "photometry image" => "cli/photometry_image.md",
             "register" => "cli/register.md",
             "plan" => "cli/plan.md",
+            "How Runs Work" => "cli/runs.md",
         ],
-        "Joint Photometry" => [
-            "Overview" => "joint/index.md",
-            "PSF Bootstrap" => "joint/bootstrap.md",
-            "Joint Output" => "joint/output.md",
-        ],
-        "Tutorials" => [
-            "HST ACS DRC" => "tutorials/HST-DRC.md",
-        ],
-        "Background Estimation" => "background.md",
-        "Detection" => "detection.md",
-        "Centroid Refinement and Morphology" => "morphology.md",
-        # "Candidate Selection" => "picking.md",
-        "PSFs" => [
-            "PSF API" => "psf/psf_api.md",
-            "Parametric PSF Models" => "psf/parametric_models.md",
-            "Effective PSF Models" => [
-                "ePSF Overview" => "psf/empirical/epsf_overview.md",
-                "ImagePSF" => "psf/empirical/image_psf.md",
+        "Julia API" => [
+            "Overview" => "api.md",
+            "Pixel Coordinate Conventions" => "pixel_conventions.md",
+            "Tutorials" => [
+                "HST ACS DRC" => "tutorials/HST-DRC.md",
             ],
-            "Spatially Varying PSF Models" => [
-                "GriddedPSFModel" => "psf/variable/gridded_psf.md",
+            "Background Estimation" => "background.md",
+            "Detection" => "detection.md",
+            "Centroid Refinement and Morphology" => "morphology.md",
+            # "Candidate Selection" => "picking.md",
+            "PSFs" => [
+                "PSF API" => "psf/psf_api.md",
+                "Parametric PSF Models" => "psf/parametric_models.md",
+                "Effective PSF Models" => [
+                    "ePSF Overview" => "psf/empirical/epsf_overview.md",
+                    "ImagePSF" => "psf/empirical/image_psf.md",
+                ],
+                "Spatially Varying PSF Models" => [
+                    "GriddedPSFModel" => "psf/variable/gridded_psf.md",
+                ],
+                "Picking PSF Stars" => "psf/picking.md",
             ],
-            "Picking PSF Stars" => "psf/picking.md",
+            "Photometry" => [
+                "PSF Fitting Photometry" => "photometry/psf_fitting.md",
+                "Curves of Growth" => "photometry/curve_of_growth.md",
+            ],
+            "Joint Photometry" => [
+                "Overview" => "joint/index.md",
+                "PSF Bootstrap" => "joint/bootstrap.md",
+                "Joint Output" => "joint/output.md",
+            ],
+            "Astrometric Correction" => "astrometry.md",
+            "Sky Areas and Gaia" => "sky.md",
+            "Observatories" => [
+                "Roman Tools" => "observatories/roman.md",
+            ],
+            "Simulation" => "simulation.md",
+            "Levenberg-Marquardt Fitter" => "lm_fitter.md",
+            "Utilities" => "utilities.md",
         ],
-        "Photometry" => [
-            "PSF Fitting Photometry" => "photometry/psf_fitting.md",
-            "Curves of Growth" => "photometry/curve_of_growth.md",
+        "Design Notes" => [
+            "Reproducibility" => "reproducibility.md",
         ],
-        "Observatories" => [
-            "Roman Tools" => "observatories/roman.md",
-        ],
-        "Levenberg-Marquardt Fitter" => "lm_fitter.md",
-        "Simulation" => "simulation.md",
-        "Sky Areas and Gaia" => "sky.md",
-        "Astrometric Correction" => "astrometry.md",
-        "Utilities" => "utilities.md",
         "Index" => "doc_index.md",
         "References" => "refs.md",
         ],

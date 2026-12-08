@@ -31,7 +31,7 @@ ignoring case, so two paths whose file names differ only in folder, extension or
 `b/Image.fits`) are an error: a filesystem that ignores case (macOS's and Windows' defaults) would give them one output.
 Observatories generally name files uniquely (by observation and time), so this only rejects files renamed to collide.
 A name made only of digits is also an error, since `--image` reads digits as an index. So is a name in the form of the
-run's own bookkeeping beside each output ([the rules](@ref cli)): one ending in `.running` or `.failed`, or in `.tmp-`
+run's own bookkeeping beside each output ([How Runs Work](@ref cli_runs)): one ending in `.running` or `.failed`, or in `.tmp-`
 or `.old-` and 8 letters or digits, case insensitive. No observatory names files that way.
 
 **Choosing the loader.** The images of a run may be of different kinds, and each is read by its own loader.

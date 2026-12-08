@@ -53,6 +53,7 @@ ImagePSFBuildResult
 broaden
 scale_nodes
 shift_nodes
+interpolate_nodes
 ```
 
 ---

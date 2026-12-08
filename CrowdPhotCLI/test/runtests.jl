@@ -933,6 +933,28 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         psf = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"); border = 4)
         @test sort(unique(psf.grid_y)) == [1.0, 64.0] && sort(unique(psf.grid_x)) == [1.0, 64.0]
         @test FITSIO.FITS(f -> FITSIO.read_header(f[1])["WINDOW"], joinpath(out, "psf.fits")) == 3
+        # refinement within its 3 px window keeps the 12 px calibration: every node's factor and each source's correction 1
+        rc = TOML.parsefile(joinpath(out, "record.toml"))["psf_calibration"]
+        @test all(x -> isapprox(x, 1; atol = 1e-6), rc["node_scale_after_refinement"]) && all(x -> isapprox(x, 1; atol = 1e-6), rc["flux_correction"])
+        @test occursin("each source's flux divided by the factor calibrating the refined PSF anew", meta["psf_calibration"])
+        # the factors at the sources: the nodes' interpolated as the PSF blends them; a factor 0.1% from 1 warns
+        g = CrowdPhot.PSF.GriddedPSFModel([CrowdPhot.PSF.CircularGaussianPRF(y = 0.0, x = 0.0, fwhm = 2.0, flux = 1.0, bkg = 0.0) for _ in 1:4],
+                                          [1.0, 1.0, 64.0, 64.0], [1.0, 64.0, 1.0, 64.0])
+        @test CrowdPhotCLI.source_factors(g, [1.0, 1.02, 0.98, 1.0], (; u = [1.0, 32.5], v = [64.0, 32.5]), (u, v) -> (u, v, nothing)) ≈ [1.02, 1.0]
+        @test CrowdPhotCLI.calibration_warning("img", 1.32, [1.0, 1.0009]) === nothing
+        @test occursin("img: the catalog's fluxes are only approximately calibrated: PSF refinement moved light across the 1.32\" radius",
+                       CrowdPhotCLI.calibration_warning("img", 1.32, [0.997, 1.0]))
+        # the catalog with the factors: fluxes divided, the flux-normalized qfit statistics multiplied, the rest as fitted
+        fr = CrowdPhot.Joint.TanGrid(10.0, 20.0, 0.1, 30, 30); ts = (y, x) -> CrowdPhot.Joint.grid_to_world(fr, y, x)
+        c2 = (; source_id = Int32[1, 2], u = [10.0, 20.0], v = [12.0, 5.0], u_err = [0.01, 0.01], v_err = [0.01, 0.01], uv_cov = [0.0, 0.0],
+              flux_F146 = [100.0, 50.0], flux_err_F146 = [1.0, 2.0], qfit_F146 = [0.1, 0.2], qfit_expected_F146 = [0.05, 0.06], qfit_z_F146 = [1.0, -1.0],
+              chisq_F146 = [1.0, 2.0])
+        fc = [1.02, 0.98]
+        cols = Dict(CrowdPhotCLI.image_catalog(c2, CrowdPhot.Joint.PolyMap(ts, (30, 30), fr), ts, "F146", 0, 25.0; flux = c2.flux_F146 ./ fc,
+                                               flux_err = c2.flux_err_F146 ./ fc, fcorr = fc))
+        @test cols["flux_F146"] ≈ c2.flux_F146 ./ fc && cols["flux_err_F146"] ≈ c2.flux_err_F146 ./ fc && cols["mag_F146"] ≈ 25.0 .- 2.5 .* log10.(c2.flux_F146 ./ fc)
+        @test cols["qfit_F146"] ≈ c2.qfit_F146 .* fc && cols["qfit_expected_F146"] ≈ c2.qfit_expected_F146 .* fc
+        @test cols["qfit_z_F146"] == c2.qfit_z_F146 && cols["chisq_F146"] == c2.chisq_F146
         rec = TOML.parsefile(joinpath(out, "record.toml"))
         @test rec["psf_start"]["file"] == basename(epsf) && rec["crds"]["context"] == "roman_0001.pmap" && rec["image"]["pixel_origin"] == 0
         @test rec["options"]["images.roman"]["dq_flags"] == ["DO_NOT_USE", "NO_LIN_CORR", "HOT"] && haskey(rec["inputs"], "image r01_wfi02_f146_cal")
@@ -1539,6 +1561,130 @@ end
     write(joinpath(dir, "images.txt"), join(names .* ".asdf", "\n") * "\nr09_wfi02_f146_cal.asdf\n")
     synthetic_roman(dir; name = "r09_wfi02_f146_cal", seed = 9)
     @test_throws "1 is not: r09_wfi02_f146_cal" run_stage(stage, load_config(joinpath(dir, "run.toml")))
+end
+
+@testset "plan" begin
+    dir = mktempdir()
+    names = ["r0$(e)_wfi02_f146_cal" for e in 1:2]
+    epsf = ""
+    for e in 1:2
+        _, epsf = synthetic_roman(dir; name = names[e], seed = e, crval = (268.5 + 2e-4 * (e - 1), -28.6))
+    end
+    write(joinpath(dir, "images.txt"), join(names .* ".asdf", "\n") * "\n")
+    # no astrometric reference: the files' WCSs, every flux scale 1; the PSF a CRDS file for both, no catalogs needed
+    toml = BASE * "[loop]\nmax_iter = 3\n[plan]\npsf = $(repr(epsf))\ndensity = 0.0\n"
+    write(joinpath(dir, "run.toml"), toml)
+    stage = CrowdPhotCLI.STAGES["plan"]
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 || (println(text); false)
+    @test occursin("every image's flux scale is 1: the run has no astrometric reference", text)
+    out = joinpath(dir, "run", "plan")
+    r, i, j = CrowdPhot.Roman.skycell_at(CrowdPhot.load_metadata(joinpath(dir, "data", names[1] * ".asdf")).to_sky(32.5, 32.5)...)
+    region, cell = CrowdPhot.Roman.region_name(r), CrowdPhot.Roman.skycell_name(r, i, j)
+    @test readdir(out) == sort([region, "run_jobs.toml", "record.toml"])
+    jf = TOML.parsefile(joinpath(out, "run_jobs.toml"))
+    @test jf["jobs"] == [Dict("job" => 1, "region" => region, "region_job" => 1, "cell" => cell, "tiles" => 1)]
+    p = CrowdPhot.Joint.read_plan(joinpath(out, region))
+    @test jf["regions"][region] == p.hash && p.meta["precision"] == "float32" && isempty(jf["uncovered"])
+    # how the plan names things, in no tile's identity hash: the region, the skycells reference, the cells' names
+    @test p.info == Dict("region" => region, "skycells" => "roman_wfi_skycells_0002.asdf") && p.cell_names == [cell] && !haskey(p.meta, "region")
+    # the frame is the region's, at the images' scale rounded to a whole number of pixels per core, and the core is the cell's
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    k = rec["plan"]["pixels_per_core"]
+    @test k == round(Int, 264 / 0.108) && p.frame == CrowdPhot.Roman.skycell_frame(r, k) && p.cells == [CrowdPhot.Roman.skycell_core(r, k, i, j)]
+    @test [im.name for im in p.images] == names && all(im -> im.meta["map_source"] == "wcs" && im.meta["flux_scale"] == 1.0 && im.meta["psf"] == epsf, p.images)
+    @test p.images[1].meta["image_hash"] == file_hash(joinpath(dir, "data", names[1] * ".asdf")) && !haskey(p.images[1].meta, "map")
+    @test rec["plan"]["images"][names[1]]["fraction_inside"] == 1.0 && rec["plan"]["regions"][region]["cells"][cell]["tiles"] == 1
+    @test rec["options"]["plan"]["skycells"] == "all" && rec["options"]["plan"]["max_memory"] == Dict("cpu" => "none") && rec["options"]["photometry.joint"]["precision"] == "float32"
+    @test haskey(rec["inputs"], "psf $(names[1])") && haskey(rec["inputs"], "image $(names[2])") && !haskey(rec["inputs"], "register images")
+    # finished: skipped; the joint fit's options and precision are the plan's, so changing one makes it stale
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "run.toml"))))
+    @test code == 0 && occursin("already finished", text)
+    write(joinpath(dir, "f64.toml"), toml * "[photometry.joint]\nprecision = \"float64\"\n")
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "f64.toml")))
+    # so do the loader's options (how a job loads the pixels) and, for a CRDS ePSF, which of its PSFs is taken; both are in the plan
+    @test p.meta["loaders"]["images.roman"]["scale_err"] == true && p.images[1].meta["psf_format"] == "roman" && p.images[1].meta["psf_choice"]["spectral_type"] == "G2V"
+    write(joinpath(dir, "scale.toml"), toml * "[images.roman]\nscale_err = false\n")
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "scale.toml")))
+    write(joinpath(dir, "a0v.toml"), toml * "[photometry.image.psf]\nspectral_type = \"A0V\"\n")
+    @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "a0v.toml")))
+    # the density from the images' catalogs (their sources over the area they cover) adds the sources to the estimate
+    for (e, nm) in enumerate(names)
+        out_e = joinpath(dir, "run", "photometry", "image", nm); mkpath(out_e)
+        ts = CrowdPhot.load_metadata(joinpath(dir, "data", nm * ".asdf")).to_sky
+        sky = [ts(y, x) for y in 4:6:60, x in 4:6:60]
+        write_catalog(joinpath(out_e, "catalog.parquet"), (; ra = first.(vec(sky)), dec = last.(vec(sky))))
+    end
+    write(joinpath(dir, "cat.toml"), replace(toml, "density = 0.0\n" => ""))
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "cat.toml")); mode = :rerun))
+    @test code == 0 || (println(text); false)
+    pc = CrowdPhot.Joint.read_plan(joinpath(out, region))
+    @test only(pc.tiles).mem_est > only(p.tiles).mem_est && haskey(TOML.parsefile(joinpath(out, "record.toml"))["inputs"], "catalog $(names[1])")
+    # named cells: one far away is uncovered (its tile has no image), and one in a region no image comes near has no plan
+    # folder but is listed in run_jobs.toml; an area holding the images gives their cell
+    far = CrowdPhot.Roman.skycell_name(r, i + 3, j)
+    rd_, id_, jd_ = CrowdPhot.Roman.skycell_at(10.0, 60.0); distant = CrowdPhot.Roman.skycell_name(rd_, id_, jd_)
+    write(joinpath(dir, "named.toml"), toml * "skycells = [$(repr(far)), $(repr(cell)), $(repr(distant))]\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "named.toml")); mode = :rerun))
+    @test code == 0 || (println(text); false)
+    rec = TOML.parsefile(joinpath(out, "record.toml"))
+    cr = rec["plan"]["regions"][region]["cells"]
+    @test cr[far]["uncovered"] && cr[far]["tiles"] == 0 && !cr[cell]["uncovered"] && rec["plan"]["jobs"] == 2
+    @test TOML.parsefile(joinpath(out, "run_jobs.toml"))["uncovered"] == [Dict("region" => CrowdPhot.Roman.region_name(rd_), "cell" => distant)]
+    @test !isdir(joinpath(out, CrowdPhot.Roman.region_name(rd_))) && rec["plan"]["regions"][CrowdPhot.Roman.region_name(rd_)]["cells"][distant]["uncovered"]
+    write(joinpath(dir, "area.toml"), toml * "area = {cone = [268.5, -28.6, 0.2]}\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "area.toml")); mode = :rerun))
+    @test code == 0 && collect(keys(TOML.parsefile(joinpath(out, "record.toml"))["plan"]["regions"][region]["cells"])) == [cell]
+    # a thin polygon touches every core it crosses (its boundary is sampled every arcsec): from a region's tangent point 700"
+    # west, a thousandth of an arcsec high, it crosses cores 0 to 3 (i counts cells west)
+    rt = CrowdPhot.Roman.projection_regions()[2992]; a0, d0 = rt.ra_tangent, rt.dec_tangent; w = 700 / 3600 / cosd(d0); h = 0.001 / 3600
+    thin = CrowdPhot.Sky.SkyPolygon([a0, a0 - w, a0 - w, a0], [d0, d0, d0 + h, d0 + h])
+    @test sort([i for (_, i, _) in CrowdPhotCLI.area_cells(thin)]) == 0:3
+    # a cone's boundary every arcsec, also about a pole
+    b = CrowdPhotCLI.boundary_points(CrowdPhot.Sky.SkyCone(10.0, -30.0, 1.0), 1.0)
+    @test length(b) >= 2π * sind(1) * 206264.8 && all(p -> isapprox(CrowdPhotCLI._separation(p..., 10.0, -30.0), 1.0; atol = 1e-9), b)
+    @test length(unique(round.(first.(CrowdPhotCLI.boundary_points(CrowdPhot.Sky.SkyCone(0.0, 90.0, 1.0), 60.0)); digits = 3))) > 100
+    # a memory budget: one tile fits a generous one, a budget no split can meet is an error naming the region; a budget per kind
+    write(joinpath(dir, "mem.toml"), toml * "max_memory = \"2GB\"\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "mem.toml")); mode = :rerun))
+    @test code == 0 && TOML.parsefile(joinpath(out, "record.toml"))["options"]["plan"]["max_memory"] == Dict("cpu" => 2e9)
+    write(joinpath(dir, "mem.toml"), toml * "max_memory = 1000\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "mem.toml")); mode = :rerun))
+    @test code == 1 && occursin("plan, region $region: cell 1", text) && occursin("even the finest split's", text)
+    @test CrowdPhotCLI.parse_bytes("22GiB", "x") == 22 * 2.0^30 && CrowdPhotCLI.parse_bytes("1.5 TB", "x") == 1.5e12
+    # errors before any work
+    for (extra, msg) in (("max_memory = \"16 gigs\"\n", "[plan].max_memory must be a positive number of bytes"),
+                         ("max_memory = {gpu = \"20GB\"}\n", "[plan].max_memory has no budget for \"cpu\""),
+                         ("skycells = [\"270m27x5y29\"]\n", "[plan].skycells: \"270m27x5y29\" is not a skycell name"),
+                         ("skycells = \"some\"\n", "[plan].skycells must be \"all\" or an array"),
+                         ("area = {cone = [268.5, -28.6, 1.0]}\nskycells = \"all\"\n", "[plan].skycells and [plan].area make the same choice"),
+                         ("exclude = [\"nope\"]\n", "[plan].exclude names an image not in [images].list: nope"),
+                         ("exclude = $(repr(names))\n", "[plan].exclude leaves no image"),
+                         ("apply_flux_scales = true\n", "[plan].apply_flux_scales = true takes each image's flux scale from register"),
+                         ("overlap = -1\n", "[plan].overlap must be \"auto\" or a whole number"),
+                         ("area = {cone = [268.5, -28.6, 3000.0]}\n", "[plan].area reaches more than 45 degrees"),
+                         ("frame_scale = 0.11\nfoo = 1\n", "unknown key [plan].foo"))
+        write(joinpath(dir, "bad.toml"), toml * extra)
+        @test_throws msg run_stage(stage, load_config(joinpath(dir, "bad.toml")); mode = :rerun)
+    end
+    write(joinpath(dir, "warn.toml"), toml * "density_factor = 2.0\n")
+    @test_logs (:warn, r"\[plan\].density_factor does not apply") match_mode = :any CrowdPhotCLI.plan_settings(load_config(joinpath(dir, "warn.toml")))
+    # a generic image's mask from a file of its own: carried with the image, and its content an input
+    gdir = mktempdir(); synthetic_fits(gdir); mask = joinpath(gdir, "mask_f01_flt.fits"); write(mask, "mask v1")
+    write(joinpath(gdir, "images.txt"), "f01_flt.fits\n")
+    write(joinpath(gdir, "g.toml"), replace(BASE, "data_dir = \"data\"" => "data_dir = \"data\"\nloader = \"generic_fits\"") *
+          "[images.generic_fits]\nscience = \"SCI\"\nstart_time_key = \"EXPSTART\"\nexposure_time_key = \"EXPTIME\"\nbad_pixels = \"mask_{name}.fits\"\n" *
+          "[images.generic_fits.errors]\nsource = \"map\"\nmap = \"ERR\"\ntype = \"rms\"\n[plan]\npsf = $(repr(epsf))\ndensity = 0.0\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(gdir, "g.toml"))))
+    @test code == 0 || (println(text); false)
+    gout = joinpath(gdir, "run", "plan")
+    gm = only(CrowdPhot.Joint.read_plan(joinpath(gout, only(filter(n -> isdir(joinpath(gout, n)), readdir(gout))))).images).meta
+    @test gm["bad_pixels"] == mask && gm["bad_pixels_hash"] == file_hash(mask) && !haskey(gm, "error_map")
+    write(mask, "mask v2")
+    @test_throws "stale" run_stage(stage, load_config(joinpath(gdir, "g.toml")))
+    # with an astrometric reference, an image without a map (no register, none from photometry image) is an error naming it
+    write(joinpath(dir, "ref.toml"), toml * "[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+    @test_throws "image $(names[1]) has no astrometric map" run_stage(stage, load_config(joinpath(dir, "ref.toml")); mode = :rerun)
 end
 
 # The examples' configurations are what users copy: they must stay valid as the stages are built (no data needed).

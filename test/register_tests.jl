@@ -138,6 +138,10 @@ end
     @test t.excluded == [false, true, false, false, false, false] && isnan(t.band_x[2]) && isfinite(t.band_x[1])
     # the excluded image's statistics are of its own final map
     @test t.n_det[2] > 500 && t.n_ref[2] > 50 && 9 < t.rms_int_x[2] < 13
+    # an excluded image whose few stars match nothing in the solve can't be given a map: the error says to drop it
+    lost = map(v -> v isa AbstractVector ? v[1:2] : v, m.catalogs[2]); lost = merge(lost, (; y = lost.y .+ 37.3, x = lost.x .+ 41.7))
+    @test_throws "remove it from the run's images ([images].list)" register_images([m.catalogs[1], lost, m.catalogs[3:end]...], m.images, m.gaia;
+        maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0), register = RegisterOptions(exclude = ["img2"]))
     @test all(isfinite, t.epoch_x[[1, 3, 4, 5, 6]]) && t.epoch == [1, 1, 1, 2, 2, 2]
     @test all(abs.(t.dmag[isfinite.(t.dmag)]) .< 1)        # mmag: the magnitudes are the same in every image
     # the same maps to the last bit whatever BLAS's threads
@@ -159,11 +163,24 @@ end
     r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0))
     @test all(isapprox.(r.report.coarse[3], m.truth[3](200.5, 200.5); atol = 0.1))
     @test maxerr(r, m) < 0.03                     # the third image's far side rests on its own stars alone
-    # one image 0.1 mag fainter than the others: its offset from the band's mean is 0.1 (1 - 1/6) mag
+    # one image 0.1 mag fainter than the others: the band's offset is the median image's, so the image's is 0.1 mag and
+    # the others' 0
     m = mosaic()
     c3 = m.catalogs[3]; m.catalogs[3] = merge(c3, (; mag_F158 = c3.mag_F158 .+ 0.1))
     r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0))
-    @test isapprox(r.report.images.dmag[3], 100 * 5 / 6; atol = 3) && all(d -> isapprox(d, -100 / 6; atol = 3), r.report.images.dmag[[1, 2, 4, 5, 6]])
+    @test isapprox(r.report.images.dmag[3], 100; atol = 3) && all(d -> isapprox(d, 0; atol = 3), r.report.images.dmag[[1, 2, 4, 5, 6]])
+    # an excluded image 3 mag off (as an exposure whose guiding failed can be) is measured, and moves no other image's offset
+    m = mosaic()
+    c3 = m.catalogs[3]; m.catalogs[3] = merge(c3, (; mag_F158 = c3.mag_F158 .+ 3.0))
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0),
+                        register = RegisterOptions(exclude = ["img3"]))
+    @test isapprox(r.report.images.dmag[3], 3000; atol = 3) && all(d -> isapprox(d, 0; atol = 3), r.report.images.dmag[[1, 2, 4, 5, 6]])
+    # a band with one image in the solve: it is the band's zero, and its excluded image is measured against it
+    m = mosaic(; ne = 2, offsets = [(0.0, 0.0), (0.0, 20.0)])
+    c2 = m.catalogs[2]; m.catalogs[2] = merge(c2, (; mag_F158 = c2.mag_F158 .+ 3.0))
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = AstrometryOptions(max_order = 2, snr_min = 20.0),
+                        register = RegisterOptions(exclude = ["img2"]))
+    @test isapprox(r.report.images.dmag[1], 0; atol = 1e-9) && isapprox(r.report.images.dmag[2], 3000; atol = 3)
 end
 
 @testset "Register: stars' motions" begin

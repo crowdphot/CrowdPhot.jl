@@ -178,14 +178,16 @@ function _plan_from(p)
 end
 
 _image_table(im) = Dict{String, Any}("name" => im.name, "dims" => collect(im.dims), "band" => string(im.band))
-_image_from(d) = (; name = String(d["name"]), dims = (Int(d["dims"][1]), Int(d["dims"][2])), band = Symbol(d["band"]))
+# with its `meta` (write_plan's `image_meta`) only when it has one, so a plan without them reads back as plan_tiles made it
+_image_from(d) = (im = (; name = String(d["name"]), dims = (Int(d["dims"][1]), Int(d["dims"][2])), band = Symbol(d["band"]));
+                  haskey(d, "meta") ? merge(im, (; meta = d["meta"])) : im)
 
 _hash(d) = bytes2hex(sha256(sprint(io -> TOML.print(io, d; sorted = true))))
 
 # Two kinds of hash.  A file's (integrity): its whole content in canonical form but the hash itself and the
 # CrowdPhot version, so any edit to any field is refused.  A tile's (identity, what lets a re-plan reuse a
 # finished tile): what its fit depends on, the plan table, its geometry and its cutouts, each with its image's
-# name, size and band looked up through the image table (a cutout holds only the index), and not the image's
+# name, size and band (and its `meta`, when it has one) looked up through the image table (a cutout holds only the index), and not the image's
 # index or the tile's number, cell, shard or mem_est, which a re-plan may change without changing the fit.
 # An image is identified by name only: its pixels, weights, WCS, PSF and flux_scale, the CrowdPhot version
 # and fit_tile's T are not hashed (see write_plan's docstring).
@@ -194,7 +196,12 @@ _content_hash(d) = _hash(Dict{String, Any}(k => v for (k, v) in d if k ∉ ("has
 _tile_hash(ptable, t, images) =
     _hash(Dict{String, Any}("plan" => ptable, "core" => t["core"], "padded" => t["padded"], "offset" => t["offset"],
                             "cutouts" => [(im = images[c["image"]]; Dict{String, Any}("name" => im["name"], "dims" => im["dims"], "band" => im["band"],
-                                                                                    "rows" => c["rows"], "cols" => c["cols"])) for c in t["cutouts"]]))
+                                                                                    "rows" => c["rows"], "cols" => c["cols"], (haskey(im, "meta") ? ("meta" => im["meta"],) : ())...))
+                                          for c in t["cutouts"]]))
+
+# the plan's pixel convention, stated in the index and the job file (the one a fit slices images by)
+_check_pixels(d, file) = get(d, "pixel_indices", nothing) == "1-based" ||
+    throw(ArgumentError("$file states pixel indices $(repr(get(d, "pixel_indices", nothing))); this CrowdPhot reads \"1-based\""))
 
 function _check_version(d, file)
     v = get(d, "version", nothing)
@@ -204,14 +211,15 @@ end
 # ---- the folder ----
 
 """
-    write_plan(dir, plan; shard_size = 256) -> String
+    write_plan(dir, plan; shard_size = 256, meta = nothing, image_meta = nothing, info = nothing) -> String
 
 Write `plan` (a [`plan_tiles`](@ref) result) as the plan folder `dir`, which must not exist, and
 return the plan's hash.  The folder holds
-- `plan.toml`, the index: the plan without its cutouts, with each tile's shard and hash;
+- `plan.toml`, the index: the plan without its cutouts, with each tile's shard and hash, and each cell's name, core
+  and whether it is uncovered;
 - `tiles/shard_<k>.toml`: up to `shard_size` tiles each, with their cutouts, the images those use and
   everything else a tile's fit needs, so a unit reads only its shard;
-- `jobs.toml`: one job per cell (an uncovered cell's job has no tiles), with each tile's shard, and
+- `jobs.toml`: one job per cell (an uncovered cell's job has no tiles), with the cell's name and each tile's shard, and
   the plan table every shard carries (what the fits need besides the tiles).
 Every value is written, `nothing` as `"nothing"`.  Each file carries a hash of its whole content (the
 index's is the plan's hash), and each tile an identity hash of what its fit depends on, which a re-plan
@@ -219,25 +227,40 @@ keeps for tiles it doesn't change.  The folder is written next to `dir` and rena
 complete folder is the signal that planning finished.  [`read_plan`](@ref) and [`read_job`](@ref) read
 it back, checking its version and hashes.
 
-A tile's identity hash knows each image only by its name, size and band, not by its contents: the
+`meta`, a table (a `Dict` of TOML values), is written in the plan table, so it is in every file and every tile's identity
+hash: what the fits depend on beyond the plan itself (a command line's precision, say), which [`read_plan`](@ref) and
+[`read_job`](@ref) return as `meta`.  `image_meta`, one table per image of `plan.images` (or `nothing`), is written in
+the image table and so is in the identity hash of every tile using that image (an image's calibration, say); the readers
+return it as each image's `meta`.  `info`, a table, is written in the index and the job file but in no identity hash:
+how the plan names things (the projection region, the reference the cells' names follow, say), which changes no fit.
+The readers return it as `info` (`nothing` without one).  The index and the job file state the pixel convention, `pixel_indices = "1-based"`:
+cutouts' `rows` and `cols` index the image's pixel array, and tiles' `core`, `padded` and `offset` the frame.
+
+Without `image_meta`, a tile's identity hash knows each image only by its name, size and band, not by its contents: the
 pixels, weights, WCS, PSF and `flux_scale` are not part of it, nor are the CrowdPhot version and
 `fit_tile`'s `T`.  So a re-plan reuses a finished tile's result even when an image it used has
 changed under the same name (re-reduced, re-aligned, recalibrated, or replaced in shared storage
 such as an S3 bucket that others write to).  Treat a name as a fixed version of an image, and re-fit
 from scratch, rather than reuse results, when inputs may have changed.
 """
-function write_plan(dir::AbstractString, plan; shard_size::Integer = 256)
+function write_plan(dir::AbstractString, plan; shard_size::Integer = 256, meta::Union{Nothing, AbstractDict} = nothing,
+                    image_meta::Union{Nothing, AbstractVector} = nothing, info::Union{Nothing, AbstractDict} = nothing)
     ispath(dir) && throw(ArgumentError("$dir exists: a plan folder is written once (re-plan into a new folder)"))
     shard_size > 0 || throw(ArgumentError("shard_size must be positive"))
     # (a Dict's values in a read_job result, and an all-uncovered plan has no tiles, which is fine)
     all(t -> hasproperty(t, :cutouts), plan.tiles) ||
         throw(ArgumentError("write_plan needs plan_tiles' result: read_plan and read_job don't keep every tile's cutouts (copy the folder, or re-plan)"))
     ptable = _plan_table(plan)
+    meta === nothing || (ptable["meta"] = Dict{String, Any}(meta))
     images = [_image_table(im) for im in plan.images]
+    if image_meta !== nothing
+        length(image_meta) == length(images) || throw(ArgumentError("image_meta must be one table per image, got $(length(image_meta)) for $(length(images))"))
+        foreach((im, m) -> im["meta"] = Dict{String, Any}(m), images, image_meta)
+    end
     shard(k) = cld(k, shard_size)
     entries = map(enumerate(plan.tiles)) do (k, t)
         e = Dict{String, Any}("tile" => k, "core" => _range.(collect(t.core)), "padded" => _range.(collect(t.padded)), "offset" => collect(t.offset),
-                              "cell" => t.cell, "mem_est" => t.mem_est, "shard" => shard(k),
+                              "cell" => t.cell, "mem_est" => t.mem_est, "mem_ests" => t.mem_ests, "shard" => shard(k),
                               "cutouts" => [Dict{String, Any}("image" => c.image, "rows" => _range(c.rows), "cols" => _range(c.cols)) for c in t.cutouts])
         e["hash"] = _tile_hash(ptable, e, images)
         e
@@ -245,12 +268,17 @@ function write_plan(dir::AbstractString, plan; shard_size::Integer = 256)
     index = Dict{String, Any}("version" => PLAN_VERSION, "crowdphot" => string(pkgversion(CrowdPhot)), "plan" => ptable, "images" => images,
                               "N" => _toml(plan.N), "M" => _toml(plan.M), "tile_size" => _toml(plan.tile_size),
                               "excluded" => [Dict{String, Any}("name" => x.name, "reason" => x.reason) for x in plan.excluded],
-                              "cells" => [_range.(collect(c)) for c in plan.cells], "uncovered" => collect(plan.uncovered),
-                              "tiles" => [Dict{String, Any}(k => e[k] for k in ("tile", "core", "padded", "offset", "cell", "mem_est", "shard", "hash")) for e in entries])
+                              "pixel_indices" => "1-based",
+                              "cells" => [Dict{String, Any}("name" => n, "core" => _range.(collect(c)), "uncovered" => k in plan.uncovered)
+                                          for (k, (c, n)) in enumerate(zip(plan.cells, plan.cell_names))],
+                              "tiles" => [Dict{String, Any}(k => e[k] for k in ("tile", "core", "padded", "offset", "cell", "mem_est", "mem_ests", "shard", "hash")) for e in entries])
+    info === nothing || (index["info"] = Dict{String, Any}(info))
     index["hash"] = _content_hash(index)
-    jobs = Dict{String, Any}("version" => PLAN_VERSION, "plan_hash" => index["hash"], "plan" => ptable,
+    jobs = Dict{String, Any}("version" => PLAN_VERSION, "plan_hash" => index["hash"], "plan" => ptable, "pixel_indices" => "1-based",
                              "jobs" => [(ks = [k for (k, t) in enumerate(plan.tiles) if t.cell == c];
-                                         Dict{String, Any}("cells" => [c], "tiles" => ks, "shards" => shard.(ks))) for c in eachindex(plan.cells)])
+                                         Dict{String, Any}("cells" => [c], "cell_names" => [plan.cell_names[c]], "tiles" => ks, "shards" => shard.(ks)))
+                                        for c in eachindex(plan.cells)])
+    info === nothing || (jobs["info"] = index["info"])
     jobs["hash"] = _content_hash(jobs)
     # without trailing separators, dirname would give the target itself ("a/plan/" -> "a/plan") and basename ""
     target = rstrip(abspath(dir), ['/', '\\'])
@@ -284,7 +312,7 @@ end
 
 The plan in folder `dir` (see [`write_plan`](@ref)) from its index, without cutouts: the fields of
 [`plan_tiles`](@ref)'s result, its tiles with their `shard` and `hash` in place of `cutouts`, plus the
-plan's `hash`.  This is what [`merge_tiles`](@ref), reports and inspection need.  Throws if the index's
+plan's `hash` and `write_plan`'s `meta` and `info` (each `nothing` without one).  This is what [`merge_tiles`](@ref), reports and inspection need.  Throws if the index's
 version is not this CrowdPhot's or its content doesn't match its hash (an edited or damaged file:
 re-plan).
 """
@@ -293,26 +321,29 @@ function read_plan(dir::AbstractString)
     d = TOML.parsefile(file)
     _check_version(d, file)
     _content_hash(d) == d["hash"] || throw(ArgumentError("$file doesn't match its hash: edited or damaged; re-plan"))
+    _check_pixels(d, file)
     p = _plan_from(d["plan"])
     sentinel(v) = v == "nothing" ? nothing : Int(v)
     tiles = map(enumerate(d["tiles"])) do (k, t)
         t["tile"] == k || throw(ArgumentError("$file: tile $(t["tile"]) is in place $k"))
         padded = Tuple(_range_from.(t["padded"])); offset = (Int(t["offset"][1]), Int(t["offset"][2]))
         (; core = Tuple(_range_from.(t["core"])), padded, offset, frame = _tile_frame(p.frame, padded, offset), cell = Int(t["cell"]),
-           mem_est = Float64(t["mem_est"]), shard = Int(t["shard"]), hash = String(t["hash"]))
+           mem_est = Float64(t["mem_est"]), mem_ests = Float64.(t["mem_ests"]), shard = Int(t["shard"]), hash = String(t["hash"]))
     end
     return (; N = sentinel(d["N"]), M = sentinel(d["M"]), tile_size = sentinel(d["tile_size"]), p.overlap, p.bands, p.options, p.products,
+            meta = get(d["plan"], "meta", nothing), info = get(d, "info", nothing),
             p.coadd_options, p.product_eltype, p.columns, p.frame, images = [_image_from(im) for im in d["images"]],
             excluded = [(; name = String(x["name"]), reason = String(x["reason"])) for x in d["excluded"]],
-            cells = [Tuple(_range_from.(c)) for c in d["cells"]], uncovered = Int.(d["uncovered"]), tiles, hash = String(d["hash"]))
+            cells = [Tuple(_range_from.(c["core"])) for c in d["cells"]], cell_names = [String(c["name"]) for c in d["cells"]],
+            uncovered = [k for (k, c) in enumerate(d["cells"]) if c["uncovered"]], tiles, hash = String(d["hash"]))
 end
 
 """
     read_job(dir, j) -> NamedTuple
 
 Job `j` of the plan folder `dir` (see [`write_plan`](@ref)) from the job file and the shards it names,
-without reading the index: `(; job, cells, plan_hash, overlap, bands, options, products, coadd_options,
-product_eltype, frame, images, tiles)`.  `tiles` maps each of the job's tile numbers to the tile as
+without reading the index: `(; job, cells, cell_names, plan_hash, overlap, bands, options, products, meta, info,
+coadd_options, product_eltype, frame, images, tiles)`.  `tiles` maps each of the job's tile numbers to the tile as
 [`plan_tiles`](@ref) made it, cutouts included, plus its identity `hash` (which [`fit_tile`](@ref)
 records in its result, for [`merge_tiles`](@ref) to match it by), and `images` maps the plan index of each image its
 cutouts use to `(; name, dims, band)`, so a unit loads those files by name.  The result stands in for
@@ -324,6 +355,7 @@ function read_job(dir::AbstractString, j::Integer)
     jd = TOML.parsefile(jfile)
     _check_version(jd, jfile)
     _content_hash(jd) == jd["hash"] || throw(ArgumentError("$jfile doesn't match its hash: edited or damaged; regroup or re-plan"))
+    _check_pixels(jd, jfile)
     1 <= j <= length(jd["jobs"]) || throw(ArgumentError("$jfile has jobs 1 to $(length(jd["jobs"])), not $j"))
     job = jd["jobs"][j]
     want = Int.(job["tiles"])
@@ -346,12 +378,13 @@ function read_job(dir::AbstractString, j::Integer)
             cutouts = [(; image = Int(c["image"]), name = String(imtab[Int(c["image"])]["name"]), rows = _range_from(c["rows"]), cols = _range_from(c["cols"]))
                        for c in t["cutouts"]]
             tiles[k] = (; core = Tuple(_range_from.(t["core"])), padded, offset, frame = _tile_frame(p.frame, padded, offset), cell = Int(t["cell"]),
-                          mem_est = Float64(t["mem_est"]), cutouts, hash = String(t["hash"]))
+                          mem_est = Float64(t["mem_est"]), mem_ests = Float64.(t["mem_ests"]), cutouts, hash = String(t["hash"]))
             for c in cutouts; images[c.image] = _image_from(imtab[c.image]); end
         end
     end
     missed = setdiff(want, keys(tiles))
     isempty(missed) || throw(ArgumentError("job $j's tiles $missed are not in the shards it names"))
-    return (; job = Int(j), cells = Int.(job["cells"]), plan_hash = String(jd["plan_hash"]), p.overlap, p.bands, p.options, p.products,
+    return (; job = Int(j), cells = Int.(job["cells"]), cell_names = String.(job["cell_names"]), plan_hash = String(jd["plan_hash"]), p.overlap, p.bands,
+            p.options, p.products, meta = get(jd["plan"], "meta", nothing), info = get(jd, "info", nothing),
             p.coadd_options, p.product_eltype, p.columns, p.frame, images, tiles)
 end

@@ -92,7 +92,7 @@ table, writes beside it):
 | File | Content |
 |:--|:--|
 | `catalog.parquet` | the catalog (below) |
-| `record.toml` | as every stage's ([rules](@ref cli)), with no backend, plus a `[query]` table (below) |
+| `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), with no backend, plus a `[query]` table (below) |
 
 The record's `[query]` table:
 

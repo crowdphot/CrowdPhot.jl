@@ -1535,7 +1535,8 @@ the per-image fit's rules (`fit_offsets`), re-linearized while the linear positi
 function fit_excluded(R, e, st, o; warn!)
     nt = R.nt; K = R.K; Θe = copy(R.Θlin); Θ0e = R.Θlin[:, e]          # its start: the coarse shift, or none
     ds = [i for i in eachindex(R.img) if R.img[i] == e && R.star[i] > 0 && isfinite(st.x[R.star[i]][1])]
-    isempty(ds) && throw(ArgumentError("excluded image $(R.names[e]): none of its stars has a position from the solve or the reference, so it can't be fitted"))
+    isempty(ds) && throw(ArgumentError("excluded image $(R.names[e]): none of its stars has a position from the solve or the reference, so it can't be " *
+                                       "fitted or given a map; remove it from the run's images ([images].list) to leave it out of every stage"))
     local fo, r
     for pass in 1:3
         # the whole increment from the start, at the current linearization (Gauss-Newton), so that its order is the fit's
@@ -1675,17 +1676,22 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
     end
     band = ro.band_check && length(unique(R.bands[.!R.excluded])) > 1 ? check(R.bands) : fill((NaN, NaN), ne)
     epoch = ro.epoch_check && maximum(epoch_id) > 1 ? check(epoch_id) : fill((NaN, NaN), ne)
-    # photometric offsets: each detection's magnitude minus its star's mean in its band (itself included, so that for a
-    # star in every image the offsets are the images' own offsets from the band's mean; a leave-one-out mean would scale
-    # them by N/(N - 1)), for stars with two detections or more in the band
+    # photometric offsets: each detection's magnitude minus its star's mean in its band over the solve's images (itself
+    # included, so that for a star in every image the offsets are the images' own offsets from the band's mean; a
+    # leave-one-out mean would scale them by N/(N - 1)), for stars with two detections or more in the band, one at least
+    # in the solve (a band with one image in the solve measures its excluded images against it).  Excluded images are
+    # measured against those means and kept out of them, and out of the band's offset, the median over the solve's images:
+    # an excluded image is often one that failed (an exposure whose guiding failed was 4 mag off), and one such in a band's
+    # mean shifted every other image's offset, and so its flux scale, by 0.08 mag
     off = fill(NaN, n)
     for m in R.members, i in m
         isfinite(R.mag[i]) || continue
-        same = [R.mag[j] for j in m if R.bands[R.img[j]] == R.bands[R.img[i]] && isfinite(R.mag[j])]
-        length(same) >= 2 && (off[i] = R.mag[i] - mean(same))
+        inband = [j for j in m if R.bands[R.img[j]] == R.bands[R.img[i]] && isfinite(R.mag[j])]
+        kept = [R.mag[j] for j in inband if !R.excluded[R.img[j]]]
+        length(inband) >= 2 && !isempty(kept) && (off[i] = R.mag[i] - mean(kept))
     end
     raw = [let v = [off[i] for i in byimg[e] if isfinite(off[i])]; isempty(v) ? NaN : median(v) end for e in 1:ne]
-    bandmean = Dict(b => (v = filter(isfinite, raw[R.bands .== b]); isempty(v) ? NaN : mean(v)) for b in unique(R.bands))
+    bandmean = Dict(b => (v = filter(isfinite, raw[(R.bands .== b) .& .!R.excluded]); isempty(v) ? NaN : median(v)) for b in unique(R.bands))
     dmag = fill(NaN, ne); dmag_err = fill(NaN, ne); dmag_bf = fill(NaN, ne); dmag_rms = fill(NaN, ne); dmag_rms_bright = fill(NaN, ne); n_bright = zeros(Int, ne)
     for e in 1:ne
         ii = [i for i in byimg[e] if isfinite(off[i])]

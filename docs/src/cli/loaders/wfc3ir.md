@@ -67,10 +67,8 @@ STScI's encircled-energy table puts there for the image's band [Hartig2009](@cit
 does not reach that circle is an error: a model or a bootstrap needs a `size` of at least about 5.5 px divided by its
 FWHM. The totals are only as accurate as STScI's table beyond 0.705″. With `total_fluxes = false`, a PSF is used in its
 own normalization, as for a PSF a user has already calibrated. When `total_fluxes = true`, the record holds the radius
-(arcsec), the encircled energy, and each node's multiplicative factor (`psf_calibration`). PSF refinement keeps its own
-window's sums rather than the circle's, so the record also gives the factor that would calibrate each refined node anew
-(`node_scale_after_refinement`, within 0.1% of 1 on real data). The written `psf.fits` is in the normalization the fit
-started from, the calibration undone.
+(arcsec), the encircled energy, and each node's multiplicative factor (`psf_calibration`). After a refined fit, the fluxes are corrected for the refinement as
+[Refinement during the fit](@ref cli_psf_refine) describes.
 
 The image's starting PSF is chosen by the stage that fits it, `[photometry.image.psf]`
 ([The starting PSF](@ref cli_starting_psf)); by default it is the reference set's PSF for the image's band, J.

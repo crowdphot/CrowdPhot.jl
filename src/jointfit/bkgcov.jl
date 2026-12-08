@@ -120,7 +120,7 @@ function _bc_estimate(st, θh, o, h)
     eps2 = zeros(B)
     # E[r²w - 1] = ε² x with x = w Σ(fP)², by least squares over the pixels with x > 1, pixels beyond 6σ of the noise
     # rejected.  shortcut: the rejection censors model errors above 6σ, so ε² is low where ε² x ≫ 36; standardizing
-    # it by 1 + ε² x instead ran away on the real M13 data (ε² from 5e-4 to 0.07, worse precision), and robust
+    # it by 1 + ε² x instead ran away on real crowded-field data (ε² from 5e-4 to 0.07, worse precision), and robust
     # estimators find the same large values: the diagonal form, not the estimator, is the limit.
     sxy = zeros(E); sxx = zeros(E)                 # per image, then per band
     Threads.@threads for e in 1:E

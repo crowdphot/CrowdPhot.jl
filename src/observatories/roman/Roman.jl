@@ -18,11 +18,12 @@ using StructArrays: StructArray
 using ..CrowdPhot: correlate, image_name, _iso_time, _calendar_mjd, _datetime, _tai_mjd, _tai_to_utc, _calibrate_nodes
 import ..CrowdPhot.PSF
 using ..CrowdPhot.PSF: ImagePSF, GriddedPSFModel
-using ..CrowdPhot.Joint: TanGrid, grid_to_world
+using ..CrowdPhot.Joint: TanGrid, grid_to_world, world_to_grid
 using ..CrowdPhot.Sky: sky_map
 
 export DQ_FLAGS, dq_mask_value, parse_dq_mask, load_l2, load_area, crds_gridded_epsf, is_crds_epsf,
-    jansky_per_flux_unit, abvega_offset, ProjectionRegion, projection_regions, projection_region, region_to_world, skycells
+    jansky_per_flux_unit, abvega_offset, ProjectionRegion, projection_regions, projection_region, region_to_world, skycells, region_name,
+    skycell_name, parse_skycell, skycell_at, skycell_frame, skycell_core
 
 include("optics.jl")      # first: photom.jl's calibration radius is in its pixel scale
 include("dq.jl")

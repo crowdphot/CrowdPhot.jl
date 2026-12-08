@@ -317,6 +317,20 @@ function scale_nodes(psf::GriddedPSFModel, scale::AbstractVector)
 end
 
 """
+    interpolate_nodes(psf, values, y, x) -> Real
+
+`values`, one per node of `psf` (a `GriddedPSFModel`, in `psf.psfs`' order), interpolated at the position `(y, x)` with
+the weights the model blends its nodes by there; for an `ImagePSF`, the same everywhere, its one value.  A per-node
+quantity, such as the factors of a calibration ([`scale_nodes`](@ref)), so takes the value it has for a source at
+`(y, x)`.
+"""
+interpolate_nodes(psf::ImagePSF, values::AbstractVector, y, x) = only(values)
+function interpolate_nodes(psf::GriddedPSFModel, values::AbstractVector, y, x)
+    length(values) == length(psf.psfs) || throw(DimensionMismatch("values has $(length(values)) entries, and the PSF $(length(psf.psfs)) nodes"))
+    return sum(w * values[i] for (i, w) in _grid_corners(psf, y, x) if w != 0)
+end
+
+"""
     shift_nodes(psf, (dy, dx)) -> psf
 
 `psf` with its nodes' positions moved by `(dy, dx)`, its node PSFs and fit parameters kept.  A PSF whose nodes are

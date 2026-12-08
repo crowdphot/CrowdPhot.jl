@@ -123,6 +123,31 @@ and `λ` the filter's short-wavelength edge. For F062, 2.36 m × 5.33e-7 / 0.48 
 It is the `band_limit` of the PSF bootstrap's band prior ([`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf)):
 for F146, 1.36 cycles per pixel; F158, 0.91; F087, 1.66.
 
+## The skymap
+
+The Roman skymap divides the sky into 4058 projection regions of about 3.2°, each a gnomonic projection holding a lattice
+of skycells of 4.6′ (5000 pixels of 0.055″), whose 4.4′ cores tile the region ([`projection_regions`](@ref),
+[`skycells`](@ref)). The command line's [`plan`](@ref cli_plan) reports sources by skycell core: [`skycell_at`](@ref)
+finds the cell holding a sky position (in the region whose bounds hold it), and [`skycell_frame`](@ref) is a region's
+north-up frame at a whole number of pixels per core, on which [`skycell_core`](@ref) gives each cell's core as a
+block of whole pixels, so that tiles of neighboring cells stitch exactly. The skymap is that of the CRDS reference
+`roman_wfi_skycells_0002.asdf` (`SKYCELLS_REFERENCE`), whose cells' pixel x runs west (`vparity = -1`): a name's `x` counts
+cells west of the region's tangent point and its `y` cells north, each from 50.
+
+```@docs
+ProjectionRegion
+projection_regions
+projection_region
+region_to_world
+skycells
+region_name
+skycell_name
+parse_skycell
+skycell_at
+skycell_frame
+skycell_core
+```
+
 ## Public API
 
 ```@docs

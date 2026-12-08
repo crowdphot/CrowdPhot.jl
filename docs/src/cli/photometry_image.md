@@ -5,7 +5,7 @@
     Items marked **Open** are not decided.
 
 ```
-crowdphot photometry image <config.toml> [--image k]
+crowdphot photometry image <config.toml> [--image k | --task i/n]
 ```
 
 Photometry of each image alone: detection, PSF fitting and PSF refinement, then, given a reference catalog, the
@@ -89,7 +89,7 @@ the stage.
 - **One process for every image**: `crowdphot photometry image config.toml`. It fits the images one after another and
   skips those already finished.
 - **Several processes, each running the whole stage**: the same command, started `n` times. Each process takes the next
-  image no other process has claimed ([claims](@ref cli)), so together they work through the list as a pool, each
+  image no other process has claimed ([claims](@ref cli_runs)), so together they work through the list as a pool, each
   paying its start-up cost once. A process that finds an image claimed moves on, and at the end waits one interval
   (60 seconds) on the claims it found, to take over any whose process died.
 - **A fixed set of images per process**: `crowdphot photometry image config.toml --task i/n`, with `i` from 1 to `n`.
@@ -419,6 +419,75 @@ keeps that error; a bootstrapped start had it right (within 0.7%), and the `fit_
 crowded fields refining beyond `fit_rad` diverged over many passes, the fit seeing the wings only through the
 neighbors' subtraction; it remains an option.
 
+```@setup refine_window
+using CrowdPhot, CairoMakie
+using CrowdPhot.PSF: CircularMoffatPSF, evaluate
+
+# A model PSF (a Moffat, not the observatory's) sampled on a 4x oversampled grid, with the default refinement window
+# (fit_rad = 3 px), a wider one whose refined region's corners leave the calibration circle, and that circle.
+os = 4                                        # samples per native pixel
+reach = 2 / os                                # the interpolation's reach beyond the window: 2 samples, in native px
+fit_rad = 3                                   # JointFitOptions' default, the window's default
+blue, green, verm = "#0072B2", "#009E73", "#D55E00"   # Okabe-Ito
+panels = [(; name = "WFC3/IR", fwhm = 1.2, radius = 0.705, scale = 0.128243, wide = 4, half = 7.5, ticks = -6:2:6),
+          (; name = "Roman", fwhm = 1.3, radius = 1.32, scale = 0.11, wide = 9, half = 14.5, ticks = -12:4:12)]
+
+fig = Figure(size = (900, 570), fontsize = 15)
+for (k, p) in enumerate(panels)
+    r_px = p.radius / p.scale                 # the calibration radius in native px
+    offs = -p.half:1/os:p.half                # sample offsets from the center (native px)
+    m = CircularMoffatPSF(; y = 0.0, x = 0.0, fwhm = p.fwhm, beta = 2.5, flux = 1.0, bkg = 0.0)
+    stamp = [evaluate(m, dy, dx) for dy in offs, dx in offs]   # (y, x)
+    rel = log10.(max.(stamp ./ maximum(stamp), 1e-5))
+    corners(w) = round(sqrt(2) * (w + reach); digits = 2)   # the refined region's corners' distance from the center
+    sub = rich("calibration circle r = $(p.radius)″ ($(round(r_px; digits = 1)) px)\n",
+               rich("window $fit_rad px: corners at $(corners(fit_rad)) px", color = green), ";  ",
+               rich("window $(p.wide) px: $(corners(p.wide)) px", color = verm))
+    ax = Axis(fig[1, k]; aspect = DataAspect(), limits = (-p.half, p.half, -p.half, p.half), xticks = p.ticks, yticks = p.ticks,
+              xlabel = "x offset (native px)", ylabel = k == 1 ? "y offset (native px)" : "", title = p.name, subtitle = sub)
+    heatmap!(ax, offs, offs, permutedims(rel); colormap = :Greys, colorrange = (-5, 0))
+    arc = range(0, 2 * pi; length = 200)
+    lines!(ax, r_px .* cos.(arc), r_px .* sin.(arc); color = blue, linewidth = 3)
+    for (w, col) in ((fit_rad, green), (p.wide, verm))
+        poly!(ax, Rect2f(-w, -w, 2w, 2w); color = :transparent, strokecolor = col, strokewidth = 2.5)
+        e = w + reach
+        lines!(ax, [-e, e, e, -e, -e], [-e, -e, e, e, -e]; color = col, linewidth = 2, linestyle = :dash)
+        marker = sqrt(2) * e < r_px ? :circle : :xcross
+        scatter!(ax, [-e, e, e, -e], [-e, -e, e, e]; color = col, marker, markersize = 13, strokecolor = :white, strokewidth = 1)
+    end
+end
+Colorbar(fig[1, 3]; colormap = :Greys, limits = (-5, 0), label = "log₁₀ (PSF / peak)", height = Relative(0.7))
+Legend(fig[2, 1:3], [LineElement(color = blue, linewidth = 3), PolyElement(color = :transparent, strokecolor = green, strokewidth = 2.5),
+                     PolyElement(color = :transparent, strokecolor = verm, strokewidth = 2.5), LineElement(color = :black, linestyle = :dash, linewidth = 2),
+                     MarkerElement(marker = :circle, color = :black, markersize = 11), MarkerElement(marker = :xcross, color = :black, markersize = 11)],
+       ["calibration circle", "default refinement window (fit_rad = 3 px)", "wider refinement window",
+        "refined region (window + interpolation reach)", "refined region's corner inside the circle", "refined region's corner outside the circle"];
+       nbanks = 2, framevisible = false, labelsize = 14, rowgap = 0, tellwidth = false)
+rowsize!(fig.layout, 1, Aspect(1, 1))   # square panels
+```
+
+```@example refine_window
+fig # hide
+```
+
+*The refinement window against the encircled-energy calibration circle, for WFC3/IR (left) and Roman (right), drawn over a model PSF (a Moffat with a FWHM of 1.2 and 1.3 px, not the observatory's PSF) on a 4× oversampled grid. The refined region (dashed) is the window plus the interpolation's reach of 2 samples, half a pixel at 4×, so its corners are √2 (`window` + 0.5) px from the center. With the default window, `fit_rad` = 3 px, the corners are 4.95 px out, inside both circles, and the flux calibration is unaffected. A 4 px window on WFC3/IR and a 9 px window on Roman put the corners outside the circle, where refinement can move light across it.*
+
+**Refinement with a calibrated PSF.** A loader that calibrates the starting PSF for total fluxes (e.g.,
+[Roman](@ref cli_roman_loader), [WFC3/IR](@ref cli_wfc3ir_loader)) scales it so that its light within a circle is the
+observatory's encircled energy. Refinement keeps the light within its own window, not within that circle; therefore,
+if the refinement window reaches beyond the radius at which the encircled energy normalization is defined, the refinement
+may redistribute light between the interior and exterior of that circle, which affects the flux calibration. Generally
+we recommend keeping the refined region's corners inside the circle for this reason: the region is the window plus the
+interpolation's reach, 2 samples of the PSF's grid (half a pixel at 4× oversampling), so at 4× its corners are
+√2 (`window` + 0.5) px from the center. In the event you wish to
+refine the PSF outside the calibration radius, we perform an approximate re-calibration, exact at the PSF's nodes (and for
+PSFs without spatial variation), where each source's flux
+(and its error, `qfit`, and `qfit_expected`) is divided by the factor that calibrates the
+refined PSF anew at its position: this factor is the record's `node_scale_after_refinement`, interpolated between nodes as the PSF is,
+with the range applied returned as `flux_correction`. The factor is 1 while the refined region stays inside the circle, as it does by
+default. A node's factor more than 0.1% from 1 warns that the fluxes are only approximately calibrated. The written `psf.fits` is
+in the normalization the fit started from, the calibration undone ([`psf.fits`](@ref cli_psf_output)).
+
 The bootstrap's refinement defaults (at most 15 fits, the 1e-3 stop, the band prior at 1e-4 of the peak per Fourier
 coefficient, the refinement's robust weights with a model error of 0.2%) were validated on simulated Roman images
 whose PSF is known and on real Roman images of a dense star cluster, one exposure and six of one detector at a time:
@@ -445,7 +514,7 @@ stage; it has no keys of its own. Its `max_order` defaults to 3.
 | `catalog.parquet` | the image's sources (below) |
 | `psf.fits` | the ePSF fitted, as an STPSF grid ([below](@ref cli_psf_output)) |
 | `astrometry.toml` | with a reference catalog: the polynomial correction (below) |
-| `record.toml` | as every stage's (the [rules](@ref cli)), plus the image's calibration (Jy per data unit), the PSF it started from (its file and content hash, or for Roman the CRDS file, spectral type and defocus), CRDS files, `pixel_origin`, the band, the image's epoch ([its loader's](@ref cli_images_epoch)), convergence, and the astrometric fit's statistics |
+| `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), plus the image's calibration (Jy per data unit), the PSF it started from (its file and content hash, or for Roman the CRDS file, spectral type and defocus), CRDS files, `pixel_origin`, the band, the image's epoch ([its loader's](@ref cli_images_epoch)), convergence, and the astrometric fit's statistics |
 | `history.parquet` | one row per detection pass |
 | `psf_stars.parquet` | with PSF refinement: one row per star of the last refinement step, by its `source_id` ([below](@ref cli_photometry_image_refine)) |
 | `refine.parquet`, `refine_profiles.parquet` | with PSF refinement: each step's statistics, and its residual profiles ([below](@ref cli_photometry_image_refine)) |
@@ -465,8 +534,8 @@ they read STPSF's own:
   is the PSF the fit started from. Without refinement, `WINDOW` is 0.
 - Each stamp is in the normalization the fit started from ([PSF files](@ref cli_psf_files)), so the file can start
   another fit as it is. For a loader that calibrates its PSF for total fluxes (e.g., [Roman](@ref cli_roman_loader)),
-  multiply each node by the record's `psf_calibration.node_scale` to get the PSF the catalog's fluxes were measured
-  with.
+  multiply each node by the record's `psf_calibration.node_scale`, and after a refined fit by its
+  `node_scale_after_refinement` too, to get the PSF the catalog's fluxes are calibrated to.
 - Further HDUs may follow the primary one; the readers above read only the primary HDU.
 
 The PSF the fit started from is not repeated here: the record names it. photutils reads the file with

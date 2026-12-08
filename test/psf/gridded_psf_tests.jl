@@ -28,6 +28,18 @@ using Test
     @test CrowdPhot.PSF.shift_nodes(p, (3, -2)) === p      # the same everywhere: no nodes to move
 end
 
+@testset "interpolate_nodes" begin
+    nodes = [CircularGaussianPRF(y = 0.0, x = 0.0, fwhm = 2.0, flux = 1.0, bkg = 0.0) for _ in 1:4]
+    g = GriddedPSFModel(nodes, [0.0, 0.0, 10.0, 10.0], [0.0, 10.0, 0.0, 10.0])
+    v = [1.0, 2.0, 3.0, 4.0]
+    # each node's own value at it, the bilinear blend between, the nearest edge's beyond the grid (as the PSF blends)
+    @test CrowdPhot.PSF.interpolate_nodes(g, v, 0.0, 0.0) == 1.0 && CrowdPhot.PSF.interpolate_nodes(g, v, 10.0, 10.0) == 4.0
+    @test CrowdPhot.PSF.interpolate_nodes(g, v, 5.0, 5.0) ≈ 2.5 && CrowdPhot.PSF.interpolate_nodes(g, v, 2.0, 7.0) ≈ 0.8 * (0.3 * 1 + 0.7 * 2) + 0.2 * (0.3 * 3 + 0.7 * 4)
+    @test CrowdPhot.PSF.interpolate_nodes(g, v, -5.0, 0.0) ≈ 1.0
+    @test_throws DimensionMismatch CrowdPhot.PSF.interpolate_nodes(g, v[1:3], 1.0, 1.0)
+    @test CrowdPhot.PSF.interpolate_nodes(ImagePSF(ones(9, 9); oversampling = 1), [1.5], 3.0, 4.0) == 1.5
+end
+
 @testset "GriddedPSFModel construction and validation" begin
     psfs4 = [GaussianPRF(y = 0.0, x = 0.0, y_fwhm = 3.0, x_fwhm = 3.0, theta = 0.0, flux = 1.0, bkg = 0.0) for _ in 1:4]
     gy4 = [0.0, 0.0, 10.0, 10.0]
