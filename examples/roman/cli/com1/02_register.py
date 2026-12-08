@@ -9,13 +9,13 @@ Run it after `crowdphot register config.toml`. Writes figures/register.pdf, five
    detections with the fitted error floor, the band check, and the photometric offset.
 2. Relative astrometry against S/N: each detection minus the mean of its star's other detections, by band, with the
    scatter in S/N bins and the error the solve gives the detections.
-3. The same residuals in detail, per band: their 2-D distributions in three S/N ranges, and the offset against the
-   sub-pixel phase.
+3. The same residuals in detail, per band: their 2-D distributions in three S/N ranges, each image's offset per S/N
+   bin, and the offset against the sub-pixel phase.
 4. The same residuals across the detector: the median per cell, as arrows. Structure that remains is distortion the
    maps don't model.
 5. Against Gaia DR3, before and after register: the Gaia-matched detections through photometry image's maps (each
    fitted to Gaia alone) and through register's, each through the image's WCS, minus Gaia at the image's epoch: per
-   image the scatter and the median offset, and across the detector the median per cell.
+   image the scatter and the median offset.
 
 Needs numpy, matplotlib, pandas, pyarrow, asdf, asdf-astropy, gwcs, and lz4 (Python 3.11 or later, for tomllib).
 """
@@ -151,12 +151,14 @@ def clipped_stats(d, clip=3.0):
 
 
 def page_distributions(pdf, m, imgs, order):
-    """The WFC3/IR examples' layout: per band, the (δx, δy) distributions in three S/N ranges, and the offset against
-    the sub-pixel phase."""
+    """The WFC3/IR examples' layout: per band, the (δx, δy) distributions in three S/N ranges, each image's offset per
+    S/N bin, and the offset against the sub-pixel phase."""
     sbins = ((SNR_MIN, 150.0), (150.0, 400.0), (400.0, np.inf))
+    edges = np.array([SNR_MIN, 100, 200, 400, 800, np.inf])
+    xc = np.array([1.4 * edges[i] if np.isinf(edges[i + 1]) else np.sqrt(edges[i] * edges[i + 1]) for i in range(len(edges) - 1)])
     floor = dict(zip(imgs.image, imgs.floor))
     sn = lambda lo, hi: f"S/N ≥ {lo:g}" if np.isinf(hi) else f"S/N {lo:g}-{hi:g}"
-    fig, axs = plt.subplots(4, len(order), figsize=(4.4 * len(order), 17), constrained_layout=True, squeeze=False)
+    fig, axs = plt.subplots(6, len(order), figsize=(4.4 * len(order), 24), constrained_layout=True, squeeze=False)
     for k, b in enumerate(order):
         d = m[(m.band == b) & (m.snr >= SNR_MIN) & np.isfinite(m.dx_int)]
         dx, dy, snr = 1e3 * d.dx_int.values, 1e3 * d.dy_int.values, d.snr.values
@@ -177,7 +179,24 @@ def page_distributions(pdf, m, imgs, order):
             sm = np.sqrt(sq**2 + fl**2)
             ax.set_title(f"{b}, {sn(lo, hi)}: N {n}\nclipped rms (δy, δx) ({rms[1]:.1f}, {rms[0]:.1f}) mpx\n"
                          f"median quoted σ {np.median(sq):.1f}, floor {np.median(fl):.1f}; total {np.median(sm):.1f} mpx", fontsize=9)
-        ax = axs[3, k]
+        # each image's median offset per S/N bin minus the band's mean: offsets that depend on brightness spread the lines
+        ims = np.unique(d.image.values)
+        for row, v, lab in ((3, dy, "δy"), (4, dx, "δx")):
+            M = np.full((len(ims), len(edges) - 1), np.nan)
+            for a, im in enumerate(ims):
+                for q in range(len(edges) - 1):
+                    j = (d.image.values == im) & (snr >= edges[q]) & (snr < edges[q + 1])
+                    if j.sum() >= 20:
+                        M[a, q] = np.median(v[j])
+            M -= np.nanmean(M, axis=0)
+            spread = np.sqrt(np.nanmean(M**2, axis=0))
+            ax = axs[row, k]
+            for a in range(len(ims)):
+                ax.plot(xc, M[a], color="k", alpha=0.4, lw=0.8)
+            ax.axhline(0, color="r", ls=":")
+            ax.set_xscale("log"); ax.set_xlabel("S/N"); ax.xaxis.set_minor_formatter(NullFormatter()); k == 0 and ax.set_ylabel(f"image median {lab} - band mean (mpx)")
+            ax.set_title(f"{lab}: rms over images per S/N bin " + " / ".join(f"{x:.1f}" for x in spread), fontsize=9)
+        ax = axs[5, k]
         pe = np.linspace(-0.5, 0.5, 9); pc = (pe[:-1] + pe[1:]) / 2
         for v, pos, lab, col in ((dy, d.y.values, "δy vs y phase", "royalblue"), (dx, d.x.values, "δx vs x phase", "darkorange")):
             ph = pos - np.round(pos)
@@ -192,7 +211,8 @@ def page_distributions(pdf, m, imgs, order):
              "image's pixels, by S/N (2-D histogram, log counts; red cross: the 3σ-clipped mean). The quoted σ is the catalog's\nposition error for "
              "the one detection (rms of the axes); the floor is its image's fitted floor (one per image; the median over the detections shown, so it "
              "follows which images fill the range); the total\nadds the two in quadrature, the error model's per-detection error. For a correct "
-             "error model the clipped rms is a little above it. Row 4: the median offset in 8 bins of the detection's sub-pixel phase along the same "
+             "error model the clipped rms is a little above it. Rows 4-5: each image's median offset per S/N bin (at least 20 detections) "
+             "minus the band's mean, one line per image.\nRow 6: the median offset in 8 bins of the detection's sub-pixel phase along the same "
              "axis. 1 mpx = 0.11 mas.", ha="center", va="top", fontsize=10)
     pdf.savefig(fig, bbox_inches="tight"); plt.close(fig)
 
@@ -288,10 +308,10 @@ def gaia_residuals(m, imgs):
     return out
 
 
-def page_gaia(pdf, m, imgs, order, cell=512):
+def page_gaia(pdf, m, imgs, order):
     r = gaia_residuals(m, imgs)
-    fig = plt.figure(figsize=(14, 9), constrained_layout=True)
-    gs = fig.add_gridspec(2, 4)
+    fig = plt.figure(figsize=(14, 4.8), constrained_layout=True)
+    gs = fig.add_gridspec(1, 4)
     x = imgs.index
     ax = fig.add_subplot(gs[0, :2])
     for key, mk in (("before", "o"), ("after", "s")):
@@ -313,23 +333,6 @@ def page_gaia(pdf, m, imgs, order, cell=512):
     for ax in axes:
         ax.set_xlim(-1.1 * lim, 1.1 * lim); ax.set_ylim(-1.1 * lim, 1.1 * lim); ax.set_aspect("equal")
     axes[0].set_ylabel("median Δδ (mas)"); axes[0].legend(fontsize=8)
-    # across the detector: the median per cell over every image, before and after, on one scale
-    ys = np.concatenate([r[n][0] for n in imgs.image]); xs = np.concatenate([r[n][1] for n in imgs.image])
-    lo, hi, n, cell = detector_grid(cell)
-    scale = 0.4 * cell / max(1e-9, lim) if lim > 0 else cell
-    for c, key in enumerate(("before", "after")):
-        ax = fig.add_subplot(gs[1, 2 * c:2 * c + 2])
-        da = np.concatenate([r[k][2][key][0] for k in imgs.image]); dd = np.concatenate([r[k][2][key][1] for k in imgs.image])
-        g = pd.DataFrame({"iy": np.clip(((ys - lo) // cell).astype(int), 0, n - 1), "ix": np.clip(((xs - lo) // cell).astype(int), 0, n - 1),
-                          "da": da, "dd": dd})
-        med = g.groupby(["iy", "ix"]).agg(da=("da", "median"), dd=("dd", "median"), k=("da", "size"))
-        med = med[med.k >= 10].reset_index()
-        # arrows in the sky's directions on the detector's axes, as a map of the pattern: east and north as measured
-        q = ax.quiver(lo + (med.ix + 0.5) * cell, lo + (med.iy + 0.5) * cell, med.da * scale, med.dd * scale, np.hypot(med.da, med.dd),
-                      angles="xy", scale_units="xy", scale=1, cmap="viridis", width=0.004)
-        fig.colorbar(q, ax=ax, shrink=0.8, label="mas")
-        ax.set_xlim(lo, hi); ax.set_ylim(lo, hi); ax.set_aspect("equal"); ax.set_xlabel("x (px)"); ax.set_ylabel("y (px)")
-        ax.set_title(f"{key}: median per {cell:.0f} px cell over every image (arrows: Δα cos δ, Δδ)", fontsize=10)
     fig.suptitle(f"against Gaia DR3: Gaia-matched detections (S/N ≥ {SNR_MIN:.0f}) through each image's map, before and after register")
     pdf.savefig(fig); plt.close(fig)
 

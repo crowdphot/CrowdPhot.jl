@@ -64,7 +64,7 @@ structure around stars is what the PSF still misses; its noise is in the figure'
 against the same stars in the other images with the fitted error floor, the band check (each band solved alone
 against all of them together), and the image's photometric offset from the others in its band. The second shows the
 relative astrometry against S/N, and the third the same residuals in detail: their distributions in three S/N ranges,
-and how the offset depends on where a star falls within a pixel. The
+how each image's offset changes with brightness, and how the offset depends on where a star falls within a pixel. The
 fourth shows the residuals across the detector, where any pattern left is distortion the maps don't model. The last compares each image's scatter against Gaia DR3 through `photometry image`'s
 maps, each fitted to Gaia alone, with its scatter through `register`'s maps.
 
@@ -72,7 +72,12 @@ maps, each fitted to Gaia alone, with its scatter through `register`'s maps.
 
 - `[images]`: the image list, the folder `download.py` writes to, and the Roman loader.
 - `[images.roman]`: the CRDS context current on a given date, which chooses each image's starting ePSF. The files' own
-  contexts are those of their processing, whose ePSFs are older.
+  contexts are those of their processing, whose ePSFs are older. `ramp_weights = "uniform"` takes the uniformly weighted ramp fit
+  (`data + dumo`) instead of the files' `data`. romancal's default fit flags false jumps in the cores of most bright
+  stars and leaves those parts of the ramp out. Because the pointing moves during an exposure, that shifts the bright
+  stars' positions differently in each image. This effect is small (~0.01 px) but noticable at the level of precision
+  that CrowdPhot achieves. The uniform fit keeps the whole ramp, and on these images it lowers
+  `register`'s scatter at every S/N.
 - `[astrometry]`: the per-band magnitude above which stars are partly saturated in these exposures, so the
   astrometric fits leave them out; `[astrometry.reference.gaia_dr3]` makes Gaia DR3 the reference.
 - `[loop]`, `[loop.background]`, `[fit]`, and `[detection]`: the fitting options every stage starts from. The values
@@ -83,8 +88,8 @@ maps, each fitted to Gaia alone, with its scatter through `register`'s maps.
   `01_photometry_image_residuals.py` shows.
 - `[photometry.image.psf.refine]`: each image's ePSF is refined during its fit, from the stars in an S/N range, with
   15% of them held out to check the refined ePSF on. `band_prior` keeps the refinement from absorbing shifts that depend
-  on where a star falls within a pixel. On these images it lowers the error floors of `register`'s solve in F158 and
-  F213 and changes nothing elsewhere, and refining at all matters much more: without it the floors are 1.4 to 2.6
+  on where a star falls within a pixel. On these images it lowers the error floors of `register`'s solve in F146, F158,
+  and F213 and leaves F087's unchanged, and refining at all matters much more: without it the floors are 1.8 to 3.5
   times higher.
 - `register` runs with its defaults, so the file has no `[register]` table. It aligns the images on each other through
   the stars they share, and on Gaia DR3, refining each image's astrometric map from `photometry image`; it also measures

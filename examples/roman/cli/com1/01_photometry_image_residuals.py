@@ -5,11 +5,13 @@ the whole image (binned) above and a zoom below, in nJy per pixel.
     python 01_photometry_image_residuals.py --image 3            # the third, or an image by its name
     python 01_photometry_image_residuals.py --all                # every image whose products are there
     python 01_photometry_image_residuals.py --center 2044 1500   # the zoom's center (y, x), 0-based pixels
+    # take results from another run folder, save figures to another figures folder
+    python 01_photometry_image_residuals.py --run other_run --out figures/other
 
 Run it after `crowdphot photometry image config.toml`, with `products = ["residual", "model"]` in config.toml. The
 image less its background is residual + model: the image as the fit saw it (its pixel areas applied, its masked
 pixels blank), without the background the fit estimated, so the three panels of a row are in the same units on the
-same scale. Needs numpy, matplotlib, and asdf. Writes figures/<image>_residuals.pdf.
+same scale. Needs numpy, matplotlib, and asdf. Writes figures/<image>_residuals.pdf (--out sets another folder).
 """
 import argparse
 import os
@@ -98,7 +100,11 @@ def main():
     p.add_argument("--center", type=int, nargs=2, metavar=("Y", "X"), help="the zoom's center, 0-based pixels (default: the image's center)")
     p.add_argument("--size", type=int, default=250, help="the zoom's side, pixels (default: 250)")
     p.add_argument("--bin", type=int, default=4, help="the whole image's binning, pixels (default: 4)")
+    p.add_argument("--run", default=os.path.join(HERE, "run"), help="the run folder (config.toml's run_dir; default: run/)")
+    p.add_argument("--out", default=os.path.join(HERE, "figures"), help="the folder the figures go to (default: figures/)")
     args = p.parse_args()
+    global PRODUCTS
+    PRODUCTS = os.path.join(os.path.abspath(args.run), "photometry", "image")
 
     names = image_names(os.path.join(HERE, "images.txt"))
     if args.all:
@@ -114,9 +120,9 @@ def main():
         if not all(os.path.isfile(os.path.join(PRODUCTS, n, f"{q}.asdf")) for q in ("residual", "model")):
             sys.exit(f"{n}: no residual and model in {os.path.join(PRODUCTS, n)}: run `crowdphot photometry image config.toml` "
                      "with products = [\"residual\", \"model\"]")
-    os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
+    os.makedirs(args.out, exist_ok=True)
     for n in chosen:
-        out = os.path.join(HERE, "figures", f"{n}_residuals.pdf")
+        out = os.path.join(args.out, f"{n}_residuals.pdf")
         figure(n, args.center, args.size, args.bin, out)
         print(f"wrote {out}")
     if not chosen:
