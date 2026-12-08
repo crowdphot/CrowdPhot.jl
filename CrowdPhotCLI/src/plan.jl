@@ -95,6 +95,10 @@ function plan_settings(cfg::Config)
     length(exclude) == length(names) && cli_error("[plan].exclude leaves no image")
     options, record = fitting_options(cfg, "photometry.joint")
     products = sort!(unique(setting(joint, "photometry.joint", "products", Vector{String}; default = String[])))
+    # each image's own arrays gather by image, not by sky position: photometry joint writes the maps and coadds only
+    per_image = intersect(products, IMAGE_PRODUCTS)
+    isempty(per_image) || cli_error("[photometry.joint].products: $(join(repr.(per_image), ", ")) $(length(per_image) == 1 ? "is a per-image product" : "are per-image products"), " *
+                                    "which photometry joint does not write (a tile cuts each image into pieces); photometry image writes them for each image ([photometry.image].products)")
     columns = sort!(unique(setting(joint, "photometry.joint", "columns", Vector{String}; default = String[])))
     # each loader the run may use: its options set how a job loads the pixels (masks, errors, calibration), so they are
     # recorded (a change makes the plan stale) and carried in the plan, in every tile's identity

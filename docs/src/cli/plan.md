@@ -1,7 +1,7 @@
 # [`plan`](@id cli_plan)
 
 !!! warning "Partly implemented"
-    `plan` is built. `photometry joint`, which runs the plan's jobs, and `merge` are not yet.
+    `plan` and `photometry joint`, which runs the plan's jobs, are built. `merge` is not yet.
 
 ```
 crowdphot plan <config.toml>
@@ -264,7 +264,7 @@ These enter the identity hash of each tile using the image, so a re-registered o
 tiles it reaches, and only those are fitted again. The plan names each image, not its path: `photometry joint` finds
 the file through `[images].list`, so a plan does not depend on where the data are mounted.
 
-## The fit's options
+## [The fit's options](@id cli_plan_options)
 
 The plan carries the joint fit's options, so that every tile and cell is fitted with the same ones and a job needs
 nothing but the plan: the fitting options, the products, the catalog's columns, the precision, and the options of the

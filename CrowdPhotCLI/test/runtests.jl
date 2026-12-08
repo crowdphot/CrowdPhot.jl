@@ -1687,6 +1687,86 @@ end
     @test_throws "image $(names[1]) has no astrometric map" run_stage(stage, load_config(joinpath(dir, "ref.toml")); mode = :rerun)
 end
 
+@testset "photometry joint" begin
+    dir = mktempdir()
+    names = ["r0$(e)_wfi02_f146_cal" for e in 1:2]
+    epsf = ""
+    for e in 1:2
+        _, epsf = synthetic_roman(dir; name = names[e], seed = e, crval = (268.5 + 2e-4 * (e - 1), -28.6))
+    end
+    write(joinpath(dir, "images.txt"), join(names .* ".asdf", "\n") * "\n")
+    # no astrometric reference: the files' WCSs; the PSF a CRDS file for both; a map, a coadd, and the forced fluxes
+    toml = BASE * "[loop]\nmax_iter = 2\n[plan]\npsf = $(repr(epsf))\ndensity = 0.0\n" *
+           "[photometry.joint]\nproducts = [\"nu\", \"coadd_data\", \"coadd_nimg\"]\ncolumns = [\"flux_forced\"]\n"
+    write(joinpath(dir, "run.toml"), toml)
+    cfg() = load_config(joinpath(dir, "run.toml"))
+    plan, joint = CrowdPhotCLI.STAGES["plan"], CrowdPhotCLI.STAGES["photometry joint"]
+    # before plan: an error naming it
+    @test_throws "plan has not run" run_stage(joint, cfg())
+    code, text = capture(() -> run_stage(plan, cfg()))
+    @test code == 0 || (println(text); false)
+    region = only(filter(n -> isdir(joinpath(dir, "run", "plan", n)), readdir(joinpath(dir, "run", "plan"))))
+    p = CrowdPhot.Joint.read_plan(joinpath(dir, "run", "plan", region))
+    t = only(p.tiles)
+    with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> Dict("apcorr" => APCORR)) do
+        code, text = capture(() -> run_stage(joint, cfg()))
+        @test code == 0 || (println(text); false)
+        out = joinpath(dir, "run", "photometry", "joint", "tiles", t.hash)
+        @test sort(readdir(out)) == ["catalog.parquet", "coadd_F146.fits", "forced.parquet", "maps.fits", "record.toml"]
+        cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
+        # each image's nine stars at the same pixels, its WCS 0.72" from the other's: 18 stars on the sky, with magnitudes beside the fluxes
+        @test length(cat.u) == 18 && all(in(propertynames(cat)), (:u, :v, :depth, :tile, :ra, :dec, :flux_F146, :mag_F146, :mag_err_F146, :chisq_F146))
+        @test all(isfinite, cat.mag_F146) && cat.mag_F146 ≈ parse(Float64, meta["zeropoint_F146"]) .- 2.5 .* log10.(cat.flux_F146)
+        @test meta["tile_hash"] == t.hash && meta["plan_hash"] == p.hash && meta["region"] == region && meta["bands"] == "F146" &&
+              meta["pixel_indices"] == "1-based" && meta["flux_unit_F146"] == "nJy" && meta["mag_system_F146"] == "AB"
+        # the sky positions are the frame's at u, v
+        @test all(isapprox.(CrowdPhot.Joint.grid_to_world(p.frame, cat.u[1], cat.v[1]), (cat.ra[1], cat.dec[1]); atol = 1e-10))
+        F, _ = read_catalog(joinpath(out, "forced.parquet"))
+        @test sort(unique(F.image_name)) == names && length(F.source_id) == 36
+        # the products over the core, with the frame's WCS: K = 2 detection nodes per frame pixel each way
+        K = p.options.detection.detection_oversampling
+        FITSIO.FITS(joinpath(out, "maps.fits")) do f
+            @test FITSIO.read_header(f[1])["EXTNAME"] == "nu" && size(read(f[1])) == K .* length.(reverse(t.core))
+        end
+        FITSIO.FITS(joinpath(out, "coadd_F146.fits")) do f
+            @test [FITSIO.read_header(h)["EXTNAME"] for h in f] == ["data", "nimg"] && maximum(read(f[2])) == 2
+        end
+        rec = TOML.parsefile(joinpath(out, "record.toml"))
+        @test rec["tile"]["hash"] == t.hash && rec["tile"]["job"] == 1 && rec["tile"]["cell"] == only(p.cell_names) && rec["status"] == "finished"
+        @test sort([im["name"] for im in rec["tile"]["images"]]) == names && rec["fit"]["sources"] == 18 && haskey(rec["memory"], "estimate")
+        # finished: skipped, whichever flag selects it; --task over the jobs
+        for flags in ((;), (; unit = (:job, "1")), (; unit = (:task, "1/1")))
+            code, text = capture(() -> run_stage(joint, cfg(); flags...))
+            @test code == 0 && occursin("already finished", text)
+        end
+        code, text = capture(() -> run_stage(joint, cfg(); unit = (:task, "2/2")))
+        @test code == 0 && occursin("0 of its units", text)
+        @test_throws "--job 2: no job 2 in this run (they are numbered 1 to 1)" run_stage(joint, cfg(); unit = (:job, "2"))
+        @test_throws "--job takes the job's number" run_stage(joint, cfg(); unit = (:job, "first"))
+        # a change to the fit's options makes the plan stale: the stage stops, naming it
+        write(joinpath(dir, "more.toml"), replace(toml, "max_iter = 2" => "max_iter = 3"))
+        @test_throws r"the plan is stale.*\[loop\]\.max_iter: 2 → 3"s run_stage(joint, load_config(joinpath(dir, "more.toml")))
+        # and a CRDS ePSF's choice of its PSFs ([photometry.image.psf], an input of the plan's, not an option)
+        write(joinpath(dir, "a0v.toml"), toml * "[photometry.image.psf]\nspectral_type = \"A0V\"\n")
+        @test_throws r"the plan is stale.*input psf choice r01_wfi02_f146_cal: changed"s run_stage(joint, load_config(joinpath(dir, "a0v.toml")))
+        # and an astrometric reference added since the plan: each image's map would now be photometry image's, not the WCS
+        write(joinpath(dir, "ref.toml"), toml * "[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+        @test_throws r"the plan is stale.*image r01_wfi02_f146_cal: the plan used the file's WCS; now it would use photometry image's map"s run_stage(joint, load_config(joinpath(dir, "ref.toml")))
+        # a job with no tiles (a cell no image reaches) is selected and runs nothing; one past the last is an error
+        us = [Unit("c tile 1", "/x/a", 1), Unit("c tile 2", "/x/b", 1), Unit("e tile 1", "/x/c", 3)]
+        @test isempty(CrowdPhotCLI._select_group(us, "2", :job, 3)) && length(CrowdPhotCLI._select_group(us, "1", :job, 3)) == 2
+        @test_throws "--job 4: no job 4 in this run (they are numbered 1 to 3)" CrowdPhotCLI._select_group(us, "4", :job, 3)
+        @test [u.index for u in CrowdPhotCLI._task_units(us, 2, 2, true)] == [] && [u.index for u in CrowdPhotCLI._task_units(us, 1, 2, true)] == [1, 1, 3]
+        # so does an image removed from the list since the plan
+        write(joinpath(dir, "images.txt"), join(names[1:1] .* ".asdf", "\n") * "\n")
+        @test_throws r"the plan is stale.*input image r02_wfi02_f146_cal: changed"s run_stage(joint, cfg())
+        write(joinpath(dir, "images.txt"), join(names .* ".asdf", "\n") * "\n")
+        # a per-image product is plan's error, before any work
+        write(joinpath(dir, "bad.toml"), replace(toml, "products = [\"nu\"," => "products = [\"residual\", \"nu\","))
+        @test_throws "[photometry.joint].products: \"residual\" is a per-image product" run_stage(plan, load_config(joinpath(dir, "bad.toml")); mode = :rerun)
+    end
+end
+
 # The examples' configurations are what users copy: they must stay valid as the stages are built (no data needed).
 @testset "examples' configurations" begin
     for cfg in (joinpath(@__DIR__, "..", "..", "examples", "roman", "cli", "com1", "config.toml"),)

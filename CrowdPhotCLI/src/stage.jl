@@ -20,7 +20,9 @@ A stage, as its command runs it.
   also its folder in the run (`photometry/image/`); `unit`: the flag that picks one unit (`:image`, `:job`,
   `:cell`), or `:run` for a stage that is one unit.
 - `parallel`: its units claim their outputs, as several processes run them at once; `tasks`: `--task i/n` divides
-  its units between `n` processes (docs: "Invocation").
+  its units between `n` processes (docs: "Invocation"); `grouped`: its units are grouped by their `index` (the tiles
+  of a job: `photometry joint`), so that its unit flag picks a whole group and `--task` divides the groups;
+  `groups(ctx)`: a grouped stage's number of groups, numbered from 1 (a group may have no units: a cell no image reaches).
 - `fits`: it resolves a backend and has a precision, which is one of its options; `backend_is_option`: the backends
   listed are an option too, so that changing them makes a unit stale (`plan`, whose tiling they set).
 - `settings(cfg) -> (settings, options)`: what its units use, checked, and its options as recorded (a table of tables:
@@ -37,6 +39,8 @@ Base.@kwdef struct Stage
     unit::Symbol = :run
     parallel::Bool = false
     tasks::Bool = false
+    grouped::Bool = false
+    groups::Function = ctx -> 0
     fits::Bool = false
     backend_is_option::Bool = false
     settings::Function
@@ -88,6 +92,21 @@ function _select(units::Vector{Unit}, value::AbstractString, flag::Symbol)
     k === nothing && cli_error("--$flag $(repr(value)): no $flag of that name")
     return units[k]
 end
+
+# The units of group `k` (their `index`), for a grouped stage's unit flag: a number only, from 1 to the stage's `n`
+# groups; a group with no units selects none.
+function _select_group(units::Vector{Unit}, value::AbstractString, flag::Symbol, n::Int)
+    (!isempty(value) && all(isdigit, value)) || cli_error("--$flag takes the $flag's number, not $(repr(value))")
+    k = parse(Int, value)
+    1 <= k <= n || cli_error("--$flag $value: no $flag $k in this run (they are numbered 1 to $n)")
+    sel = filter(u -> u.index == k, units)
+    isempty(sel) && @info "--$flag $value: it has no units (a cell no image reaches)"
+    return sel
+end
+
+# Task `i` of `n`: the units i, i + n, ..., or for a grouped stage the units of groups (jobs) numbered i, i + n, ..., so
+# that a job without units (a cell no image reaches) doesn't shift the others between tasks.
+_task_units(units::Vector{Unit}, i::Int, n::Int, grouped::Bool) = grouped ? filter(u -> mod(u.index - i, n) == 0, units) : units[i:n:end]
 
 # A unit flag the stage doesn't take is a mistake in the command line: a usage error, reported before the
 # configuration is read (`main` checks it first too).
@@ -160,10 +179,10 @@ function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :de
         flag, value = unit
         if flag === :task
             i, n = _task(value)
-            units = units[i:n:end]
+            units = _task_units(units, i, n, stage.grouped)
             @info "$(stage.name): task $i of $n, $(length(units)) of its units"
         else
-            units = [_select(units, value, flag)]
+            units = stage.grouped ? _select_group(units, value, flag, stage.groups(ctx)) : [_select(units, value, flag)]
         end
     end
     # tell finished, stale and missing apart before any work
