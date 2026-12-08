@@ -3,8 +3,9 @@
 !!! warning "Design, partly implemented"
     This section is the contract the command-line interface is being built to. The rules on this page, the
     commands `check` and `backends`, and the stages [`query`](@ref cli_query),
-    [`photometry image`](@ref cli_photometry_image), [`register`](@ref cli_register), and [`plan`](@ref cli_plan) are
-    implemented, each with the limits its page lists. `photometry joint`, `merge`, and `report` are not built yet.
+    [`photometry image`](@ref cli_photometry_image), [`register`](@ref cli_register), [`plan`](@ref cli_plan), and
+    [`photometry joint`](@ref cli_photometry_joint) are implemented, each with the limits its page lists. `merge` and
+    `report` are not built yet.
     Items marked **Open** are not decided.
 
 CrowdPhot runs as a sequence of *stages*, each of which can be run from the command line. A stage reads its inputs
@@ -20,7 +21,7 @@ its function and gives the same results.
 | `crowdphot photometry image` | photometry of each image alone, with PSF refinement and, given a reference catalog, astrometry ([page](@ref cli_photometry_image)) | per image |
 | `crowdphot register` | registration across the images, from their single-image catalogs ([page](@ref cli_register)) | once for the run |
 | `crowdphot plan` | the tile plan of a joint fit ([page](@ref cli_plan)) | once for the run |
-| `crowdphot photometry joint` | the joint fit of all images, tile by tile | per job |
+| `crowdphot photometry joint` | the joint fit of all images, tile by tile ([page](@ref cli_photometry_joint)) | per job (one cell) |
 | `crowdphot merge` | each cell's catalog and products from its tiles | per cell |
 | `crowdphot report` | the status of every unit | |
 
@@ -38,7 +39,7 @@ stages = [
      out = ("register/", "astrometry/<image>.toml (maps) and images.parquet (flux scales)")),
     (name = "plan", mode = "once for the run", kind = :built,
      out = ("plan/", "run_jobs.toml and one plan folder per region")),
-    (name = "photometry joint", mode = "per job: --job j", kind = :planned,
+    (name = "photometry joint", mode = "per job: --job j or --task i/n", kind = :built,
      out = ("photometry/joint/tiles/<hash>/", "one result per tile")),
     (name = "merge", mode = "per cell: --cell c or --task i/n", kind = :planned,
      out = ("merge/cells/<cell>/", "each cell's catalog and products")),
@@ -117,13 +118,13 @@ images out. To run without any network access (on compute nodes, after downloadi
 environment variable `CROWDPHOT_OFFLINE=1` ([Working offline](@ref reference_data_offline)).
 
 `--task i/n` makes the process task `i` of `n` tasks that divide a stage between them, with `i` from 1 to `n`. In
-`photometry image` and `merge`, whose units are independent images and cells, task `i` takes the units `i`, `i + n`,
-`i + 2n` and so on, in the order of the run's image list or of the cells. Taking every `n`th unit, rather than a block
+`photometry image`, `photometry joint`, and `merge`, whose units are independent images, jobs, and cells, task `i`
+takes the units `i`, `i + n`, `i + 2n` and so on, in the order of the run's image list, of `run_jobs.toml`, or of the
+cells. Taking every `n`th unit, rather than a block
 of them, spreads costly neighbors (the images of a crowded detector, say) over the tasks. A task skips its finished
 units and claims each one it works on (below), so it can be run again after a failure, and alongside other processes
 running the same stage. `--task` serves job arrays, whose `n` tasks then divide the stage without contending for the
-same units. `--image`, `--job`, `--cell` and `--task` are exclusive. `photometry joint` takes `--job` instead, since its
-plan already groups tiles into jobs by memory.
+same units. `--image`, `--job`, `--cell` and `--task` are exclusive.
 
 Two commands are not stages:
 
@@ -247,7 +248,7 @@ name (`list`), a key of the table that section describes.
 | `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `loader`, how each image's loader is chosen (`"auto"`, the default: by the file's content; or a loader's name for every image) ([Images](@ref cli_images)) |
 | `[images.<loader>]` | each loader's options, for the images it reads ([Loaders](@ref cli_loaders)) |
 | `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
-| `fit_proper_motions` | `true` (the default) or `false`: where the images span two or more epochs, fit each star's motion, in `register` ([Stars' motions](@ref cli_register_motions)) and, planned, `photometry joint`; `false` keeps every star fixed |
+| `fit_proper_motions` | `true` (the default) or `false`: where the images span two or more epochs, fit each star's motion, in `register` ([Stars' motions](@ref cli_register_motions)); `photometry joint` fits one position per star; `false` keeps every star fixed |
 | `[loop]`, `[fit]`, `[detection]` | the fitting options every fitting stage starts from |
 
 The images and their loader are run-wide because every stage that reads pixels (`photometry image`, `photometry

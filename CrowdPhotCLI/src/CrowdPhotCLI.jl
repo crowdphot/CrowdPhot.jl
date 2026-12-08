@@ -53,6 +53,7 @@ include("query.jl")
 include("photometry_image.jl")
 include("register.jl")
 include("plan.jl")
+include("photometry_joint.jl")
 include("commands.jl")
 include("main.jl")
 

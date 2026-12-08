@@ -46,6 +46,7 @@ makedocs(;
             "photometry image" => "cli/photometry_image.md",
             "register" => "cli/register.md",
             "plan" => "cli/plan.md",
+            "photometry joint" => "cli/photometry_joint.md",
             "How Runs Work" => "cli/runs.md",
         ],
         "Julia API" => [
