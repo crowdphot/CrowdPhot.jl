@@ -2,7 +2,8 @@
 
 This example runs the `crowdphot` command line on 18 Roman WFI exposures of the <redacted> field, all on one detector
 (WFI02): 4 each in F087, F158, and F213, and 6 in F146, dithered by fractions of a pixel. It is built alongside the
-command line, so it runs the stages built so far: `query`, `photometry image`, and `register`.
+command line, so it runs the stages built so far: `query`, `photometry image`, `register`, `plan`, and `photometry
+joint`. `merge`, which will join the joint fit's tiles into each cell's catalog, is not built yet.
 
 | File | What it is |
 |:--|:--|
@@ -38,11 +39,31 @@ crowdphot check config.toml                 # reads the whole configuration and 
 crowdphot query config.toml                 # Gaia DR3 over the images' footprints, for the astrometry
 crowdphot photometry image config.toml      # photometry and astrometry of each image alone
 crowdphot register config.toml              # one astrometric solution for all the images, tied to Gaia DR3
+crowdphot plan config.toml                  # the skycells the images reach, each a job of the joint fit
+crowdphot photometry joint config.toml      # all 18 images fitted together, cell by cell
 ```
 
-Every output goes under `run/`, one folder per stage (`run/query/`, `run/photometry/image/<image>/`, `run/register/`). A command
-skips what it has already finished, so it can be run again after an interruption, and it stops with an error naming
-anything a change to `config.toml` has made out of date.
+Every output goes under `run/`, one folder per stage (`run/query/`, `run/photometry/image/<image>/`, `run/register/`,
+`run/plan/`, and `run/photometry/joint/tiles/<tile>/`). A command skips what it has already finished, so it can be run
+again after an interruption, and it stops with an error naming anything a change to `config.toml` has made out of
+date.
+
+### The joint fit
+
+`plan` finds the 6 skycells the images reach, all in one projection region, and makes each one job of a single tile
+(the configuration sets no memory budget, so no cell is split). `photometry joint` then fits all 18 images together in
+each cell, so every star has one position and one flux per band from every exposure that covers it. The images are
+loaded once and kept from one cell to the next, since every cell here reads all 18.
+
+A job of this size can run comfortably without `--job` or `--task`. Without these flags, the 6 jobs will run in order.
+On an Apple M5 Max the stage took about 4 minutes, at a peak of 18 GB of memory, and wrote
+6.7 GB, nearly all of it coadds. On a cluster, `--task` divides the jobs of a larger program between the tasks of a job
+array (CrowdPhot's documentation, "photometry joint").
+
+Each tile's folder (named by its identity hash) holds its catalog and its coadds. The catalog covers the tile with
+its ring, so the stars near a cell's edge are in more than one tile; `merge` will keep each once. Each
+`coadd_<band>.fits` holds three images over the cell, the data, the fitted model, and the residual, each in the frame's
+WCS (any FITS viewer opens them).
 
 ## Looking at the results
 
@@ -75,7 +96,7 @@ maps, each fitted to Gaia alone, with its scatter through `register`'s maps.
   contexts are those of their processing, whose ePSFs are older. `ramp_weights = "uniform"` takes the uniformly weighted ramp fit
   (`data + dumo`) instead of the files' `data`. romancal's default fit flags false jumps in the cores of most bright
   stars and leaves those parts of the ramp out. Because the pointing moves during an exposure, that shifts the bright
-  stars' positions differently in each image. This effect is small (~0.01 px) but noticable at the level of precision
+  stars' positions differently in each image. This effect is small (~0.01 px) but noticeable at the level of precision
   that CrowdPhot achieves. The uniform fit keeps the whole ramp, and on these images it lowers
   `register`'s scatter at every S/N.
 - `[astrometry]`: the per-band magnitude above which stars are partly saturated in these exposures, so the
@@ -94,6 +115,12 @@ maps, each fitted to Gaia alone, with its scatter through `register`'s maps.
 - `register` runs with its defaults, so the file has no `[register]` table. It aligns the images on each other through
   the stars they share, and on Gaia DR3, refining each image's astrometric map from `photometry image`; it also measures
   each image's photometric offset from the others in its band.
+- `plan` runs with its defaults, so the file has no `[plan]` table: every skycell the images reach, each image's
+  refined ePSF from `photometry image`, `register`'s maps and flux scales, and the joint fit's source density from the
+  `photometry image` catalogs. Without `max_memory`, each cell is one tile.
+- `[photometry.joint]`: the products each tile writes, each band's coadds of the data, the fitted model, and the
+  residual. The joint fit uses the fitting options above, and the ePSFs `photometry image` refined, without refining
+  them further.
 
 After an edit, `crowdphot check config.toml` lists every option that differs from the defaults, and a stage already
 run reports which of its results the edit has made out of date.
