@@ -5,6 +5,7 @@ using StableRNGs: StableRNG
 using Statistics: mean, var
 using Test
 import FITSIO
+import ASDF, GWCS
 
 include("coadd_cases.jl")
 
@@ -308,5 +309,19 @@ end
             @test length(io) == 1 && permutedims(read(io["WHT"])) == B
         end
         @test_throws "hdus is a dictionary" write_fits(f, g, Dict("SCI" => A, "WHT" => B))
+        # write_asdf: the same arrays in their own types, and a GWCS read back from the file that is grid_to_world, on a
+        # grid whose tangent point is far off it (as a cell's is), 0-based (x, y) = (col - 1, row - 1)
+        a = joinpath(dir, "coadd.asdf")
+        h = TanGrid(270.3, -27.2, 0.055, 7, 5, -1234.5, 5678.0)
+        @test write_asdf(a, h, ("data" => A, "count" => B)) == a
+        d = ASDF.load(a; extensions = true)
+        @test permutedims(d["data"][]) == A && eltype(d["data"][]) == Float32 && permutedims(d["count"][]) == B && eltype(d["count"][]) == Int
+        w = GWCS.parse_wcs(d["wcs"])
+        @test w.pixel_shape == (5, 7)
+        for (r, cc) in ((1, 1), (7, 5), (3.25, 4.5))
+            ra, dec = grid_to_world(h, r, cc); q = GWCS.pixel_to_world(w, cc - 1, r - 1)
+            @test abs(q[1] - ra) * cosd(dec) < 1e-12 && abs(q[2] - dec) < 1e-12
+        end
+        @test_throws "a 5 x 7 matrix is not on a 7 x 5 TanGrid" write_asdf(a, h, ["data" => permutedims(A)])
     end
 end
