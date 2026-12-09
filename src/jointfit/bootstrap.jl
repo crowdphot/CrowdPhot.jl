@@ -254,7 +254,7 @@ _start_fwhm(p) = throw(ArgumentError("bootstrap_psf cannot measure the FWHM of a
     bootstrap_psf(images, frame; size_fwhm, oversampling, options = JointLoopOptions(), start_fwhm = nothing,
                   band_limit = nothing, band_prior_width = 1e-4, steps = 15, step_tol = 1e-3, smooth = :auto, reserve_frac = 0.0, seed = 1,
                   snr_min = 100, snr_max = Inf, iso_ratio = 30, iso_pad = 1.5, k_mad = 3, locus_window = 25, max_masked = 0.25, cg_iterations = 1000,
-                  cg_tol = 1e-4, model_rad = :auto, model_rad_nsigma = 0.5,
+                  cg_tol = 1e-4, model_rad = :auto, model_rad_nsigma = 0.5, wings = nothing, extent = 45,
                   redetect = true, nodes = nothing, check_constant = false, refine_kw = (;), backend, T) -> (; psf, report)
 
 Build an ePSF from the stars of `images` (`JointImage`s of one band and one detector, whose PSF in their own pixels
@@ -265,13 +265,25 @@ start's (`start_fwhm`, or measured: [`core_fwhm`](@ref CrowdPhot.PSF.core_fwhm) 
 data (about 9 FWHM and 4 for an undersampled space PSF with diffraction wings, about 4 and 2 for a well-sampled
 seeing-limited one).  Its table holds what the refinement fitted: the samples within `R` and the 2 beyond it that the
 renderer's cubic stencil reaches when rendering pixels near `R`, `2 · oversampling · R + 5` per side (101 at `R = 12`,
-`oversampling = 4`). The builder fits that table itself, so the result renders as it was fitted.
+`oversampling = 4`). The builder fits that table itself, so the result renders as it was fitted.  With `wings`
+(below) the table continues beyond to `extent`.
 
 `model_rad` and `model_rad_nsigma` size each source's render box in the redetection pass and the builder (steps 4 and
 5), as `JointFitOptions`' keys of those names do, capped at `R`: `:auto` (the default) renders a source out to where
 its light falls below `model_rad_nsigma` times the image's noise, so faint sources get small boxes and bright ones reach
 `R` (the builder twice as fast as with every box at `R`, the ePSF the same within the noise on Roman's F146); a number
 fixes the box.  They are the bootstrap's own: `options.fit`'s are the main fit's and are not used for these passes.
+
+`wings` (an [`ImagePSF`](@ref) at `oversampling`, such as Roman's CRDS extended PSF from
+[`crds_extended_epsf`](@ref CrowdPhot.Roman.crds_extended_epsf)) is grafted beyond `R` onto the median ePSF for the
+redetection pass and the builder, and onto the built ePSF, with [`graft_psf`](@ref CrowdPhot.PSF.graft_psf) (blended
+over the core's last two samples, `R` to `R + 2 / oversampling`, and scaled to the core's light within `R`): the result
+reaches `extent` native px.  Bright
+stars' wings beyond `R` are then in the model: their light no longer leaks into neighbors' fits, the background, and
+the ePSF's own wings, and their spikes are not detected as sources.  Sources are then rendered out to `extent` (by
+`model_rad`), and the builder refines the ePSF within `R` while the wings beyond stay as grafted.  At the end the
+built ePSF's wings are rescaled to match its final core, node by node; the samples the refinement fitted, including
+the blend between core and wings, are left as they were fitted.  Without `wings` (the default), the ePSF stops at `R`.
 
 The procedure:
 1. A detection pass of [`fit_joint_multipass`](@ref) with `options` (one pass, no refinement), its fit and detection
@@ -346,7 +358,7 @@ that can vary across the detector. An astrometric calibration made with the refe
 GWCS) then needs to be redone with the built one, at least its offset and linear terms.
 
 `report` holds the sizes (`R`; `Rp`, the half-width of the median builds' tables, which reach the stencil's 2 samples
-beyond `R`; the FWHM used; the result's `core_fwhm`), the median ePSF (`reference`, cropped as
+beyond `R`; `extent` with `wings`, else `nothing`; the FWHM used; the result's `core_fwhm`), the median ePSF (`reference`, cropped as
 the result), the star counts
 after each cut (`stars`), the smoothing choice and its scores, the refinement's statistics and step records
 (`refine`), the fit's in-sample reduced χ² of the PSF stars (`chi2_fit`, from the warm-started fit's catalog, as
@@ -374,6 +386,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
         steps::Integer = 15, step_tol::Union{Nothing, Real} = 1e-3, smooth::Union{Symbol, Bool} = :auto, reserve_frac::Real = 0.0,
         seed::Integer = 1, snr_min::Real = 100, snr_max::Real = Inf, iso_ratio::Real = 30, iso_pad::Real = 1.5, k_mad::Real = 3,
         locus_window::Integer = 25, max_masked::Real = 0.25, model_rad::Union{Symbol, Real} = :auto, model_rad_nsigma::Real = 0.5,
+        wings::Union{Nothing, ImagePSF} = nothing, extent::Real = 45,
         cg_iterations::Integer = 1000, cg_tol::Real = 1e-4, redetect::Bool = true, nodes::Union{Nothing, NTuple{2, Integer}} = nothing,
         check_constant::Bool = false, refine_kw::NamedTuple = (;), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64)
     isempty(images) && throw(ArgumentError("bootstrap_psf needs at least one image"))
@@ -400,7 +413,14 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     R >= f.fit_rad || throw(ArgumentError("size_fwhm = $size_fwhm gives a stamp half-width of $R px, below fit_rad = $(f.fit_rad) px"))
     # the redetection's and the builder's render boxes: the bootstrap's own rule within R, not the caller's (`options.fit`
     # is the main fit's)
-    rfit = _with(f; model_rad = model_rad isa Real ? Float64(model_rad) : model_rad, model_rad_nsigma = Float64(model_rad_nsigma), model_rad_max = R)
+    wings === nothing || (isfinite(extent) && extent >= R + 2 / os) ||
+        throw(ArgumentError("extent must reach past the ePSF's half-width R + 2 / oversampling = $(R + 2 / os) px to graft wings, got $extent"))
+    # with wings, the median and the built ePSF cropped to R and the wings grafted on beyond, blended over the core's last
+    # two samples (half a pixel at oversampling 4, the narrowest join, which scored best on Roman's F146), the wings put on
+    # the core's flux scale within R (:ee, which on a built F146 core scored better than matching them at the join)
+    withwings(p) = wings === nothing ? p : PSF.graft_psf(_fitted_table(p, R), wings; radius = R, blend = 2 / os, extent, scale = :ee)
+    reach = wings === nothing ? R : ceil(Int, extent)
+    rfit = _with(f; model_rad = model_rad isa Real ? Float64(model_rad) : model_rad, model_rad_nsigma = Float64(model_rad_nsigma), model_rad_max = reach)
     # 1. the detection pass
     o1 = _with(options; max_iter = 1, psf_refine = nothing, detect = true)
     t_detect1 = @elapsed (R1 = fit_joint_multipass(images, frame; options = o1, columns = (:compactness_core,), products = (:background,), backend, T))
@@ -463,7 +483,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     # and the first catalog's fragments no longer veto candidates
     ch = ch1; t_detect2 = 0.0; t_choose2 = 0.0
     if redetect
-        imgs_r = [JointImage(im.data, im.weight, ch1.ref, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
+        imgs_r = [JointImage(im.data, im.weight, withwings(ch1.ref), im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
         o1r = _with(o1; fit = rfit)
         t_detect2 = @elapsed (Rr = fit_joint_multipass(imgs_r, frame; options = o1r, columns = (:compactness_core,), products = (:background,), backend, T))
         t_choose2 = @elapsed (ch = choose(Rr, " in the second detection pass"))
@@ -516,7 +536,8 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
                fit = rfit)
     # with `nodes`, every node starts as the median reference; the refinement fits the nodes jointly, each star's model
     # the bilinear blend of its corner nodes (the GriddedPSFModel's own evaluation)
-    ref2 = grid === nothing ? ref : GriddedPSFModel(fill(ref, length(grid[1])), grid[1], grid[2])
+    refw = withwings(ref)
+    ref2 = grid === nothing ? refw : GriddedPSFModel(fill(refw, length(grid[1])), grid[1], grid[2])
     imgs2 = [JointImage(im.data, im.weight, ref2, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
     # with several images, the per-image position steps (:position_steps, in the forced table), for the maps' agreement
     multi = length(images) > 1
@@ -546,7 +567,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
     if check && nres == 0
         @warn "bootstrap_psf: no star was reserved (too few PSF stars), so check_constant was skipped"
     elseif check
-        imgs0 = [JointImage(im.data, im.weight, ref, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
+        imgs0 = [JointImage(im.data, im.weight, refw, im.to_sky; im.band, im.flux_scale, im.origin, im.epoch) for im in images]
         # the constant path's priors, not the multi-node defaults (copilot's review)
         t_constant = @elapsed (R0 = fit_joint_multipass(imgs0, frame; options = _with(o2; psf_refine = refopts((;))), initial_catalog = ini, backend, T))
         sc_constant = _heldout_score(only(R0.psfs[1].psfs), images, sub, held_ents; r = f.fit_rad)
@@ -567,7 +588,7 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
         (; grid_y = built.grid_y, grid_x = built.grid_x, core_fwhm = PSF.core_fwhm.(built.psfs), phase_spread = _phase_spread.(built.psfs),
          coverage = F, coverage_eigenvalues = eigvals(Symmetric(F)), weighted_count = cnt)
     end
-    report = (; R, Rp, oversampling = os, fwhm = fw, core_fwhm = grid === nothing ? PSF.core_fwhm(built) : node_info.core_fwhm, size_fwhm = Float64(size_fwhm),
+    report = (; R, Rp, extent = wings === nothing ? nothing : Float64(extent), oversampling = os, fwhm = fw, core_fwhm = grid === nothing ? PSF.core_fwhm(built) : node_info.core_fwhm, size_fwhm = Float64(size_fwhm),
               stars = merge(sel.counts, (; build = length(build), reserve = nres, cutouts = n_cut, cutouts_used = n_used,
                                        refined = count(ps.fit), per_phase)),
               smooth = (; used = sm_used, chosen = scores !== nothing, scores), refine,
@@ -577,5 +598,22 @@ function bootstrap_psf(images::AbstractVector{<:JointImage}, frame::TanGrid; siz
               times = (; detect1 = t_detect1, choose1 = t_choose1, detect2 = t_detect2, choose2 = t_choose2, build = t_build,
                        build_refine = sum(r -> r.t_build + r.t_solve, (h.refine[1] for h in hs)), build_passes = length(R2.history),
                        build_constant = t_constant))
-    return (; psf = built, report)
+    # with wings, the built ePSF's wings put on its own core's flux scale (the fitted samples kept: grafting again would
+    # blend the fitted join a second time)
+    return (; psf = wings === nothing ? built : _rescale_wings(built, refw, R), report)
 end
+
+# The built ePSF's wings on its own flux scale: the samples beyond the refined table (R and the stencil's 2 samples), the
+# grafted median's wings, scaled by the change in the light within R from the median's (graft_psf's :ee); the refined
+# samples, the blended join among them, kept as fitted
+function _rescale_wings(b::ImagePSF, m::ImagePSF, R)
+    os = b.oversampling[1]; oy, ox = b.origin.y, b.origin.x; i0, j0 = round(Int, oy), round(Int, ox)
+    within(p) = sum(p.data[i, j] for i in axes(p.data, 1), j in axes(p.data, 2) if hypot(i - oy, j - ox) / os <= R)
+    k = within(b) / within(m); h = os * R + 2
+    d = copy(b.data)
+    for j in axes(d, 2), i in axes(d, 1)
+        max(abs(i - i0), abs(j - j0)) > h && (d[i, j] *= k)
+    end
+    return ImagePSF(d; b.y, b.x, b.flux, b.bkg, b.origin, b.oversampling, b.fill_value)
+end
+_rescale_wings(g::GriddedPSFModel, m::ImagePSF, R) = GriddedPSFModel([_rescale_wings(n, m, R) for n in g.psfs], g.grid_y, g.grid_x)
