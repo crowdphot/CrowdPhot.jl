@@ -625,8 +625,10 @@ constrain it, make this a held-out check.
 
 Each requested product is one array on the image's own pixels, in the catalog's flux unit per pixel (nJy for a
 calibrated Roman image; for an image without a calibration, its own data units), so that a source's sum over a
-product's pixels is in the catalog's units, and `residual + model + background` is the image as loaded, converted to
-those units. It is written
+product's pixels is in the catalog's units. `model` is the fit's model of the image, the stars and the background, so
+that `model + residual` is the image as loaded, converted to those units, and the two compare side by side;
+`model - background` is the stars alone. The unit is written with each array (`"nJy/pixel"`, say): `BUNIT` in FITS,
+`unit` in ASDF. It is written
 in the image file's format with the image file's own WCS:
 
 - for a FITS image, `<product>.fits`: the array in the primary HDU, whose header holds the image's WCS keywords as

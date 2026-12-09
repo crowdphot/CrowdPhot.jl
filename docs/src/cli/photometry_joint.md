@@ -198,7 +198,10 @@ and its name (`image_name`).
 ### Coadds and maps
 
 Each band's coadd file holds the coadd quantities the plan's products name (`data`, `model`, `residual`, ...), one array
-each, over the cell's core only (the region's detection grid with no border, so that neighboring cells' files meet
+each, in the band's flux unit per pixel of the detection grid (nJy/pixel), so that a star's sum over the coadd is its
+flux. `model` is the stars and the background, so that `data = model + residual` and the three compare side by side;
+`model - background` is the stars alone. Each array's unit is beside it: its HDU's `BUNIT` in FITS, the `units` table in
+ASDF (none for `nimg`, a count). The arrays cover the cell's core only (the region's detection grid with no border, so that neighboring cells' files meet
 without overlapping), with the frame's WCS; the maps file holds the detection maps the same way. Pixels no image reaches
 are `NaN`, and a band no image reaches in the cell has no coadd file.
 

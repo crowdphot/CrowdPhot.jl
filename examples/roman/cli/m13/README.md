@@ -83,7 +83,7 @@ python 03_joint_catalog.py                           # after photometry joint: f
 python 04_joint_mosaic.py                            # after photometry joint: mosaic/coadd_<band>.fits
 ```
 
-`01_photometry_image_residuals.py` shows each image minus its background, the fitted model, and the residual, in nJy
+`01_photometry_image_residuals.py` shows each image, the fitted model (the stars and the background), and the residual, in nJy
 per pixel: the whole image (binned) above, a 250 x 250 pixel zoom below (`--center Y X` moves it). The residual's
 structure around stars is what the PSF still misses; its noise is in the figure's title.
 

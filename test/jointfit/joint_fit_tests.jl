@@ -916,15 +916,16 @@ end
     @test keys(p) == (names..., :grid)
     @test p.grid == J.oversample(s.frame, JointDetectionOptions().detection_oversampling)
     @test all(e -> size(p.model[e]) == size(imgs[e].data), eachindex(imgs))
-    @test all(e -> p.residual[e] ≈ imgs[e].data .- p.background[e] .- p.model[e], eachindex(imgs))
-    # the model is the returned catalog's
+    # the model is the background and the sources, so data = model + residual
+    @test all(e -> p.residual[e] ≈ imgs[e].data .- p.model[e], eachindex(imgs))
+    # its sources are the returned catalog's
     sc = JointScene(imgs, s.frame); c = R.catalog; f = JointFitOptions()
     psfs = [im.psf for im in imgs]
     rt = J.RadiusTable(sc, psfs, [im.weight for im in imgs]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
     θ = permutedims(hcat(c.u, c.v, c.flux_A, c.flux_B))
     m = zeros(length(sc.data)); J.render!(m, sc, θ, J.footprint(sc, θ, rt))
     flat(x) = reduce(vcat, vec.(x))
-    @test flat(p.model) ≈ m rtol = 1e-12
+    @test flat(p.model) .- flat(p.background) ≈ m rtol = 1e-12
     # the maps are joint_maps of data - background and of the residual, with the loop's 1 / rms² weights
     jd = J.JointDetection(sc, psfs, [im.origin for im in imgs], JointDetectionOptions())
     iv = ifelse.(flat([im.weight for im in imgs]) .> 0, 1 ./ flat(p.rms) .^ 2, 0.0)
@@ -953,8 +954,9 @@ end
     @test keys(pc.coadd_data) == (:A, :B) && size(pc.coadd_data.A) == (pc.grid.ny, pc.grid.nx)
     # by default the pixel products are Float32 whatever T; the counts Int32
     @test eltype(pc.coadd_data.A) == Float32 && eltype(pc.model[1]) == Float32 && eltype(pc.coadd_nimg.A) == Int32
-    C = coadd(imgs, pc.grid; quantities = (:data, :residual, :rms_aperture, :nimg), background = pc.background, rms = pc.rms, model = pc.model,
-              pixfrac = 0.8)
+    # (coadd's `model` is the sources alone: the product's model less its background)
+    C = coadd(imgs, pc.grid; quantities = (:data, :residual, :rms_aperture, :nimg), background = pc.background, rms = pc.rms,
+              model = pc.model .- pc.background, pixfrac = 0.8)
     for (a, b) in ((C.data.B, pc.coadd_data.B), (C.residual.A, pc.coadd_residual.A), (C.rms_aperture.A, pc.coadd_rms_aperture.A))
         k = isfinite.(a) .& isfinite.(b)
         @test count(xor.(isfinite.(a), isfinite.(b))) <= 2 && maximum(abs.(a[k] .- b[k])) < 1e-4 * maximum(abs, b[k])
