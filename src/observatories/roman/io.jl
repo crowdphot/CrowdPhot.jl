@@ -52,7 +52,7 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photom
 - `ramp_weights`: `:optimal` returns the file's `data` (the optimally weighted ramp fit);
   `:uniform` returns `data + dumo`, the uniformly weighted ramp fit (`dumo` = "data uniform minus
   optimal", flat-fielded like `data`), with the cosmic rays put back by that fit handled by
-  `uniform_jumps` (see [`uniform_delta`](@ref)).  `err` and `var_poisson` are the file's arrays in both
+  `uniform_jumps`, and the optimal value on saturated pixels (see [`uniform_delta`](@ref)).  `err` and `var_poisson` are the file's arrays in both
   cases, i.e. they describe the optimal fit, not the noisier uniform one.  In a file whose data romancal's flux
   step converted to MJy/sr, `dumo` is still in DN/s, and is converted (by `meta.photometry.conversion_megajanskys`).
 - `uniform_jumps`: with `ramp_weights = :uniform`, what happens on JUMP_DET pixels: `:clip` (default)
@@ -111,8 +111,8 @@ and the pixels:
   without its photometric calibration (`meta.photometry` missing or null), whose fluxes stay in data units.
 - `n_bad`: with `bad_pixels`, the counts `(; n_err, n_cold, n_hot)` of the pixels
   [`bad_pixel_mask`](@ref) added; otherwise `nothing`.
-- `n_uniform`: with `ramp_weights = :uniform`, `(; n_jump, n_replaced)`: the JUMP_DET pixels and those
-  that kept their optimal value; otherwise `nothing`.
+- `n_uniform`: with `ramp_weights = :uniform`, `(; n_jump, n_replaced, n_saturated)`: the JUMP_DET pixels and
+  those of them that kept their optimal value, and the SATURATED pixels, which all keep it; otherwise `nothing`.
 - `apcorr`: the `apcorr` given, or `nothing`.
 
 A file without a band (`meta.instrument.optical_element`) or a GWCS (`meta.wcs`) is an error, as every fit needs them;
@@ -156,7 +156,7 @@ function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixe
         end
         u = uniform_delta(image_data, dumo, dq_raw, err; jumps = uniform_jumps)
         image_data .+= u.delta
-        n_uniform = (; u.n_jump, u.n_replaced)
+        n_uniform = (; u.n_jump, u.n_replaced, u.n_saturated)
     end
     dq = BitMatrix(parse_dq_mask(dq_raw; flags = dq_flags))
     var_poisson = Matrix{Float32}(permutedims(afr["var_poisson"][]))
@@ -262,7 +262,7 @@ function _meta_time(meta, key, fname)
 end
 
 """
-    uniform_delta(data, dumo, dq_raw, err; jumps = :clip, nsigma = 5, frac = 0.2) -> (; delta, n_jump, n_replaced)
+    uniform_delta(data, dumo, dq_raw, err; jumps = :clip, nsigma = 5, frac = 0.2) -> (; delta, n_jump, n_replaced, n_saturated)
 
 What to add to an L2 file's `data` for the uniformly weighted ramp fit, from its `dumo` (all arrays the same shape, `dq_raw`
 the raw DQ bits).  romancal computes `dumo` ignoring every resultant flag, so on a JUMP_DET pixel the uniform fit still holds
@@ -273,14 +273,27 @@ not simply masked.  `jumps = :clip` keeps `dumo` on a JUMP_DET pixel unless `|du
 is replaced.  `:keep` keeps every one, `:data` replaces every one.  A replaced pixel keeps its optimal value (`delta` 0);
 non-finite `dumo` counts as 0.  The rule and its defaults are roman-mast-tools' `roman_dumo.uniform_delta` (`frac = 0.2`
 gave the best repeatability of the values tried on program 1043's repeats).
+
+A SATURATED pixel always keeps its optimal value (`delta` 0), whatever its jump flag: the optimal fit uses only the
+resultants before the pixel saturated, while `dumo`, ignoring the flags, includes the saturated ones, where the signal
+has stopped rising, so the uniform value is too low (by a median of 5%, up to 40%, in the cores of partly saturated
+stars, which a PSF fit then splits into a fainter star and spurious neighbors).  Such pixels are rarely flagged as
+jumps, so `jumps` alone does not catch them.  `n_saturated` counts them; `n_jump` and `n_replaced` count the JUMP_DET
+pixels that are not saturated.
 """
 function uniform_delta(data, dumo, dq_raw, err; jumps::Symbol = :clip, nsigma::Real = 5, frac::Real = 0.2)
     jumps in (:clip, :keep, :data) || throw(ArgumentError("uniform_jumps must be :clip, :keep or :data, got :$jumps"))
     size(dumo) == size(data) == size(dq_raw) == size(err) || throw(DimensionMismatch("data, dumo, dq_raw and err must have the same size"))
     delta = Float32[isfinite(x) ? x : 0.0f0 for x in dumo]
     sky = median(Iterators.filter(isfinite, data))
-    n_jump = n_replaced = 0
+    n_jump = n_replaced = n_saturated = 0
     for i in eachindex(delta)
+        # a saturated pixel: dumo includes its saturated resultants, which only the optimal fit leaves out
+        if dq_raw[i] & DQ_FLAGS[:SATURATED] != 0
+            delta[i] = 0
+            n_saturated += 1
+            continue
+        end
         dq_raw[i] & DQ_FLAGS[:JUMP_DET] == 0 && continue
         n_jump += 1
         s = data[i] - sky
@@ -290,7 +303,7 @@ function uniform_delta(data, dumo, dq_raw, err; jumps::Symbol = :clip, nsigma::R
             n_replaced += 1
         end
     end
-    return (; delta, n_jump, n_replaced)
+    return (; delta, n_jump, n_replaced, n_saturated)
 end
 
 """
