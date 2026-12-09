@@ -155,8 +155,9 @@ end
                 "meta" => Dict("pixel_x" => [0.0, 40.0, 0.0, 40.0],
                                "pixel_y" => [0.0, 0.0, 40.0, 40.0],
                                "oversample" => 4, "spectral_type" => ["G2V"], "defocus" => [0]),
-                "psf" => nd(epsf5, "float32"))))
-            Roman.crds_gridded_epsf(ep)
+                "psf" => nd(epsf5, "float32"), "extended_psf" => nd(fill(1.0f0 / 81^2, 81, 81), "float32"))))
+            # the default graft of the extended PSF, within this small one's reach; a flat stamp has no orientation to find
+            Roman.crds_gridded_epsf(ep; extent = 8, extended_orientation = :stored)
         end
 
         img, _ = simulate_image((60, 60), gpsf, 6; background = 50.0f0,
