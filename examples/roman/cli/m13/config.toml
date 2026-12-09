@@ -4,7 +4,7 @@
 #   crowdphot photometry image config.toml    # run each image individually
 #   crowdphot register config.toml            # align all the images on each other and on Gaia DR3
 #   crowdphot plan config.toml                # divide the skycells the images reach into tiles for the joint fit
-#   crowdphot photometry joint config.toml    # fit all the images together, tile by tile
+#   crowdphot photometry joint config.toml    # fit all the images together, cell by cell
 
 run_dir = "run"                 # every output goes under run/
 backend = ["gpu", "cpu"]        # run on a GPU when the machine has one, else the CPU

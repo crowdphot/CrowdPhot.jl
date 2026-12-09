@@ -1,9 +1,5 @@
 # [`plan`](@id cli_plan)
 
-!!! warning "Partly implemented"
-    `plan` and `photometry joint`, which fits the plan's cells, are built; `photometry joint` is being redesigned to
-    join each cell's tiles itself.
-
 ```
 crowdphot plan <config.toml>
 ```
@@ -293,7 +289,7 @@ backend is not: each process reads its backend from the configuration on the mac
 
 | File | Content |
 |:--|:--|
-| `run_cells.toml` | every cell of the run, numbered from 1 across the regions, the regions in name order and each region's cells in name order (by `x`, then `y`), so that consecutive cells are neighbors: its `region`, its number there (`region_cell`), its name (`cell`), and its number of `tiles`; each region's plan hash; and as `uncovered`, the named cells of regions that no image the plan fits comes near, with their regions. `photometry joint --cell c` takes this number (or the name), so one job array covers every region |
+| `run_cells.toml` | every cell of the run, numbered from 1 across the regions, the regions in name order and each region's cells in name order (by `x`, then `y`), so that consecutive cells are neighbors: its `region`, its number there (`region_cell`), its name (`cell`), its number of `tiles`, and whether it is `uncovered`; and each region's plan hash. The named cells of regions that no image the plan fits comes near are numbered with the others, uncovered and with no tiles. `photometry joint --cell c` takes this number (or the name), so one job array covers every region |
 | `<region>/` | the region's plan folder (below), named by the region (`270m27`) |
 | `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), plus the frame's scale and pixels per core, per region its cells, each with its tiles, whether it is uncovered, and its tiles' memory estimates by kind, and per image the fraction of its footprint inside the target, its map's source, and its flux scale |
 

@@ -1,26 +1,33 @@
-# The `photometry joint` stage (docs/src/cli/photometry_joint.md): the plan's tiles, each fitted jointly on the images
-# it reaches (CrowdPhot.Joint's `read_job` and `fit_tile`), job by job.  Its units are tiles, grouped by their job (a cell
-# of the plan): `--job j` runs a job's tiles, `--task i/n` those of the i-th block of consecutive jobs.  A tile's output is named by its
-# identity hash, which covers everything its fit depends on, so it has no options or inputs of its own to go stale: the
-# plan does, and the stage stops while the plan is stale.
+# The `photometry joint` stage (docs/src/cli/photometry_joint.md): each cell of the plan fitted jointly on the images it
+# reaches, tile by tile (CrowdPhot.Joint's `read_cell` and `fit_tile`), each tile saved as working files (`write_tile`),
+# and the tiles joined into the cell's outputs (`read_tile` and `merge_tiles`).  Its units are the cells, in
+# run_cells.toml's order: `--cell c` runs one, `--task i/n` the i-th block of consecutive cells.  A finished cell is
+# current while its tiles' identity hashes, which cover everything their fits depend on, and its output format are
+# unchanged: the plan has the options and inputs that can go stale, and the stage stops while the plan is stale.
 
-const JOINT_CATALOG_VERSION = 1
+const JOINT_CATALOG_VERSION = 2       # 2: one catalog per cell (1: per tile)
+const JOINT_FORMATS = ("fits", "asdf")
 
 """
     joint_settings(cfg) -> (settings, options)
 
 What `photometry joint` reads itself: the run's images and the options of the loaders it may use, the plan's settings
-and record as `plan` would make them now (to check that the plan is current), and the starting PSF's choices; a
-`cache` for the units found and the job whose images are loaded.  It records no options of its own beyond its
-precision: everything its fits use is in the plan, and in each tile's identity hash.
+and record as `plan` would make them now (to check that the plan is current), the starting PSF's choices, how the
+cells' outputs are written (`format`, `keep_tiles`), and a `cache` for the units found and the cell whose images are
+loaded.  Its options are the format, beside its precision: everything its fits use is in the plan, and in each tile's
+identity hash.
 """
 function joint_settings(cfg::Config)
-    plan_s, plan_rec = plan_settings(cfg)
-    s = plan_s
+    s, plan_rec = plan_settings(cfg)
+    t = subtable(cfg, "photometry.joint")
+    format = setting(t, "photometry.joint", "format", String; default = "fits")
+    format in JOINT_FORMATS || cli_error("[photometry.joint].format must be \"fits\" or \"asdf\", not $(repr(format))")
+    keep_tiles = setting(t, "photometry.joint", "keep_tiles", Bool; default = false)
     roman = s.loader in ("auto", "roman") ? first(roman_loader_settings(cfg)) : nothing
     wfc3ir = s.loader in ("auto", "wfc3ir") ? first(wfc3ir_loader_settings(cfg)) : nothing
     return (; images = Dict(im.name => im for im in s.images), loader = s.loader, roman, wfc3ir, generic = s.generic, plan_record = plan_rec,
-            reference = s.reference, apply = s.apply, cache = Dict{Symbol, Any}()), Dict{String, Any}()
+            reference = s.reference, apply = s.apply, format, keep_tiles, cache = Dict{Symbol, Any}()),
+           Dict{String, Any}("photometry.joint" => Dict{String, Any}("format" => format))
 end
 
 # The plan's recorded inputs, against what they are now (`plan_resolve!`'s, as it would find them): what makes it stale
@@ -78,10 +85,10 @@ end
 """
     joint_units(ctx) -> Vector{Unit}
 
-The plan's tiles, job by job (`run_jobs.toml`'s order), each a unit named by its cell and tile number, its output
-`photometry/joint/tiles/<hash>/` and its `index` its job's number.  Before any: the plan must exist and be current, its
-options matching what `plan` would record now and its inputs (the images, their PSF and map files, register's flux
-scales) unchanged, or the stage stops naming what changed.
+The run's cells (`run_cells.toml`'s order), each a unit named by its cell, its output `photometry/joint/cells/<cell>/`
+and its `index` its number in the run.  Before any: the plan must exist and be current, its options matching what `plan`
+would record now and its inputs (the images, their PSF and map files, register's flux scales) unchanged, or the stage
+stops naming what changed.
 """
 function joint_units(ctx)
     c = ctx.settings.cache
@@ -89,21 +96,21 @@ function joint_units(ctx)
     rd = ctx.run_dir
     pdir = joinpath(rd, "plan")
     rec = finished_record(pdir)
-    rec === nothing && cli_error("photometry joint fits the plan's tiles, and plan has not run (`$(command(ctx.cfg, "plan"))`)")
-    jfile = joinpath(pdir, "run_jobs.toml")
-    jf = TOML.parsefile(jfile)
+    rec === nothing && cli_error("photometry joint fits the plan's cells, and plan has not run (`$(command(ctx.cfg, "plan"))`)")
+    cfile = joinpath(pdir, "run_cells.toml")
+    # an earlier CrowdPhot's plan lists jobs, not cells; plan finds it current, so it is removed by hand
+    isfile(cfile) || cli_error("$pdir was made by an earlier CrowdPhot, which listed the run's cells as jobs: remove the folder and run `$(command(ctx.cfg, "plan"))` again")
+    jf = TOML.parsefile(cfile)
     toml_hash(Dict{String, Any}(k => v for (k, v) in jf if k != "hash")) == get(jf, "hash", nothing) ||
-        cli_error("$jfile doesn't match its hash: edited or damaged; run plan again (`$(command(ctx.cfg, "plan")) --rerun-stale`)")
+        cli_error("$cfile doesn't match its hash: edited or damaged; run plan again (`$(command(ctx.cfg, "plan")) --rerun-stale`)")
     plans = Dict{String, Any}(r => CrowdPhot.Joint.read_plan(joinpath(pdir, r)) for r in keys(jf["regions"]))
     for (r, h) in jf["regions"]
-        plans[r].hash == h || cli_error("$(joinpath(pdir, r)) is not the plan run_jobs.toml was written with: run plan again")
+        plans[r].hash == h || cli_error("$(joinpath(pdir, r)) is not the plan run_cells.toml was written with: run plan again")
     end
     changes = vcat(option_changes(get(rec, "options", Dict{String, Any}()), as_recorded(ctx.settings.plan_record)), plan_input_changes(ctx, rec, plans))
     isempty(changes) || cli_error("the plan is stale; run `$(command(ctx.cfg, "plan")) --rerun-stale`, which keeps the tiles the change doesn't " *
                                   "affect, then photometry joint again:\n  " * join(changes, "\n  "))
-    tdir = joinpath(stage_dir(rd, ctx.stage), "tiles")
-    units = Unit[]; where = Dict{String, Any}()
-    # each region's tiles by cell, once (a job is a cell)
+    # each region's tiles by cell, once
     bycell = Dict{String, Dict{Int, Vector{Int}}}()
     for (r, p) in plans
         d = bycell[r] = Dict{Int, Vector{Int}}()
@@ -111,23 +118,29 @@ function joint_units(ctx)
             push!(get!(d, t.cell, Int[]), k)
         end
     end
-    for j in jf["jobs"]
-        p = plans[j["region"]]
-        for k in get(bycell[j["region"]], j["region_job"], Int[])
-            t = p.tiles[k]
-            out = joinpath(tdir, t.hash)
-            push!(units, Unit("$(j["cell"]) tile $k", out, Int(j["job"])))
-            where[out] = (; region = String(j["region"]), region_job = Int(j["region_job"]), job = Int(j["job"]), cell = String(j["cell"]), tile = k, hash = t.hash)
-        end
+    cdir = joinpath(stage_dir(rd, ctx.stage), "cells")
+    units = Unit[]; where = Dict{String, Any}()
+    for e in jf["cells"]
+        r = String(e["region"]); n = String(e["cell"])
+        # a cell of a region no image comes near has no plan folder, and no tiles
+        ks = haskey(bycell, r) ? get(bycell[r], Int(e["region_cell"]), Int[]) : Int[]
+        length(ks) == e["tiles"] || cli_error("$cfile gives cell $n $(e["tiles"]) tiles, its region's plan $(length(ks)): run plan again")
+        out = joinpath(cdir, n)
+        push!(units, Unit(n, out, Int(e["number"])))
+        where[out] = (; region = r, region_cell = Int(e["region_cell"]), number = Int(e["number"]), cell = n, tiles = ks,
+                      hashes = String[plans[r].tiles[k].hash for k in ks])
     end
+    c[:plans] = plans
     c[:where] = where
     c[:kinds] = unique(n == "cpu" ? "cpu" : "gpu" for n in rec["options"]["photometry.joint"]["backend"])
-    c[:jobs] = length(jf["jobs"])
     c[:units] = units
     return units
 end
 
-# Image `name` of job `J` (`read_job`'s), as the fit takes it: loaded with the run's loader options (equal to the
+# A cell's inputs: its tiles' identity hashes, whatever their numbers in the plan (a re-plan can renumber them).
+joint_inputs(ctx, u) = Dict{String, Any}("tiles" => sort(ctx.settings.cache[:where][u.output].hashes))
+
+# Image `name` of cell `J` (`read_cell`'s), as the fit takes it: loaded with the run's loader options (equal to the
 # plan's, as the plan is current), its PSF file from the plan read and calibrated for total fluxes as photometry image
 # does, its map applied before the file's WCS, and its flux scale the loader's times the plan's.  Also its catalog facts.
 function joint_image(ctx, entry, cal)
@@ -164,24 +177,23 @@ function joint_image(ctx, entry, cal)
     return ji, (; band = img.band, flux_unit = img.flux_unit, mag_system = img.mag_system, zeropoint = img.zeropoint, zeropoint_source = zs)
 end
 
-# The job of the unit `w` (`joint_units`' `where`), with its images loaded: kept for the job's tiles, which run one after
-# another, until a tile of another job comes.  The loaded images are kept by name with their calibration's hash (the
-# plan's table of it), and a new job keeps those it uses with the same calibration: the others are dropped and collected
-# before its missing ones are loaded, so the process holds one job's images at most, however many jobs it runs.
-# Consecutive jobs are neighboring cells (run_jobs.toml's order, and --task's blocks), which share most of their images.
-# Its tiles' memory estimates are compared with the device's.
-function joint_job!(ctx, w)
+# The cell `w` (`joint_units`' `where`) as read_cell reads it, with its images loaded: kept for the cell's tiles, which
+# run one after another.  The loaded images are kept by name with their calibration's hash (the plan's table of it), and
+# a new cell keeps those it uses with the same calibration: the others are dropped and collected before its missing ones
+# are loaded, so the process holds one cell's images at most, however many cells it runs.  Consecutive cells are
+# neighbors (run_cells.toml's order, and --task's blocks), which share most of their images.  Its tiles' memory
+# estimates are compared with the device's.
+function joint_cell!(ctx, w)
     c = ctx.settings.cache
-    key = (w.region, w.region_job)
-    get(c, :job_key, nothing) == key && return c[:job]
-    delete!(c, :job); delete!(c, :job_key)
-    J = CrowdPhot.Joint.read_job(joinpath(ctx.run_dir, "plan", w.region), w.region_job)
-    @info "photometry joint: job $(w.job), cell $(w.cell): $(length(J.tiles)) tile$(length(J.tiles) == 1 ? "" : "s"), $(length(J.images)) images"
+    key = (w.region, w.region_cell)
+    get(c, :cell_key, nothing) == key && return c[:cell]
+    delete!(c, :cell); delete!(c, :cell_key)
+    J = CrowdPhot.Joint.read_cell(joinpath(ctx.run_dir, "plan", w.region), w.region_cell)
     loaded = get!(() -> Dict{String, Any}(), c, :loaded)   # name => (; cal, image, facts)
     want = Dict(im.name => toml_hash(im.meta) for im in values(J.images))
     drop = [n for (n, x) in loaded if get(want, n, nothing) != x.cal]
     foreach(n -> delete!(loaded, n), drop)
-    isempty(drop) || GC.gc()                                 # their memory back before this job's images are loaded
+    isempty(drop) || GC.gc()                                 # their memory back before this cell's images are loaded
     kept = length(loaded)
     t_load = @elapsed for im in values(J.images)
         haskey(loaded, im.name) && continue
@@ -192,7 +204,7 @@ function joint_job!(ctx, w)
     end
     images = Dict{String, CrowdPhot.Joint.JointImage}(n => x.image for (n, x) in loaded)
     facts = Dict{String, Any}(n => x.facts for (n, x) in loaded)
-    @info "  $(kept) images kept from the last job, $(length(loaded) - kept) loaded in $(round(t_load; digits = 1)) s"
+    @info "  $(length(J.images)) images: $(kept) kept from the last cell, $(length(loaded) - kept) loaded in $(round(t_load; digits = 1)) s"
     dev = device!(ctx)
     kind = dev.kind === :cpu ? "cpu" : "gpu"
     q = findfirst(==(kind), c[:kinds])
@@ -200,15 +212,66 @@ function joint_job!(ctx, w)
         @warn "this process runs on a $kind, and the plan made no memory estimate for one ([photometry.joint].backend lists no $kind)"
     else
         big = [(k, t.mem_ests[q]) for (k, t) in J.tiles if t.mem_ests[q] > dev.total_memory]
-        isempty(big) || @warn "job $(w.job): $(length(big)) tile$(length(big) == 1 ? "" : "s") may not fit in the $(dev.name)'s " *
+        isempty(big) || @warn "cell $(w.cell): $(length(big)) tile$(length(big) == 1 ? "" : "s") may not fit in the $(dev.name)'s " *
                               "$(Base.format_bytes(dev.total_memory)) (estimates up to $(Base.format_bytes(round(Int, maximum(last, big))))); [plan].max_memory sets the tiles' budget"
     end
-    c[:job] = (; J, images, facts)
-    c[:job_key] = key
-    return c[:job]
+    c[:cell] = (; J, images, facts)
+    c[:cell_key] = key
+    return c[:cell]
 end
 
-# The tile's catalog as written: fit_tile's columns, with each band's magnitudes after its fluxes, and their units.
+# Tile `k` of the cell `w` fitted and saved in its working folder `wdir` (`write_tile`), with what the cell's outputs and
+# record need beside the fit: its place, the pixels it read, the device, and the flux unit, magnitude system and
+# zeropoint of each band it fitted.  A tile no image has a usable pixel in is saved as `empty.toml` alone.
+function joint_fit_tile(ctx, w, k, wdir)
+    C = joint_cell!(ctx, w)
+    J = C.J
+    t = J.tiles[k]
+    t.hash == basename(wdir) || cli_error("cell $(w.cell): the plan's cell file gives tile $k another identity than its index; run plan again")
+    @info "  tile $k: $(length(t.cutouts)) cutouts"
+    dev = device!(ctx)
+    R = try
+        CrowdPhot.Joint.fit_tile(J, k, C.images; backend = dev.backend, T = precision_type(ctx), show_trace = true)
+    catch err
+        # each GPU package has its own out-of-memory error: named for what to change
+        (err isa OutOfMemoryError || occursin("OutOfMemory", string(nameof(typeof(err))))) || rethrow()
+        cli_error("cell $(w.cell) tile $k ran out of memory on the $(dev.name) ($(Base.format_bytes(dev.total_memory))): lower [plan].max_memory and run " *
+                  "`$(command(ctx.cfg, "plan")) --rerun-stale`, which splits its cell into more tiles ($(sprint(showerror, err)))")
+    end
+    q = findfirst(==(dev.kind === :cpu ? "cpu" : "gpu"), ctx.settings.cache[:kinds])
+    meta = Dict{String, Any}("core" => [[first(r), last(r)] for r in t.core], "padded" => [[first(r), last(r)] for r in t.padded],
+                             "cutouts" => [Dict{String, Any}("name" => c.name, "rows" => [first(c.rows), last(c.rows)], "cols" => [first(c.cols), last(c.cols)]) for c in t.cutouts],
+                             "device" => dev.name, "device_memory" => dev.total_memory, (q === nothing ? () : ("memory_estimate" => t.mem_ests[q],))...)
+    if R === nothing
+        @info "  empty: no image has a usable pixel in it"
+        tmp = joinpath(dirname(wdir), "." * basename(wdir) * ".tmp-" * randstring(8))     # as write_tile names its own
+        mkpath(tmp)
+        open(io -> TOML.print(io, meta; sorted = true), joinpath(tmp, "empty.toml"), "w")
+        mv(tmp, wdir)
+        return
+    end
+    bands = Dict{String, Any}()
+    for n in R.image_names
+        f = C.facts[n]
+        haskey(bands, string(f.band)) && continue
+        bands[string(f.band)] = Dict{String, Any}("flux_unit" => f.flux_unit, "mag_system" => f.mag_system, "zeropoint" => Float64(f.zeropoint),
+                                                  "zeropoint_source" => something(f.zeropoint_source, ""))
+    end
+    meta["bands"] = bands
+    t_write = @elapsed CrowdPhot.Joint.write_tile(wdir, R; meta)
+    @info "  $(length(R.catalog)) sources over the padded tile; saved in $(round(t_write; digits = 1)) s"
+    return
+end
+
+# A tile's working folder read back: `read_tile`'s result (`nothing` for an empty tile) and the meta saved with it.
+function joint_read_tile(wdir)
+    isfile(joinpath(wdir, "empty.toml")) && return nothing, TOML.parsefile(joinpath(wdir, "empty.toml"))
+    R = CrowdPhot.Joint.read_tile(wdir)
+    return R, R.meta
+end
+
+# The cell's catalog as written: the joint catalog's columns, with each of the plan's `bands`' magnitudes after its
+# fluxes (NaN for a band without data in the cell, so that every cell's catalog has the same columns), and their units.
 function joint_catalog(cat, bands, facts)
     cols = Pair{String, AbstractVector}[]
     units = Dict{String, String}("u" => "pix", "v" => "pix", "u_err" => "pix", "v_err" => "pix", "uv_cov" => "pix2", "ra" => "deg", "dec" => "deg",
@@ -219,96 +282,130 @@ function joint_catalog(cat, bands, facts)
         m === nothing && continue
         b = Symbol(m[1]); b in bands || continue
         f = getproperty(cat, Symbol(:flux_, b)); e = getproperty(cat, c)
-        zp = facts[b].zeropoint
-        push!(cols, "mag_$b" => _mags(f, zp), "mag_err_$b" => CrowdPhot.abmag_err.(f, e))
-        units["flux_$b"] = units["flux_err_$b"] = facts[b].flux_unit
+        if haskey(facts, b)
+            push!(cols, "mag_$b" => _mags(f, facts[b].zeropoint), "mag_err_$b" => CrowdPhot.abmag_err.(f, e))
+            units["flux_$b"] = units["flux_err_$b"] = facts[b].flux_unit
+        else
+            push!(cols, "mag_$b" => fill(NaN, length(f)), "mag_err_$b" => fill(NaN, length(f)))
+        end
         units["mag_$b"] = units["mag_err_$b"] = "mag"
     end
     names = Set(first.(cols))
     return cols, filter(((k, _),) -> k in names, units)
 end
 
-# The tile's products over its core, on its part of the frame's detection grid: the maps in one file, each band's coadd
-# quantities in one file per band.  Taken from what the fit returned (the `coadd` shorthand of `products` is several):
-# a map is a matrix, a coadd a table of matrices by band; anything else (the per-image products, which `plan` refuses for
-# this stage, are vectors of matrices) is not written.
-function write_joint_products(dir, R, J, t)
-    K = J.options.detection.detection_oversampling
-    (cr, cc) = t.core; (pr, pc) = t.padded
-    f = J.frame; off = first.(t.core) .- 1
-    grid = CrowdPhot.Joint.oversample(TanGrid(f.ra0, f.dec0, f.scale, length(cr), length(cc), f.cy - off[1], f.cx - off[2]), K)
-    tr = ((K * (first(cr) - 1) + 1):(K * last(cr))) .- K * (first(pr) - 1)
-    tc = ((K * (first(cc) - 1) + 1):(K * last(cc))) .- K * (first(pc) - 1)
+# The cell's products over its core (`merge_tiles`' `P`, on the cell's detection grid): the maps in one file, and each
+# band's coadd quantities in one file per band, for the `bands` with data, in `format`.  A map is a matrix, a coadd a
+# table of matrices by band.
+function write_cell_products(dir, P, bands, format)
+    write, ext = format == "asdf" ? (CrowdPhot.Joint.write_asdf, "asdf") : (CrowdPhot.Joint.write_fits, "fits")
     written = String[]
-    prods = R.products === nothing ? (;) : R.products
-    maps = [String(k) => collect(view(v, tr, tc)) for (k, v) in pairs(prods) if v isa AbstractMatrix]
-    isempty(maps) || (CrowdPhot.Joint.write_fits(joinpath(dir, "maps.fits"), grid, maps); push!(written, "maps.fits"))
-    coadds = [(k, v) for (k, v) in pairs(prods) if v isa NamedTuple && all(x -> x isa AbstractMatrix, values(v))]
-    for b in J.bands
-        hdus = [replace(String(k), "coadd_" => "") => collect(view(getproperty(v, b), tr, tc)) for (k, v) in coadds if haskey(v, b)]
+    maps = Tuple(String(k) => v for (k, v) in pairs(P) if v isa AbstractMatrix)
+    isempty(maps) || (write(joinpath(dir, "maps.$ext"), P.grid, maps); push!(written, "maps.$ext"))
+    coadds = [(k, v) for (k, v) in pairs(P) if v isa NamedTuple]
+    for b in bands
+        hdus = Tuple(replace(String(k), "coadd_" => "") => getproperty(v, b) for (k, v) in coadds if haskey(v, b))
         isempty(hdus) && continue
-        CrowdPhot.Joint.write_fits(joinpath(dir, "coadd_$b.fits"), grid, hdus)
-        push!(written, "coadd_$b.fits")
+        write(joinpath(dir, "coadd_$b.$ext"), P.grid, hdus)
+        push!(written, "coadd_$b.$ext")
     end
     return written
 end
 
 function joint_run(ctx, u, dir)
-    w = ctx.settings.cache[:where][u.output]
-    job = joint_job!(ctx, w)
-    J = job.J
-    t = J.tiles[w.tile]
-    t.hash == w.hash || cli_error("$(u.name): the plan's job file gives this tile another identity than its index; run plan again")
-    @info "photometry joint $(u.name) (job $(w.job)): $(length(t.cutouts)) cutouts"
-    dev = device!(ctx)
-    R = try
-        CrowdPhot.Joint.fit_tile(J, w.tile, job.images; backend = dev.backend, T = precision_type(ctx), show_trace = true)
-    catch err
-        # each GPU package has its own out-of-memory error: named for what to change
-        (err isa OutOfMemoryError || occursin("OutOfMemory", string(nameof(typeof(err))))) || rethrow()
-        cli_error("$(u.name) ran out of memory on the $(dev.name) ($(Base.format_bytes(dev.total_memory))): lower [plan].max_memory and run " *
-                  "`$(command(ctx.cfg, "plan")) --rerun-stale`, which splits its cell into more tiles ($(sprint(showerror, err)))")
+    s = ctx.settings
+    w = s.cache[:where][u.output]
+    cell = Dict{String, Any}("number" => w.number, "region" => w.region, "region_cell" => w.region_cell)
+    if isempty(w.tiles)
+        @info "photometry joint $(w.cell): uncovered, no image reaches it"
+        return Dict{String, Any}("status" => "uncovered", "cell" => cell)
     end
-    tile = Dict{String, Any}("hash" => t.hash, "plan_hash" => J.plan_hash, "region" => w.region, "cell" => w.cell, "job" => w.job, "tile" => w.tile,
-                             "core" => [[first(r), last(r)] for r in t.core], "padded" => [[first(r), last(r)] for r in t.padded],
-                             "images" => [Dict{String, Any}("name" => c.name, "rows" => [first(c.rows), last(c.rows)], "cols" => [first(c.cols), last(c.cols)]) for c in t.cutouts])
-    q = findfirst(==(dev.kind === :cpu ? "cpu" : "gpu"), ctx.settings.cache[:kinds])
-    mem = Dict{String, Any}("device" => dev.name, "device_memory" => dev.total_memory, (q === nothing ? () : ("estimate" => t.mem_ests[q],))...)
-    if R === nothing
+    plan = s.cache[:plans][w.region]
+    cell["plan_hash"] = plan.hash
+    @info "photometry joint $(w.cell) (cell $(w.number)): $(length(w.tiles)) tile$(length(w.tiles) == 1 ? "" : "s")"
+    tdir = mkpath(joinpath(stage_dir(ctx.run_dir, ctx.stage), "tiles"))
+    results = Any[]; tiles = Dict{String, Any}[]; facts = Dict{Symbol, Any}()
+    # saves an earlier attempt left unfinished (killed while writing), beside the tiles' folders; the cell's claim keeps
+    # any other process from saving its tiles now
+    for n in readdir(tdir)
+        any(h -> startswith(n, ".$h.tmp-"), w.hashes) && rm(joinpath(tdir, n); recursive = true, force = true)
+    end
+    for (k, h) in zip(w.tiles, w.hashes)
+        wdir = joinpath(tdir, h)
+        # a tile an earlier attempt finished (or kept by keep_tiles across a re-plan) is not fitted again; a folder of
+        # another kind there (an earlier CrowdPhot's tile output) is replaced
+        reused = isfile(joinpath(wdir, "tile.toml")) || isfile(joinpath(wdir, "empty.toml"))
+        if !reused && ispath(wdir)
+            @warn "$wdir is not a saved tile of this CrowdPhot (an earlier version's output?); it is replaced"
+            rm(wdir; recursive = true)
+        end
+        reused ? @info("  tile $k: finished earlier, reused") : joint_fit_tile(ctx, w, k, wdir)
+        R, tmeta = joint_read_tile(wdir)
+        push!(results, R)
+        tr = merge(Dict{String, Any}("tile" => k, "hash" => h, "reused" => reused, "status" => R === nothing ? "empty" : "fitted"),
+                   Dict{String, Any}(k2 => v for (k2, v) in tmeta if k2 != "bands"))
+        if R !== nothing
+            merge!(tr, Dict{String, Any}("converged" => R.converged, "sources" => length(R.catalog), "passes" => R.passes,
+                                         "seconds_cutouts" => R.t_cutout, "seconds_setup" => R.t_setup, "seconds_final" => R.t_final))
+            for (b, f) in tmeta["bands"]
+                get!(facts, Symbol(b), (; flux_unit = f["flux_unit"], mag_system = f["mag_system"], zeropoint = f["zeropoint"],
+                                        zeropoint_source = f["zeropoint_source"]))
+            end
+        end
+        push!(tiles, tr)
+    end
+    if all(isnothing, results)
         @info "  empty: no image has a usable pixel in it"
-        return Dict{String, Any}("status" => "empty", "tile" => tile, "memory" => mem)
+        return Dict{String, Any}("status" => "empty", "cell" => cell, "tiles" => tiles)
     end
-    facts = Dict{Symbol, Any}()
-    for (name, f) in job.facts
-        haskey(facts, Symbol(f.band)) || (facts[Symbol(f.band)] = f)
-    end
-    bands = [b for b in J.bands if haskey(facts, b)]
-    cols, units = joint_catalog(R.catalog, bands, facts)
-    fr = J.frame
-    meta = Dict{String, String}("tile_hash" => t.hash, "plan_hash" => J.plan_hash, "region" => w.region, "cell" => w.cell, "bands" => join(string.(bands), " "),
-                                "pixel_indices" => "1-based", "format_version" => string(JOINT_CATALOG_VERSION),
-                                "frame" => join(("$f=$(getfield(fr, f))" for f in fieldnames(TanGrid)), " "))
-    for b in bands
-        f = facts[b]
-        meta["flux_unit_$b"] = f.flux_unit; meta["mag_system_$b"] = f.mag_system; meta["zeropoint_$b"] = string(f.zeropoint)
-        something(f.zeropoint_source, "") == "" || (meta["zeropoint_source_$b"] = f.zeropoint_source)
+    t_join = @elapsed begin
+        m = CrowdPhot.Joint.merge_tiles(plan, w.region_cell, results)
+        cat = m.catalog
+        # each source in the cell whose core holds it on the sky, so in exactly one cell of the run, also where
+        # projection regions meet; the merged catalog also has the sources around the cell its tiles' rings found
+        r0, i0, j0 = CrowdPhot.Roman.parse_skycell(w.cell)
+        own = [CrowdPhot.Roman.skycell_at(cat.ra[i], cat.dec[i]; hint = r0) == (r0, i0, j0) for i in eachindex(cat.ra)]
+        kept = findall(own)
+        newid = zeros(Int32, length(own)); newid[kept] .= 1:length(kept)
+        bands = [b for b in plan.bands if haskey(facts, b)]
+        C = (; (k => (k === :source_id ? Int32.(1:length(kept)) : getproperty(cat, k)[kept]) for k in propertynames(cat) if k !== :tile)...)
+        cols, units = joint_catalog(C, plan.bands, facts)
+        fr = plan.frame
+        meta = Dict{String, String}("plan_hash" => plan.hash, "cell" => w.cell, "region" => w.region, "bands" => join(string.(bands), " "),
+                                    "pixel_indices" => "1-based", "format_version" => string(JOINT_CATALOG_VERSION),
+                                    "frame" => join(("$f=$(getfield(fr, f))" for f in fieldnames(TanGrid)), " "))
+        for b in bands
+            f = facts[b]
+            meta["flux_unit_$b"] = f.flux_unit; meta["mag_system_$b"] = f.mag_system; meta["zeropoint_$b"] = string(f.zeropoint)
+            f.zeropoint_source == "" || (meta["zeropoint_source_$b"] = f.zeropoint_source)
+        end
     end
     t_write = @elapsed begin
         write_catalog(joinpath(dir, "catalog.parquet"), cols; units, meta)
-        if R.forced !== nothing
-            F = R.forced
-            fc = Pair{String, AbstractVector}[string(c) => collect(getproperty(F, c)) for c in propertynames(F)]
-            push!(fc, "image_name" => [J.images[Int(i)].name for i in F.image])
-            write_catalog(joinpath(dir, "forced.parquet"), fc; meta = Dict("tile_hash" => t.hash, "plan_hash" => J.plan_hash))
+        if m.forced !== nothing
+            F = m.forced
+            sel = [newid[x] > 0 for x in F.source_id]
+            fc = Pair{String, AbstractVector}[string(c) => (c === :source_id ? newid[F.source_id[sel]] : collect(getproperty(F, c))[sel]) for c in propertynames(F)]
+            push!(fc, "image_name" => [plan.images[Int(i)].name for i in F.image[sel]])
+            write_catalog(joinpath(dir, "forced.parquet"), fc; meta = Dict("plan_hash" => plan.hash, "cell" => w.cell, "region" => w.region))
         end
-        products = write_joint_products(dir, R, J, t)
+        products = write_cell_products(dir, m.products, bands, s.format)
     end
-    @info "  $(length(R.catalog)) sources (its ring's included); wrote them in $(round(t_write; digits = 1)) s"
-    return Dict{String, Any}("tile" => tile, "memory" => mem, "products" => products,
-                             "fit" => Dict{String, Any}("converged" => R.converged, "sources" => length(R.catalog), "passes" => length(R.history),
-                                                        "seconds_cutouts" => R.t_cutout, "seconds_setup" => R.t_setup, "seconds_final" => R.t_final))
+    n_dup = sum(m.n_dedup; init = 0)
+    @info "  joined in $(round(t_join; digits = 1)) s: $(length(kept)) sources ($(n_dup) duplicates between tiles removed, $(length(own) - length(kept)) " *
+          "outside the cell left to its neighbors); written in $(round(t_write; digits = 1)) s"
+    return Dict{String, Any}("cell" => cell, "tiles" => tiles, "products" => products,
+                             "sources" => Dict{String, Any}("kept" => length(kept), "duplicates_removed" => n_dup, "outside_cell" => length(own) - length(kept)))
 end
 
-register_stage!(Stage(name = "photometry joint", table = "photometry.joint", unit = :job, parallel = true, tasks = true, grouped = true, fits = true,
-                      settings = joint_settings, units = joint_units, groups = ctx -> (joint_units(ctx); ctx.settings.cache[:jobs]), unit_dir = ctx -> joinpath(stage_dir(ctx.run_dir, ctx.stage), "tiles"),
-                      run = joint_run))
+# Once the cell's outputs are in place: its tiles' working files are removed, unless keep_tiles.
+function joint_after(ctx, u)
+    s = ctx.settings
+    s.keep_tiles && return
+    tdir = joinpath(stage_dir(ctx.run_dir, ctx.stage), "tiles")
+    foreach(h -> rm(joinpath(tdir, h); recursive = true, force = true), s.cache[:where][u.output].hashes)
+end
+
+register_stage!(Stage(name = "photometry joint", table = "photometry.joint", unit = :cell, parallel = true, tasks = true, fits = true,
+                      settings = joint_settings, units = joint_units, inputs = joint_inputs, unit_dir = ctx -> joinpath(stage_dir(ctx.run_dir, ctx.stage), "cells"),
+                      run = joint_run, after = joint_after))
