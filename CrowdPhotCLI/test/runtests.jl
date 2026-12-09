@@ -1623,7 +1623,8 @@ end
     write(joinpath(dir, "f64.toml"), toml * "[photometry.joint]\nprecision = \"float64\"\n")
     @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "f64.toml")))
     # so do the loader's options (how a cell's fit loads the pixels) and, for a CRDS ePSF, which of its PSFs is taken; both are in the plan
-    @test p.meta["loaders"]["images.roman"]["scale_err"] == true && p.images[1].meta["psf_format"] == "roman" && p.images[1].meta["psf_choice"]["spectral_type"] == "G2V"
+    @test p.meta["loaders"]["images.roman"]["scale_err"] == true && p.images[1].meta["psf_format"] == "roman" && p.images[1].meta["psf_choice"]["spectral_type"] == "G2V" &&
+          p.images[1].meta["psf_choice"]["extended"] == true && p.images[1].meta["psf_choice"]["extent"] == 45
     write(joinpath(dir, "scale.toml"), toml * "[images.roman]\nscale_err = false\n")
     @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "scale.toml")))
     write(joinpath(dir, "a0v.toml"), toml * "[photometry.image.psf]\nspectral_type = \"A0V\"\n")
