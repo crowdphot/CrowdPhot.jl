@@ -15,7 +15,7 @@ with another reference (`[astrometry.reference.catalog]`, `[astrometry.reference
 nothing to fetch. A Gaia file made another way works as well, as long as it has the same columns
 ([below](@ref cli_query_columns)).
 
-The query is a single unit (it takes no `--image`, `--job` or `--cell`), and like every stage it is skipped when
+The query is a single unit (it takes no `--image` or `--cell`), and like every stage it is skipped when
 finished and checked for staleness ([stale units](@ref cli_stale)): it runs again only when its options, the image
 list, or the loader's settings that decide the footprints change ([below](@ref cli_query_stale)). It will *not* run
 again if the images' WCSs change, or other files replace them under the same names; to rerun in this situation,

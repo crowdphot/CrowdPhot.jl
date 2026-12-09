@@ -569,6 +569,21 @@ function wing_template(jd::JointDetection, sc::JointScene{T}, ivs::AbstractVecto
     span(n, m) = range(min(1 + R, m), max(n - R, m); length = 17)       # keep the ±R template inside the frame
     cand = [c; vec([(u, v) for u in span(sc.frame.ny, c[1]), v in span(sc.frame.nx, c[2])])]
     ncov = [covered(p...) for p in cand]
+    # an image reaching a large frame (a tile) only in a patch between the grid's points (a detector's corner at a cell's
+    # edge): its part of the frame (its map's box, clipped to the template's margin) searched every frame pixel for a
+    # covered point, only when the grid found none
+    if maximum(ncov) == 0
+        for e in 1:E
+            b = sc.maps[e].bbox
+            us, vs = ceil(max(b[1], 1 + R)):floor(min(b[2], sc.frame.ny - R)), ceil(max(b[3], 1 + R)):floor(min(b[4], sc.frame.nx - R))
+            for u in us, v in vs
+                (n = covered(u, v)) > 0 || continue
+                push!(cand, (u, v)); push!(ncov, n)
+                break
+            end
+            maximum(ncov) > 0 && break
+        end
+    end
     maximum(ncov) > 0 || throw(ArgumentError("no image covers the frame's template grid"))
     u0, v0 = cand[argmin(k -> (ncov[k] < maximum(ncov), hypot((cand[k] .- c)...)), eachindex(cand))]
     # render far enough that every aperture within ±R of the star sees all of its light

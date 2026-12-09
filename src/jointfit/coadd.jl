@@ -19,9 +19,10 @@ Per-band coadds of `images` (`JointImage`s; `psf` may be `nothing`) on `grid` by
 the square kernel (Fruchter & Hook 2002).  Returns the requested `quantities`, each a
 `NamedTuple` keyed by band (in order of first appearance) of `grid`-sized host matrices in `T`,
 and `grid`:
-- `:data`, `:background`, `:model`, `:residual` (data - background - model): weighted means of
-  the inputs resampled to the grid, with the same weights, so the residual coadd is the data
-  coadd minus the background and model coadds;
+- `:data`, `:background`, `:model` (the background plus `model`, the sources: the model of the data), `:residual`
+  (data - background - `model`): weighted means of the inputs resampled to the grid, with the same weights, so the
+  residual coadd is the data coadd minus the model coadd, and the model coadd minus the background coadd is the
+  sources';
 - `:rms`: the noise of each output pixel, `√(Σ a² w') / Σ a w'`, exact for independent inputs;
 - `:rms_aperture`: the noise per pixel that applies to sums over areas much larger than a drop,
   as in aperture photometry on the coadd: the variance of such a sum is the sum of
@@ -58,7 +59,8 @@ Pixels with a non-positive or non-finite weight, or a non-finite value, are left
 
 `background` and `rms` (one matrix per image) default to `Background2D` of each image (minus
 `model`, if given) with `background_options` (the `JointLoopOptions.background` keywords).
-`model` is needed for `:model`; without it `:residual` is data - background.
+`model`, one matrix per image of the sources' model (no background), is needed for `:model`; without it `:residual`
+is data - background.
 
 `clip = k` rejects outliers per pixel and band where at least `clip_min_images` images
 contribute: an image is rejected where its resampled residual differs from the band's
@@ -88,7 +90,7 @@ function coadd(images::AbstractVector{<:JointImage}, grid::TanGrid; quantities =
         x === nothing || (length(x) == E && all(e -> size(x[e]) == size(images[e].data), 1:E)) ||
             throw(DimensionMismatch("`$name` must hold one matrix per image, of that image's size"))
     end
-    need_bkg = any(in(quantities), (:background, :residual)) || clip !== nothing
+    need_bkg = any(in(quantities), (:background, :model, :residual)) || clip !== nothing
     need_rms = weight === :rms
     if (need_bkg && background === nothing) || (need_rms && rms === nothing)
         bset = _background_settings(background_options)
@@ -230,16 +232,16 @@ end
 
 # Input pixel k: whether it is usable (finite data, background and model; a finite positive input
 # weight and, with weight = :rms, a finite positive 1 / rms²), its weight (the coadd's, or with
-# CW the input inverse variance, for clipping), and the values Q: :data, :background, :model,
-# :residual (data - background - model) and :signal (the model, or data - background clipped
-# at zero without one).
+# CW the input inverse variance, for clipping), and the values Q: :data, :background, :model (background + the
+# sources' model), :residual (data - background - model) and :signal (the sources' model, or data - background
+# clipped at zero without one).
 @inline function _in_pixel(inp, k, ::Val{WM}, ::Val{Q}, ::Val{CW}) where {WM, Q, CW}
     d = @inbounds inp.data[k]; wi = @inbounds inp.weight[k]
     T = typeof(d)
     b = _at(inp.bkg, k, T); m = _at(inp.model, k, T)
     w = WM === :rms ? inv(_at(inp.rms, k, T)^2) : wi
     ok = isfinite(d) & isfinite(wi) & (wi > zero(T)) & isfinite(w) & (w > zero(T)) & isfinite(b) & isfinite(m)
-    vals = map(q -> q === :data ? d : q === :background ? b : q === :model ? m : q === :residual ? d - b - m :
+    vals = map(q -> q === :data ? d : q === :background ? b : q === :model ? b + m : q === :residual ? d - b - m :
                     inp.model === nothing ? max(d - b, zero(T)) : m, Q)
     return ok, CW ? wi : w, vals
 end

@@ -104,11 +104,12 @@ function fits_wcs(g::TanGrid)
 end
 
 """
-    write_fits(path, g::TanGrid, hdus) -> path
+    write_fits(path, g::TanGrid, hdus; units = nothing) -> path
 
 Write matrices on `g` to the FITS file `path`, replacing it if it exists. Each matrix is written as an image HDU
 named by its key in `hdus`, in order, each with [`fits_wcs`](@ref)`(g)` in its header. The first entry in `hdus` is
-written to the primary HDU.
+written to the primary HDU. `units`, a dictionary of HDU names to unit strings (such as `"nJy/pixel"`), gives the HDUs
+it names a `BUNIT`.
 
 `hdus` is preferably a `NamedTuple`, such as `(; SCI = A, WHT = W)`. For names made at run time, it may instead be an
 ordered collection of `name => A` pairs (a tuple, a vector or a generator), or a single pair. A vector literal of
@@ -119,7 +120,31 @@ Each `A` is stored in CrowdPhot's `(row, col)` order and is written in the usual
 its own element type (see [`fits_wcs`](@ref)), and `permutedims(read(f[name]))` reads it back. The size check cannot
 catch an already transposed `A` on a square grid.
 """
-function write_fits(path::AbstractString, g::TanGrid, hdus)
+function write_fits(path::AbstractString, g::TanGrid, hdus; units::Union{Nothing, AbstractDict} = nothing)
+    items = _grid_arrays(path, g, hdus)
+    units = _units(path, items, units)
+    cards = fits_wcs(g)
+    FITSIO.FITS(path, "w") do f
+        for (name, A) in items
+            c = haskey(units, name) ? [cards; ("BUNIT", units[name], "unit of the values")] : cards
+            header = FITSIO.FITSHeader(String[x[1] for x in c], Any[x[2] for x in c], String[x[3] for x in c])
+            write(f, permutedims(A); header, name)
+        end
+    end
+    return path
+end
+
+# `units` as array names (strings, whatever the keys were given as) to unit strings, naming only arrays being written:
+# a misspelled name would leave its array without a unit, silently.
+function _units(path, items, units)
+    u = units === nothing ? Dict{String, String}() : Dict{String, String}(String(k) => String(v) for (k, v) in units)
+    extra = setdiff(keys(u), first.(items))
+    isempty(extra) || throw(ArgumentError("units for $(join(repr.(sort!(collect(extra))), ", ")), which $path doesn't hold"))
+    return u
+end
+
+# `name => matrix` pairs of `write_fits`' or `write_asdf`'s `hdus`, checked to be real matrices on `g`, in order.
+function _grid_arrays(path, g::TanGrid, hdus)
     hdus isa AbstractDict && throw(ArgumentError("hdus is a dictionary, whose order cannot be guaranteed: pass a NamedTuple, or a tuple or vector of name => matrix pairs"))
     items = [String(k) => A for (k, A) in (hdus isa NamedTuple ? pairs(hdus) : hdus isa Pair ? (hdus,) : hdus)]
     isempty(items) && throw(ArgumentError("no arrays to write to $path"))
@@ -127,12 +152,39 @@ function write_fits(path::AbstractString, g::TanGrid, hdus)
         A isa AbstractMatrix{<:Real} || throw(ArgumentError("HDU $(repr(name)): a matrix of real numbers, not a $(typeof(A))"))
         size(A) == (g.ny, g.nx) || throw(DimensionMismatch("HDU $(repr(name)): a $(size(A, 1)) x $(size(A, 2)) matrix is not on a $(g.ny) x $(g.nx) TanGrid"))
     end
-    cards = fits_wcs(g)
-    header = FITSIO.FITSHeader(String[c[1] for c in cards], Any[c[2] for c in cards], String[c[3] for c in cards])
-    FITSIO.FITS(path, "w") do f
-        for (name, A) in items
-            write(f, permutedims(A); header, name)
-        end
-    end
+    return items
+end
+
+# `g` as a GWCS pipeline, the gnomonic projection `fits_wcs` gives: 0-based pixel (x, y) = (col - 1, row - 1) through
+# the CD matrix about the tangent point's pixel to the projection plane (degrees), then deprojected about (ra0, dec0).
+function _gwcs(g::TanGrid)
+    s = g.scale / 3600
+    cd = SMatrix{2, 2}(-s, 0.0, 0.0, s)
+    to_plane = GWCS.AffineTransform(cd, cd * SVector(1 - g.cx, 1 - g.cy))
+    return GWCS.WCS(GWCS.Step(GWCS.Frame2D(name = "detector", unit = ("pixel", "pixel")), to_plane | GWCS.celestial_transform(GWCS.GnomonicProjection(), (g.ra0, g.dec0))),
+                    GWCS.Step(GWCS.CelestialFrame{2}(name = "world")); pixel_shape = (g.nx, g.ny))
+end
+
+"""
+    write_asdf(path, g::TanGrid, hdus; units = nothing) -> path
+
+Write matrices on `g` to the ASDF file `path`, replacing it if it exists: each matrix at the top of the tree under its
+key in `hdus`, and `g` as a GWCS object under `wcs`, the same projection [`fits_wcs`](@ref) gives. `hdus` and `units`
+are as for [`write_fits`](@ref); the units are a table `units` beside the arrays, of array names to unit strings. An
+array may not be named `wcs` or `units`. Each matrix is stored in its own element type, in the layout Python reads as `(row, col)`
+(`data[row - 1, col - 1]`), and compressed with lz4, as Roman's files are; reading it in Python needs the `lz4`
+package (`roman_datamodels` requires it). Compressed arrays are read whole, so a reader that takes many small
+cutouts is faster with [`write_fits`](@ref)'s uncompressed files.
+"""
+function write_asdf(path::AbstractString, g::TanGrid, hdus; units::Union{Nothing, AbstractDict} = nothing)
+    items = _grid_arrays(path, g, hdus)
+    units = _units(path, items, units)
+    # the tree's own keys: an array of either name would be overwritten
+    clash = intersect(first.(items), ("wcs", "units"))
+    isempty(clash) || throw(ArgumentError("arrays named $(join(repr.(clash), " and ")): write_asdf keeps the grid's WCS and the units under those names"))
+    doc = Dict{String, Any}(name => ASDF.NDArrayWrapper(permutedims(A); compression = ASDF.C_Lz4) for (name, A) in items)
+    doc["wcs"] = _gwcs(g)
+    isempty(units) || (doc["units"] = Dict{String, Any}(units))
+    ASDF.write_file(path, doc)
     return path
 end

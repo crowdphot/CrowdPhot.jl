@@ -501,6 +501,21 @@ end
     sc = JointScene(imgs, s.frame)
     tm = J.wing_template(J.JointDetection(sc, [im.psf for im in imgs], [im.origin for im in imgs], det), sc, ones(2))
     @test tm.W[tm.h + 1, tm.h + 1] ≈ 1
+    # an image smaller than the coarse grid's spacing (72 frame px here), between its points: a detector's corner in a
+    # large tile is still found
+    big = TanGrid(80.0, -69.0, 0.11, 1200, 1200)
+    small = [JointImage(zeros(40, 40), ones(40, 40), s.psfs[1], affine_sky(big, 0.0, [35.0, 35.0]); band = :A)]
+    sc = JointScene(small, big)
+    tm = J.wing_template(J.JointDetection(sc, [im.psf for im in small], [im.origin for im in small], det), sc, ones(1))
+    @test tm.W[tm.h + 1, tm.h + 1] ≈ 1
+    # rotated 45 degrees and centered at (5, 60) or (5, 70), mostly off the frame: its map's box, with the fitting margin,
+    # is not all image, and its part of the frame is a sliver
+    for t in ([5.0, 31.0], [5.0, 41.0])
+        small = [JointImage(zeros(40, 40), ones(40, 40), s.psfs[1], affine_sky(big, 45.0, t); band = :A)]
+        sc = JointScene(small, big)
+        tm = J.wing_template(J.JointDetection(sc, [im.psf for im in small], [im.origin for im in small], det), sc, ones(1))
+        @test tm.W[tm.h + 1, tm.h + 1] ≈ 1
+    end
     # a NaN template offset predicts nothing instead of gating the fainter peak
     W = fill(NaN, 5, 5); W[3, 3] = 1.0; W[3, 5] = 0.1
     two(y2, x2) = J.wing_gate((; y = [10.0, y2], x = [10.0, x2], ν = [100.0, 15.0]), (; W, h = 2, K = 1); rcore = 0.5)
@@ -901,15 +916,16 @@ end
     @test keys(p) == (names..., :grid)
     @test p.grid == J.oversample(s.frame, JointDetectionOptions().detection_oversampling)
     @test all(e -> size(p.model[e]) == size(imgs[e].data), eachindex(imgs))
-    @test all(e -> p.residual[e] ≈ imgs[e].data .- p.background[e] .- p.model[e], eachindex(imgs))
-    # the model is the returned catalog's
+    # the model is the background and the sources, so data = model + residual
+    @test all(e -> p.residual[e] ≈ imgs[e].data .- p.model[e], eachindex(imgs))
+    # its sources are the returned catalog's
     sc = JointScene(imgs, s.frame); c = R.catalog; f = JointFitOptions()
     psfs = [im.psf for im in imgs]
     rt = J.RadiusTable(sc, psfs, [im.weight for im in imgs]; model_rad = f.model_rad, nsigma = f.model_rad_nsigma, f.fit_rad, f.model_rad_max)
     θ = permutedims(hcat(c.u, c.v, c.flux_A, c.flux_B))
     m = zeros(length(sc.data)); J.render!(m, sc, θ, J.footprint(sc, θ, rt))
     flat(x) = reduce(vcat, vec.(x))
-    @test flat(p.model) ≈ m rtol = 1e-12
+    @test flat(p.model) .- flat(p.background) ≈ m rtol = 1e-12
     # the maps are joint_maps of data - background and of the residual, with the loop's 1 / rms² weights
     jd = J.JointDetection(sc, psfs, [im.origin for im in imgs], JointDetectionOptions())
     iv = ifelse.(flat([im.weight for im in imgs]) .> 0, 1 ./ flat(p.rms) .^ 2, 0.0)
@@ -938,8 +954,9 @@ end
     @test keys(pc.coadd_data) == (:A, :B) && size(pc.coadd_data.A) == (pc.grid.ny, pc.grid.nx)
     # by default the pixel products are Float32 whatever T; the counts Int32
     @test eltype(pc.coadd_data.A) == Float32 && eltype(pc.model[1]) == Float32 && eltype(pc.coadd_nimg.A) == Int32
-    C = coadd(imgs, pc.grid; quantities = (:data, :residual, :rms_aperture, :nimg), background = pc.background, rms = pc.rms, model = pc.model,
-              pixfrac = 0.8)
+    # (coadd's `model` is the sources alone: the product's model less its background)
+    C = coadd(imgs, pc.grid; quantities = (:data, :residual, :rms_aperture, :nimg), background = pc.background, rms = pc.rms,
+              model = pc.model .- pc.background, pixfrac = 0.8)
     for (a, b) in ((C.data.B, pc.coadd_data.B), (C.residual.A, pc.coadd_residual.A), (C.rms_aperture.A, pc.coadd_rms_aperture.A))
         k = isfinite.(a) .& isfinite.(b)
         @test count(xor.(isfinite.(a), isfinite.(b))) <= 2 && maximum(abs.(a[k] .- b[k])) < 1e-4 * maximum(abs, b[k])

@@ -486,7 +486,7 @@ function image_catalog(cat, m, to_sky, band, origin, zeropoint; flux = getproper
     append!(cols, ["ra", "dec", "ra_err", "dec_err", "radec_cov"] .=> [getindex.(sky, i) for i in 1:5])
     f, e = flux, flux_err
     append!(cols, ["flux_$band" => f, "flux_err_$band" => e, "mag_$band" => _mags(f, zeropoint),
-                   "mag_err_$band" => [x > 0 ? 2.5 / log(10) * s / x : NaN for (x, s) in zip(f, e)]])
+                   "mag_err_$band" => CrowdPhot.abmag_err.(f, e)])
     # the frame's positions are replaced above; the scatter between images, or between bands, is always NaN with one
     skip = Set(Symbol.(("u", "v", "u_err", "v_err", "uv_cov", "ra", "dec", "ra_err", "dec_err", "radec_cov", "nimg", "shift_chi2", "source_id",
                         "flux_$band", "flux_err_$band", "flux_chi2_$band")))
@@ -682,7 +682,7 @@ function image_stage_run(ctx, u, dir)
     # each product on the image's own pixels, in its file's format with its file's WCS (an L2 file's layout for Roman, a
     # FITS image's WCS keywords for a FITS image), in the catalog's flux unit per pixel: the fit's products are in the
     # image's data units, and flux_scale is data units per flux_unit (each product is linear in the data)
-    unit = "$(img.flux_unit) per pixel"
+    unit = "$(img.flux_unit)/pixel"
     for name in s.products
         a = only(getproperty(R.products, Symbol(name))) ./ img.flux_scale
         if roman

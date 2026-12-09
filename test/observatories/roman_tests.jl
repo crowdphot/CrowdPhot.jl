@@ -525,7 +525,7 @@ end
         l2u = load_image(pathu; area = nothing, ramp_weights = :uniform)
         @test l2u.data == masked(permutedims(data .+ Float32.(dumo))) && l2u.data isa Matrix{Float32}
         @test l2u.err == permutedims(err) && l2u.dq == l2.dq
-        @test l2u.n_uniform == (; n_jump = 0, n_replaced = 0) && l2.n_uniform === nothing
+        @test l2u.n_uniform == (; n_jump = 0, n_replaced = 0, n_saturated = 0) && l2.n_uniform === nothing
         @test_throws "has no \"dumo\" array" load_image(path; ramp_weights = :uniform)
         # the same exposure after romancal's flux step: data and err in MJy/sr (times 0.2), dumo still in DN/s
         flux_meta = merge(bm, OrderedDict("cal_step" => OrderedDict("flux" => "COMPLETE"), "photometry" => OrderedDict("conversion_megajanskys" => 0.2, "pixel_area" => 2.0e-13)))
@@ -549,7 +549,7 @@ end
         ASDF.save(pathj, OrderedDict("roman" => merge(tree["roman"], OrderedDict("dq" => nd(dqj, "uint32"), "dumo" => nd(dumoj, "float16")))))
         l2j = load_image(pathj; area = nothing, ramp_weights = :uniform)
         @test l2j.data[1, 1] == 11 && l2j.data[2, 2] == 25 && l2j.data[3, 3] == 34      # unflagged (3, 3) keeps its dumo
-        @test l2j.n_uniform == (; n_jump = 2, n_replaced = 1)
+        @test l2j.n_uniform == (; n_jump = 2, n_replaced = 1, n_saturated = 0)
         @test load_image(pathj; area = nothing, ramp_weights = :uniform, uniform_jumps = :keep).data[1, 1] == 111
         l2d = load_image(pathj; area = nothing, ramp_weights = :uniform, uniform_jumps = :data)
         @test l2d.data[2, 2] == 22 && l2d.data[3, 3] == 34 && l2d.n_uniform.n_replaced == 2
@@ -564,6 +564,20 @@ end
         @test uniform_delta(d, Float32[0 0 0 101], q, e).delta[4] == 0
         @test uniform_delta(d, Float32[0 0 0 101], q, e; frac = 0.3).delta[4] == 101
         @test_throws DimensionMismatch uniform_delta(d, Float32[1 2], q, e)
+        # a SATURATED pixel keeps its optimal value whatever its jump flag and `jumps`, and is not counted as a jump
+        S = DQ_FLAGS[:SATURATED]
+        qs = UInt32[S S | J J 0]
+        for jumps in (:clip, :keep)
+            us = uniform_delta(d, Float32[-30 -30 4 2], qs, ones(Float32, 1, 4); jumps)
+            @test us.delta == Float32[0 0 4 2] && us.n_saturated == 2 && us.n_jump == 1 && us.n_replaced == 0
+        end
+        # through load_image: (1, 1) saturated, its uniform value 40% low, takes the optimal one
+        dqs = copy(dq_raw); dqs[1, 1] |= S
+        dumos = zeros(Float16, nx, ny); dumos[1, 1] = -4; dumos[3, 3] = 1
+        paths = joinpath(dir, "l2_sat.asdf")
+        ASDF.save(paths, OrderedDict("roman" => merge(tree["roman"], OrderedDict("dq" => nd(dqs, "uint32"), "dumo" => nd(dumos, "float16")))))
+        l2s = load_image(paths; area = nothing, ramp_weights = :uniform)
+        @test l2s.data[1, 1] == 11 && l2s.data[3, 3] == 34 && l2s.n_uniform.n_saturated == 1
 
         area_tree = OrderedDict("roman" => OrderedDict(
             "meta" => OrderedDict("useafter" => "2020-01-01"), "data" => nd(data, "float32")))

@@ -93,10 +93,10 @@ the stage.
   paying its start-up cost once. A process that finds an image claimed moves on, and at the end waits one interval
   (60 seconds) on the claims it found, to take over any whose process died.
 - **A fixed set of images per process**: `crowdphot photometry image config.toml --task i/n`, with `i` from 1 to `n`.
-  Task `i` takes the images `i`, `i + n`, `i + 2n` and so on. The tasks never contend for an image, and they divide the
-  work correctly even on a filesystem that cannot create a file atomically, where claims are not reliable. This suits a
-  job array. `--image k` runs a single image instead, which is the simplest job array but pays the start-up cost once
-  per image.
+  Task `i` takes a block of consecutive images of the list, the `i`th of `n`. The tasks never contend for an image, and
+  they divide the work correctly even on a filesystem that cannot create a file atomically, where claims are not
+  reliable. This suits a job array. `--image k` runs a single image instead, which is the simplest job array but pays
+  the start-up cost once per image.
 
 A process uses one device: run one process per GPU (see [Backend and precision](@ref cli_backend)). Any of these can be
 run again after some images failed or were cut short: finished images are skipped, and only the rest are fitted.
@@ -641,8 +641,10 @@ constrain it, make this a held-out check.
 
 Each requested product is one array on the image's own pixels, in the catalog's flux unit per pixel (nJy for a
 calibrated Roman image; for an image without a calibration, its own data units), so that a source's sum over a
-product's pixels is in the catalog's units, and `residual + model + background` is the image as loaded, converted to
-those units. It is written
+product's pixels is in the catalog's units. `model` is the fit's model of the image, the stars and the background, so
+that `model + residual` is the image as loaded, converted to those units, and the two compare side by side;
+`model - background` is the stars alone. The unit is written with each array (`"nJy/pixel"`, say): `BUNIT` in FITS,
+`unit` in ASDF. It is written
 in the image file's format with the image file's own WCS:
 
 - for a FITS image, `<product>.fits`: the array in the primary HDU, whose header holds the image's WCS keywords as

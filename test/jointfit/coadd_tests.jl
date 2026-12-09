@@ -5,6 +5,7 @@ using StableRNGs: StableRNG
 using Statistics: mean, var
 using Test
 import FITSIO
+import ASDF, GWCS
 
 include("coadd_cases.jl")
 
@@ -115,12 +116,15 @@ end
     c = coadd_cases()[5]   # partial overlap, a masked block with NaN data, varying weights
     R = coadd(c.images, c.grid; quantities = (:data, :rms, :nimg), weight = :input)
     @test all(isnan, R.data.A[R.nimg.A .== 0]) && all(isfinite, R.data.A[R.nimg.A .> 0]) && any(==(0), R.nimg.A)
-    # the residual coadd is data - background - model, with the same weights
+    # with the same weights: the model coadd is the background's and the sources' (`model`), and the residual coadd is
+    # data - model
     bkg = [fill(10.0, size(im.data)) for im in c.images]; mdl = [0.5 .* max.(im.data .- 10, 0) for im in c.images]
     rms = [fill(5.0, size(im.data)) for im in c.images]
     Q = coadd(c.images, c.grid; quantities = (:data, :background, :model, :residual), background = bkg, model = mdl, rms)
     k = isfinite.(Q.data.A)
-    @test Q.residual.A[k] ≈ Q.data.A[k] .- Q.background.A[k] .- Q.model.A[k] rtol = 1e-10
+    @test Q.residual.A[k] ≈ Q.data.A[k] .- Q.model.A[k] rtol = 1e-10
+    S = coadd(c.images, c.grid; quantities = (:data, :residual), background = bkg, model = [zero(m) for m in mdl], rms)   # no sources
+    @test Q.model.A[k] .- Q.background.A[k] ≈ S.residual.A[k] .- Q.residual.A[k] rtol = 1e-8
     # weight = :rms is weight = :input with 1 / rms²
     ims = [JointImage(im.data, ifelse.(im.weight .> 0, 1 / 25, 0.0), nothing, im.to_sky; band = im.band) for im in c.images]
     @test isequal(coadd(c.images, c.grid; rms).data.A, coadd(ims, c.grid; weight = :input).data.A)
@@ -308,5 +312,30 @@ end
             @test length(io) == 1 && permutedims(read(io["WHT"])) == B
         end
         @test_throws "hdus is a dictionary" write_fits(f, g, Dict("SCI" => A, "WHT" => B))
+        # units: a BUNIT for the HDUs named, none for the others; a unit for an HDU not written is an error
+        write_fits(f, g, ("SCI" => A, "COUNT" => B); units = Dict("SCI" => "nJy/pixel"))
+        FITSIO.FITS(f) do io
+            @test FITSIO.read_header(io["SCI"])["BUNIT"] == "nJy/pixel" && !haskey(FITSIO.read_header(io["COUNT"]), "BUNIT")
+        end
+        @test_throws "units for \"WHT\", which" write_fits(f, g, ("SCI" => A,); units = Dict("WHT" => "nJy"))
+        write_fits(f, g, (; SCI = A); units = Dict(:SCI => "nJy/pixel"))                   # names as Symbols too
+        @test FITSIO.FITS(io -> FITSIO.read_header(io["SCI"])["BUNIT"], f) == "nJy/pixel"
+        # write_asdf: the same arrays in their own types, and a GWCS read back from the file that is grid_to_world, on a
+        # grid whose tangent point is far off it (as a cell's is), 0-based (x, y) = (col - 1, row - 1)
+        a = joinpath(dir, "coadd.asdf")
+        h = TanGrid(270.3, -27.2, 0.055, 7, 5, -1234.5, 5678.0)
+        @test write_asdf(a, h, ("data" => A, "count" => B); units = Dict("data" => "nJy/pixel")) == a
+        d = ASDF.load(a; extensions = true)
+        @test permutedims(d["data"][]) == A && eltype(d["data"][]) == Float32 && permutedims(d["count"][]) == B && eltype(d["count"][]) == Int
+        w = GWCS.parse_wcs(d["wcs"])
+        @test d["units"] == Dict("data" => "nJy/pixel")
+        @test w.pixel_shape == (5, 7)
+        for (r, cc) in ((1, 1), (7, 5), (3.25, 4.5))
+            ra, dec = grid_to_world(h, r, cc); q = GWCS.pixel_to_world(w, cc - 1, r - 1)
+            @test abs(q[1] - ra) * cosd(dec) < 1e-12 && abs(q[2] - dec) < 1e-12
+        end
+        @test_throws "a 5 x 7 matrix is not on a 7 x 5 TanGrid" write_asdf(a, h, ["data" => permutedims(A)])
+        @test_throws "arrays named \"units\"" write_asdf(a, h, (; units = A))                  # the tree's own keys
+        @test_throws "arrays named \"wcs\"" write_asdf(a, h, ("wcs" => A,))
     end
 end

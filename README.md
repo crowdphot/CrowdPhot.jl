@@ -9,6 +9,11 @@
 CrowdPhot measures the brightnesses and positions of stars in crowded fields by fitting them with point-spread function
 (PSF) models. It reads images from the Roman Wide Field Instrument, from HST's WFC3/IR, and in a generic FITS format.
 
+> **Status:** CrowdPhot is under active development and has not been released yet. Its first version is being
+> registered in Julia's General registry; until then, install it from GitHub as described below. The command line's
+> last stages are still being built, and interfaces may change. Questions, bug reports, and feedback are welcome as
+> [issues](https://github.com/crowdphot/CrowdPhot.jl/issues).
+
 ## Why use CrowdPhot?
 
 - **Every exposure at once.** The joint fit detects sources in all the exposures of a field together, and fits each
@@ -33,55 +38,25 @@ CrowdPhot measures the brightnesses and positions of stars in crowded fields by 
 
 ## Installation
 
-### Julia
-
-If you need to install Julia, it is recommended to do so through [Juliaup](https://github.com/julialang/juliaup),
-which is Julia's version multiplexer (similar to how `uv` lets you manage multiple Python versions).
-
-Once `juliaup` is installed it should install the most recent stable version. You can install other versions if
-needed with `juliaup add <X.X.X>` such as `juliaup add 1.13.0`. To set a default version that will be used when
-you launch `julia`, set `juliaup default <X.X.X>`. To launch a non-default version of julia, execute, for example,
-`julia +1.13.0`.
-
-### Projects
-
-Julia has built-in "projects" which serve the same purpose as virtual environments in Python, allowing for
-self-contained dependency resolution on a per-project basis. When you start Julia as `julia`, it launches into
-the **global** environment. Launching with `julia --project=my_project/` will start Julia using the Project.toml
-dependency file located in the directory `my_project` (e.g., `julia --project=.` to use the
-Project.toml in the current directory, or make a new one if none exists). The Project.toml is the user-facing file
-where project dependencies are recorded and can have loose version specifiers for package dependencies, or no
-version specifiers at all. The Manifest.toml is computer-generated and records the **exact versions** of the dependencies
-that actually got installed. Only the Manifest.toml guarantees an **exactly** reproducible environment, but in practice
-Project.toml is what people typically host and share.
-
-We recommend installing CrowdPhot.jl into specific projects where you need it rather than into the global environment.
-
-### CrowdPhot
-
-Start Julia (preferably pointing it to a project via the `julia --project=<path to project>` syntax) and enter
-the package manager by hitting `]` at the REPL prompt. You will see the prompt change from `julia> ` to
-`(my_project) pkg>` or similar, indicating you are in the package manager. Add CrowdPhot to your project:
+CrowdPhot works with Julia 1.10 or later, and its command line needs Julia 1.12 or later; we recommend installing
+Julia with [Juliaup](https://github.com/JuliaLang/juliaup). Until CrowdPhot is registered, install it from GitHub. The
+package, in Julia's package manager (press `]` at the `julia>` prompt):
 
 ```
-pkg> add CrowdPhot
+pkg> add https://github.com/crowdphot/CrowdPhot.jl
 ```
 
-Return to the main Julia REPL prompt by hitting backspace at the package manager prompt. Type `using CrowdPhot` at the
-REPL prompt and it should complete successfully. You can update CrowdPhot and every other package in the project with
-`update` at the package manager prompt. CrowdPhot works with Julia 1.10 or later.
-
-### The command line
-
-The command line is a separate package, CrowdPhotCLI, installed as an app of Julia's package manager (Julia 1.12 or
-later). It has an environment of its own, with CrowdPhot and the GPU packages, and puts the command `crowdphot` in
-`~/.julia/bin`, which must be on your `PATH`:
+The command line, `crowdphot`, from a clone of this repository (it puts `crowdphot` in `~/.julia/bin`, which must be on
+your `PATH`):
 
 ```
-pkg> app add CrowdPhotCLI
+git clone https://github.com/crowdphot/CrowdPhot.jl
+cd CrowdPhot.jl
+julia -e 'using Pkg; Pkg.Apps.develop(path="CrowdPhotCLI")'
 ```
 
-The documentation's [Installing](https://crowdphot.github.io/CrowdPhot.jl/dev/cli/#cli_install) section has the details.
+The documentation's [Installing](https://crowdphot.github.io/CrowdPhot.jl/dev/installing/) page has the details:
+installing Julia, Julia's projects, updating, and changing to the registered versions once they are released.
 
 ## Getting started
 

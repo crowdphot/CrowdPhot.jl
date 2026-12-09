@@ -18,6 +18,8 @@ using StructArrays: StructArrays, StructArray
 using SHA: sha256
 import TOML
 import FITSIO
+import ASDF
+import GWCS
 import ConstructionBase
 using LinearAlgebra: opnorm, dot, svd, Diagonal, cross, eigen, Symmetric, eigvals, det, tr, pinv, mul!, I
 import Random
@@ -29,9 +31,9 @@ using ..Sky: SkyArea, SkyPolygon, SkyCone
 using ..PSF: CircularGaussianPRF, ImagePSF, GriddedPSFModel
 using ..Background: MeanBackground, MedianBackground, SExtractorBackground, MMMBackground, StdRMS, MADStdRMS
 
-export TanGrid, world_to_grid, grid_to_world, oversample, fits_wcs, write_fits, PolyMap, image_positions, JointImage, JointScene, cutout
+export TanGrid, world_to_grid, grid_to_world, oversample, fits_wcs, write_fits, write_asdf, PolyMap, image_positions, JointImage, JointScene, cutout
 export JointDetectionOptions, JointFitOptions, JointLoopOptions, PSFRefineOptions, fit_joint_multipass, fit_joint_tiled, fit_joint_region, plan_tiles, coadd
-export ImageFootprint, fit_tile, merge_tiles, write_plan, read_plan, read_job, bootstrap_psf
+export ImageFootprint, fit_tile, merge_tiles, write_tile, read_tile, write_plan, read_plan, read_cell, bootstrap_psf
 export NeighborList, pairs_within, cross_pairs, nearest_within
 # Public but not exported (Julia 1.11+; on 1.10 they are simply internal): the options reader and writer, for the
 # command line (CrowdPhotCLI), which may use only public API since it can be installed with a later CrowdPhot.

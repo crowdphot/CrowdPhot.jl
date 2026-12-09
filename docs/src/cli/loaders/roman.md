@@ -32,7 +32,10 @@ of a ramp it flags as cosmic-ray jumps. That fit can also flag jumps in the core
 pointing moves slightly during an exposure, a bright star measured from only part of its exposure is shifted, by a
 different amount in each image. `"uniform"` takes the uniformly weighted fit (`data + dumo`), which keeps the whole
 ramp. On a pixel flagged as a jump, the loader keeps the uniform value unless it differs from the optimal one by far
-more than the pixel's noise, as a real cosmic ray does, and then keeps the optimal value. Use `"uniform"` when bright
+more than the pixel's noise, as a real cosmic ray does, and then keeps the optimal value. A saturated pixel always
+keeps the optimal value: `dumo` includes the readings after the pixel saturated, where its signal stopped rising, so the
+uniform value is too low, and a partly saturated star's flattened core would be fitted as a fainter star with spurious
+neighbors. Use `"uniform"` when bright
 stars' positions matter, as in `register`. With either choice the loader's errors are the file's `err`, which
 describes the optimal fit, so with `"uniform"` the errors of faint sources are somewhat optimistic.
 

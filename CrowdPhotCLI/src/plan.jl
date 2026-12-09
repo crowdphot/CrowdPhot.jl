@@ -3,9 +3,9 @@
 # folder per projection region (CrowdPhot.Joint's `plan_tiles` and `write_plan` on the region's frame).
 
 const PLAN_KEYS = ("skycells", "area", "frame_scale", "max_memory", "density", "density_factor", "overlap", "psf", "apply_flux_scales", "exclude")
-# [photometry.joint]'s keys so far: what the plan carries (products, columns, precision, the fitting options) and the
-# backends it estimates memory for
-const JOINT_KEYS = ("products", "columns", "backend", "precision", "loop", "fit", "detection")
+# [photometry.joint]'s keys: what the plan carries (products, columns, precision, the fitting options), the backends it
+# estimates memory for, and the stage's own (how its cells' outputs are written), which the plan doesn't record
+const JOINT_KEYS = ("products", "columns", "backend", "precision", "loop", "fit", "detection", "format", "keep_tiles")
 const PLAN_PSF = "photometry/image/{name}/psf.fits"
 const BYTE_UNITS = Dict("B" => 1.0, "MB" => 1e6, "MiB" => 2.0^20, "GB" => 1e9, "GiB" => 2.0^30, "TB" => 1e12, "TiB" => 2.0^40)
 # images farther than this (deg) from a projection region's tangent point are not offered to its plan
@@ -95,8 +95,12 @@ function plan_settings(cfg::Config)
     length(exclude) == length(names) && cli_error("[plan].exclude leaves no image")
     options, record = fitting_options(cfg, "photometry.joint")
     products = sort!(unique(setting(joint, "photometry.joint", "products", Vector{String}; default = String[])))
+    # each image's own arrays gather by image, not by sky position: photometry joint writes the maps and coadds only
+    per_image = intersect(products, IMAGE_PRODUCTS)
+    isempty(per_image) || cli_error("[photometry.joint].products: $(join(repr.(per_image), ", ")) $(length(per_image) == 1 ? "is a per-image product" : "are per-image products"), " *
+                                    "which photometry joint does not write (a tile cuts each image into pieces); photometry image writes them for each image ([photometry.image].products)")
     columns = sort!(unique(setting(joint, "photometry.joint", "columns", Vector{String}; default = String[])))
-    # each loader the run may use: its options set how a job loads the pixels (masks, errors, calibration), so they are
+    # each loader the run may use: its options set how a cell's fit loads the pixels (masks, errors, calibration), so they are
     # recorded (a change makes the plan stale) and carried in the plan, in every tile's identity
     loader = images_settings(cfg).loader
     generic = nothing
@@ -174,7 +178,7 @@ function plan_resolve!(ctx)
         to_sky = md.to_sky
         cal = Dict{String, Any}("image_hash" => inputs["image $(im.name)"], "psf" => _in_run(ctx, psf), "psf_hash" => get!(() -> file_hash(psf), fhash, psf),
                                 "psf_format" => get!(() -> psf_file_format(psf), fhash, "format " * psf), "map_source" => source)
-        # a CRDS ePSF file holds several PSFs: the choice of [photometry.image.psf] is part of what the job reads
+        # a CRDS ePSF file holds several PSFs: the choice of [photometry.image.psf] is part of what the fit reads
         if cal["psf_format"] == "roman"
             p = first(psf_start_settings(ctx.cfg))
             cal["psf_choice"] = Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
@@ -197,7 +201,7 @@ function plan_resolve!(ctx)
             isnan(d) ? @warn("image $(im.name): register's dmag is NaN (it shares no stars within its band), so its flux scale is 1") : (scale = exp10(-0.4 * d / 1000))
         end
         cal["flux_scale"] = scale
-        # a generic image's mask and error map from files of their own: part of what the job reads
+        # a generic image's mask and error map from files of their own: part of what the fit reads
         if loader === :generic_fits && s.generic !== nothing
             for (k, v) in (("bad_pixels", s.generic.bad_pixels), ("error_map", s.generic.errors !== nothing && s.generic.errors.source === :map ? s.generic.errors.map : nothing))
                 pl = image_plane(v, im, md)
@@ -360,7 +364,12 @@ function plan_run(ctx, u, dir)
           "$(length(byregion) == 1 ? "" : "s"), found in $(round(t_cells; digits = 1)) s; frame $(round(scale; sigdigits = 6))\" ($k pixels per core)"
     psfs = Dict{Any, Any}()                         # by file and loader: images sharing a PSF file share one read
     budgets = [(kd == "cpu" ? KernelAbstractions.CPU() : :gpu) => s.budgets[kd] for kd in s.kinds]
-    jobs = Dict{String, Any}[]; rrec = Dict{String, Any}(); hashes = Dict{String, Any}(); bare = Dict{String, Any}[]
+    # the run's bands, every region's plan's: so every cell's catalog has the same columns (a band with no image near a
+    # region has them empty), in the image list's order, as plan_tiles orders them
+    bands = [b for b in unique(im.fp.band for im in ims) if any(e -> e in kept && ims[e].fp.band == b, eachindex(ims))]
+    rcells = Dict{String, Any}[]; rrec = Dict{String, Any}(); hashes = Dict{String, Any}()
+    entry(name, c, n, ntiles, uncovered) = Dict{String, Any}("number" => length(rcells) + 1, "region" => name, "region_cell" => c, "cell" => n,
+                                                             "tiles" => ntiles, "uncovered" => uncovered)
     for ri in sort!(collect(keys(byregion)); by = rname)
         r, name = region(ri), rname(ri)
         cells = sort!(byregion[ri]; by = ((i, j),) -> CrowdPhot.Roman.skycell_name(r, i, j))
@@ -368,9 +377,9 @@ function plan_run(ctx, u, dir)
         frame = CrowdPhot.Roman.skycell_frame(r, k)
         near = [e for e in eachindex(ims) if (c = ims[e].fp.to_sky(((ims[e].fp.dims .+ 1) ./ 2)...); _separation(c..., r.ra_tangent, r.dec_tangent) < REGION_REACH)]
         if !any(in(kept), near)
-            # no plan folder: run_jobs.toml lists its cells, so that merge finds every cell of the target
+            # no plan folder: run_cells.toml still lists its cells, so that each has its output
             rrec[name] = Dict{String, Any}("cells" => Dict{String, Any}(n => Dict{String, Any}("tiles" => 0, "uncovered" => true) for n in cnames))
-            append!(bare, Dict{String, Any}("region" => name, "cell" => n) for n in cnames)
+            foreach(((c, n),) -> push!(rcells, entry(name, c, n, 0, true)), enumerate(cnames))
             continue
         end
         density = s.density === :catalogs ? catalog_density(frame, [ims[e] for e in near if e in kept], rd, s.factor) : s.density
@@ -378,7 +387,7 @@ function plan_run(ctx, u, dir)
             plan_tiles([ims[e].fp for e in near], frame; psfs = s.overlap === :auto ? [get!(() -> plan_psf(ctx, ims[e]), psfs, (ims[e].psf, ims[e].loader)) for e in near] : nothing,
                        cores = [CrowdPhot.Roman.skycell_core(r, k, i, j) for (i, j) in cells], cell_names = cnames, max_memory = budgets, density, s.overlap, s.options,
                        products = Tuple(Symbol.(s.products)), columns = Tuple(Symbol.(s.columns)),
-                       exclude = [ims[e].name => "[plan].exclude" for e in near if e ∉ kept], backend = first(first(budgets)), s.T)
+                       exclude = [ims[e].name => "[plan].exclude" for e in near if e ∉ kept], backend = first(first(budgets)), s.T, bands)
         catch err
             err isa ArgumentError || rethrow()
             cli_error("plan, region $name: $(err.msg)")
@@ -388,7 +397,7 @@ function plan_run(ctx, u, dir)
         crec = Dict{String, Any}()
         for (c, n) in enumerate(cnames)
             ts = [t for t in pl.tiles if t.cell == c]
-            push!(jobs, Dict{String, Any}("job" => length(jobs) + 1, "region" => name, "region_job" => c, "cell" => n, "tiles" => length(ts)))
+            push!(rcells, entry(name, c, n, length(ts), c in pl.uncovered))
             crec[n] = Dict{String, Any}("tiles" => length(ts), "uncovered" => c in pl.uncovered,
                                         "mem_est" => Dict{String, Any}(kd => [t.mem_ests[q] for t in ts] for (q, kd) in enumerate(s.kinds)))
         end
@@ -396,13 +405,13 @@ function plan_run(ctx, u, dir)
         @info "  region $name: $(length(cells)) cells, $(length(pl.tiles)) tiles, $(length(pl.uncovered)) uncovered; overlap $(pl.overlap) px; " *
               "largest estimate " * join(("$kd $(Base.format_bytes(round(Int, maximum((t.mem_ests[q] for t in pl.tiles); init = 0.0))))" for (q, kd) in enumerate(s.kinds)), ", ")
     end
-    jf = Dict{String, Any}("jobs" => jobs, "regions" => hashes, "uncovered" => bare)
+    jf = Dict{String, Any}("cells" => rcells, "regions" => hashes)
     jf["hash"] = toml_hash(jf)
-    open(io -> TOML.print(io, jf; sorted = true), joinpath(dir, "run_jobs.toml"), "w")
+    open(io -> TOML.print(io, jf; sorted = true), joinpath(dir, "run_cells.toml"), "w")
     tset = Set(target)
-    @info "plan: $(length(jobs)) jobs in $(length(hashes)) region plan$(length(hashes) == 1 ? "" : "s")"
+    @info "plan: $(length(rcells)) cells in $(length(hashes)) region plan$(length(hashes) == 1 ? "" : "s")"
     return Dict{String, Any}("plan" => Dict{String, Any}(
-        "skycells" => CrowdPhot.Roman.SKYCELLS_REFERENCE, "frame_scale" => scale, "pixels_per_core" => k, "jobs" => length(jobs), "regions" => rrec,
+        "skycells" => CrowdPhot.Roman.SKYCELLS_REFERENCE, "frame_scale" => scale, "pixels_per_core" => k, "cells" => length(rcells), "regions" => rrec,
         "images" => Dict{String, Any}(ims[e].name => Dict{String, Any}("fraction_inside" => count(in(tset), inner[e]) / length(inner[e]),
                                                                         "map_source" => ims[e].cal["map_source"], "flux_scale" => ims[e].cal["flux_scale"])
                                       for e in eachindex(ims)),

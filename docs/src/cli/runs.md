@@ -18,9 +18,9 @@ writing a tool that reads a run's outputs, or working on CrowdPhot.
   the test too. A redo moves the old output aside only once the new one is finished, and moves the new one in; a
   crash between the two leaves the old one beside its folder, and the next run puts it back before doing anything
   else.
-- **Claimed while running.** In the stages whose units run in parallel (`photometry image`, `photometry joint`,
-  `merge`), a unit claims each output before working on it, so that two units don't do the same work: it creates a
-  `.running` file beside the output folder (`photometry/joint/tiles/<hash>.running`). The file holds the unit's host,
+- **Claimed while running.** In the stages whose units run in parallel (`photometry image` and `photometry joint`), a
+  unit claims each output before working on it, so that two units don't do the same work: it creates a `.running` file
+  beside the output folder (`photometry/joint/cells/<cell>.running`). The file holds the unit's host,
   process ID and start time, and a counter the unit increments while it works. A unit that finds the file reads it,
   waits one interval (60 seconds; the holder increments its counter every 15), and reads it again: if it changed,
   another unit is working and this one skips the output; if not, the other unit died, and this one takes over the
@@ -118,10 +118,10 @@ computed.
 
 ## [Orphaned outputs](@id cli_orphans)
 
-An output that nothing in the current run refers to is *orphaned*, not stale: a tile's result after a re-plan changed
-that tile (its identity hash changed, so the new tile has a new folder and the old one is no longer used), a
-`photometry/image/<name>/` for an image since removed from the list, a `merge/cells/<cell>/` for a cell since dropped
-from the target. Orphans are never removed automatically. They cost only disk, they become current again if the
+An output that nothing in the current run refers to is *orphaned*, not stale: a `photometry/image/<name>/` for an image
+since removed from the list, a `photometry/joint/cells/<cell>/` for a cell since dropped from the target, or a tile's
+working files kept with `keep_tiles` after a re-plan changed that tile (its identity hash changed, so the new tile has a
+new folder and the old one is no longer used). Orphans are never removed automatically. They cost only disk, they become current again if the
 change is undone (the old hashes return), and some took hours of fitting. `crowdphot report` lists them with their
 total size; removing them is a separate command, run on request (planned). Until `report` exists, a stage run for
 all its units (no unit flag) gives the number of its orphaned outputs and their size in its summary line, when it
@@ -131,5 +131,5 @@ has any.
 
 The plan's pixel positions are 1-based indices, unlike the [output convention](@ref cli) of the catalogs: the `rows`
 and `cols` of a tile's pixel ranges (its `cutouts`) index the image's pixel array, and a tile's `core`, `padded`, and
-`offset` the region's frame. The plan is read by CrowdPhot, not by users' tools, and `plan.toml` and each `jobs.toml`
+`offset` the region's frame. The plan is read by CrowdPhot, not by users' tools, and `plan.toml` and each `cells.toml`
 state the convention (`pixel_indices = "1-based"`).

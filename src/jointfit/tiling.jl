@@ -88,7 +88,8 @@ _box_dims(o::JointLoopOptions) = (b = _background_settings(o.background).box; b 
 """
     plan_tiles(images, frame; cores = nothing, cell_names = nothing, tile_size = $TILE_SIZE, max_memory = Inf, density = nothing,
                overlap = :auto, options = JointLoopOptions(), products = (), coadd_options = (;),
-               product_eltype = Float32, exclude = (), backend = KernelAbstractions.CPU(), T = Float64, columns = ()) -> NamedTuple
+               product_eltype = Float32, exclude = (), backend = KernelAbstractions.CPU(), T = Float64, columns = (),
+               bands = nothing) -> NamedTuple
     plan_tiles(footprints, frame; psfs = nothing, kw...) -> NamedTuple
 
 The tiles of a tiled fit ([`fit_joint_tiled`](@ref), or [`fit_tile`](@ref) per tile and
@@ -135,7 +136,9 @@ cell's tiles column-major; tiles no image reaches are left out) has
   plan's `images` and its name (`"1"`, `"2"`, ... for `JointImage`s), and its pixels covering the
   tile, snapped outward to the `bkg_box_size` grid.
 `bands` are the kept images' bands in order of first appearance in `images` (excluded images count for the order, so
-excluding one doesn't reorder them), the order of the catalog's columns.
+excluding one doesn't reorder them), the order of the catalog's columns.  The keyword `bands`, a list holding every kept
+image's band, gives them instead, in its order: a band no image here has gets empty columns (`NaN`), so that plans of
+several frames made for one run (one per projection region, say) all have the same columns.
 `options`, `products` (as [`fit_joint_multipass`](@ref) takes them, with `:coadd` expanded),
 `coadd_options`, `product_eltype` and `columns` (the optional catalog statistics, with those `options` turn on) are
 the fit's: `fit_tile` and `merge_tiles` take them from the plan, so every tile and cell has the same products in the
@@ -153,7 +156,8 @@ plan_tiles(footprints::AbstractVector{<:ImageFootprint}, frame::TanGrid; psfs = 
 
 function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = nothing, tile_size::Integer = TILE_SIZE, max_memory = Inf, density = nothing,
         overlap = :auto, options::JointLoopOptions = JointLoopOptions(), products = (), coadd_options::NamedTuple = (;),
-        product_eltype::Type{<:AbstractFloat} = Float32, exclude = (), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, columns = ())
+        product_eltype::Type{<:AbstractFloat} = Float32, exclude = (), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, columns = (),
+        bands = nothing)
     isempty(fps) && throw(ArgumentError("no images"))
     prods = _check_run_args(options, products, coadd_options)
     request = catalog_request(columns, options)
@@ -289,10 +293,20 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
     plan = (; N, M, tile_size = cores === nothing ? Int(tile_size) : nothing, overlap = o,
             # the kept images' bands in the order of the whole list, so an exclusion can't reorder the catalog's columns (and so
             # change every tile's identity hash)
-            bands = [b for b in unique(fp.band for fp in fps) if any(e -> fps[e].band == b, keep)], options,
+            bands = _plan_bands(bands, [b for b in unique(fp.band for fp in fps) if any(e -> fps[e].band == b, keep)]), options,
             products = prods, coadd_options = copts, product_eltype, columns = request, frame, images, excluded, cells,
             cell_names = cnames, uncovered, tiles = [t for t in tiles])
     return plan, lats
+end
+
+# plan_tiles' `bands`: the kept images' (`kept`), or those given, which must hold each of them once.
+function _plan_bands(given, kept)
+    given === nothing && return kept
+    bs = Symbol.(collect(given))
+    allunique(bs) || throw(ArgumentError("bands $bs repeat a band"))
+    missing_ = setdiff(kept, bs)
+    isempty(missing_) || throw(ArgumentError("bands $bs lack the images' band$(length(missing_) == 1 ? "" : "s") $(join(missing_, ", "))"))
+    return bs
 end
 
 # A tile's `TanGrid`: the frame's projection and scale, its reference pixel shifted by the tile's offset
@@ -419,7 +433,7 @@ plan's `options`, `products`, `coadd_options` and `product_eltype`, on cutouts o
 `images`: the plan's images as `JointImage`s, either a vector of every image the plan was made from
 (excluded ones included, in the plan's order; only for a [`plan_tiles`](@ref) plan) or a dictionary
 holding at least the tile's parents keyed by their names in the plan (a cutout entry's `name`), as a
-unit of a plan folder ([`read_job`](@ref)) loads them.  Each parent is read once as `data[rows, cols]` and
+cell of a plan folder ([`read_cell`](@ref)) loads them.  Each parent is read once as `data[rows, cols]` and
 `weight[rows, cols]`, so a parent may be a lazy range reader of a file; cutouts with no positive
 finite weight are left out, and with none left the result is `nothing`.  Tiles are independent, so
 they may run in any order and in separate processes.
@@ -431,7 +445,7 @@ the plan's `bands` (`NaN` for a band the tile lacks), `u, v` on the frame, plus 
 the signed distance (frame px) of the source inside the tile's core, negative in the ring.  `forced`
 numbers its images as the plan does, and `image_names` names them.  The
 products are the tile's own, on its padded tile.  `hash` is the tile's identity hash when the plan
-was read from a plan folder ([`read_job`](@ref)), else `nothing`; a runner saving results must keep
+was read from a plan folder ([`read_cell`](@ref)), else `nothing`; a runner saving results must keep
 it, since [`merge_tiles`](@ref) finds such a result's tile by it.  `merge_tiles` merges a cell's tiles.
 """
 function fit_tile(plan, k::Integer, images::Union{AbstractVector{<:JointImage}, AbstractDict{<:Any, <:JointImage}}; backend = KA.CPU(),
@@ -442,10 +456,10 @@ function fit_tile(plan, k::Integer, images::Union{AbstractVector{<:JointImage}, 
             throw(ArgumentError("key `images` by image name (a cutout entry's `name`), not by $(keytype(images))"))
     else
         # cutouts index the images the plan was made from, excluded ones included: a list with those dropped
-        # would shift every later index onto the wrong image, silently.  A plan folder's job lists only its
+        # would shift every later index onto the wrong image, silently.  A plan folder's cell lists only its
         # tiles' images, so there is no length to check a vector against: its images go by name.
         plan.images isa AbstractVector ||
-            throw(ArgumentError("a plan folder's job (read_job) lists only its tiles' images: pass them as a dictionary keyed by name"))
+            throw(ArgumentError("a plan folder's cell (read_cell) lists only its tiles' images: pass them as a dictionary keyed by name"))
         length(images) == length(plan.images) ||
             throw(ArgumentError("`images` holds $(length(images)) images, the plan $(length(plan.images)): pass every image it was made from, excluded ones included"))
     end
@@ -577,6 +591,85 @@ end
 
 # Signed distance (frame px) of (u, v) inside the frame rectangle (rows, cols), negative outside.
 _depth((cr, cc), u, v) = min(u - (first(cr) - 0.5), last(cr) + 0.5 - u, v - (first(cc) - 0.5), last(cc) + 0.5 - v)
+
+"The format version of [`write_tile`](@ref)'s folders: [`read_tile`](@ref) reads only this one."
+const TILE_VERSION = 1
+
+"""
+    write_tile(dir, result; meta = nothing) -> dir
+
+Save a [`fit_tile`](@ref) `result` as the folder `dir`, which must not exist, so that tiles fitted in separate processes
+or at separate times can be joined with [`merge_tiles`](@ref) after [`read_tile`](@ref) reads them back.  The folder
+holds
+
+- `catalog.parquet`: the tile's whole catalog, its ring included, in `fit_tile`'s columns;
+- `forced.parquet`, with forced photometry: its rows, with the images numbered as in the plan;
+- `maps.fits` with the detection maps, and `coadd_<band>.fits` per band with the coadds, one HDU each, named by the
+  map or by the coadd quantity (`data`, `model`, ...), over the whole padded tile on its detection grid
+  ([`write_fits`](@ref));
+- `tile.toml`: the tile's number and identity hash, the images fitted and their names, whether the fit converged, its
+  number of passes and its timings, the detection grid, which products the files hold, and `meta`, a table of the
+  caller's (a `Dict` of TOML values).
+
+Per-image products are not saved, since `merge_tiles` doesn't join them.  The folder is written beside `dir` and renamed
+into place, so a complete folder is a finished save.  Needs Parquet2.jl loaded (`using Parquet2`), which provides the
+catalogs' methods.
+"""
+function write_tile(dir::AbstractString, R; meta::Union{Nothing, AbstractDict} = nothing)
+    ispath(dir) && throw(ArgumentError("$dir exists: write_tile writes a new folder"))
+    p = R.products; g = p.grid
+    maps = [k for k in keys(p) if k in _MAP_PRODUCTS]
+    coadds = Dict(k => collect(keys(getproperty(p, k))) for k in keys(p) if k in _COADD_PRODUCTS)
+    _name(k) = replace(String(k), "coadd_" => "")
+    info = Dict{String, Any}("version" => TILE_VERSION, "tile" => R.tile, "images" => collect(R.images), "image_names" => collect(R.image_names),
+                             "converged" => R.converged, "passes" => length(R.history), "seconds_cutouts" => R.t_cutout, "seconds_setup" => R.t_setup,
+                             "seconds_final" => R.t_final, "grid" => Dict{String, Any}(String(f) => getfield(g, f) for f in fieldnames(TanGrid)),
+                             "maps" => String.(maps), "coadds" => Dict{String, Any}(_name(k) => String.(bs) for (k, bs) in coadds))
+    R.hash === nothing || (info["hash"] = R.hash)       # an in-memory plan's tile has none
+    meta === nothing || (info["meta"] = Dict{String, Any}(meta))
+    target = rstrip(abspath(dir), ['/', '\\'])
+    tmp = joinpath(dirname(target), "." * basename(target) * ".tmp-" * Random.randstring(8))
+    mkdir(tmp)
+    try
+        CrowdPhot.write_catalog(joinpath(tmp, "catalog.parquet"), StructArrays.components(R.catalog))
+        R.forced === nothing || CrowdPhot.write_catalog(joinpath(tmp, "forced.parquet"), StructArrays.components(R.forced))
+        isempty(maps) || write_fits(joinpath(tmp, "maps.fits"), g, Tuple(String(k) => getproperty(p, k) for k in maps))
+        for b in unique(Iterators.flatten(values(coadds)))
+            write_fits(joinpath(tmp, "coadd_$b.fits"), g, Tuple(_name(k) => getproperty(getproperty(p, k), b) for (k, bs) in coadds if b in bs))
+        end
+        open(io -> TOML.print(io, info; sorted = true), joinpath(tmp, "tile.toml"), "w")
+        mv(tmp, target)
+    catch
+        rm(tmp; recursive = true, force = true)
+        rethrow()
+    end
+    return dir
+end
+
+"""
+    read_tile(dir) -> NamedTuple
+
+The [`fit_tile`](@ref) result saved by [`write_tile`](@ref) in `dir`, as [`merge_tiles`](@ref) takes it: `catalog`,
+`forced` (`nothing` without forced photometry), `products` (the maps and coadds with their `grid`), `tile`, `hash`
+(`nothing` for a tile of an in-memory plan), `images`, `image_names`, `converged`, `passes`, `t_cutout`, `t_setup` and
+`t_final`, and `meta`, the table saved with it (`nothing` without one).  Throws if the folder's format version is not
+this CrowdPhot's.  Needs Parquet2.jl loaded.
+"""
+function read_tile(dir::AbstractString)
+    info = TOML.parsefile(joinpath(dir, "tile.toml"))
+    v = get(info, "version", nothing)
+    v == TILE_VERSION || throw(ArgumentError("$(joinpath(dir, "tile.toml")) has tile format version $(repr(v)); this CrowdPhot reads version $TILE_VERSION"))
+    q = info["grid"]
+    g = TanGrid(q["ra0"], q["dec0"], q["scale"], q["ny"], q["nx"], q["cy"], q["cx"])
+    table(f) = StructArray(first(CrowdPhot.read_catalog(joinpath(dir, f))))
+    forced = isfile(joinpath(dir, "forced.parquet")) ? table("forced.parquet") : nothing
+    hdu(file, name) = FITSIO.FITS(io -> permutedims(read(io[name])), joinpath(dir, file))
+    maps = [Symbol(n) => hdu("maps.fits", n) for n in info["maps"]]
+    coadds = [Symbol(:coadd_, n) => NamedTuple(Symbol(b) => hdu("coadd_$b.fits", n) for b in bs) for (n, bs) in info["coadds"]]
+    return (; catalog = table("catalog.parquet"), forced, products = (; maps..., coadds..., grid = g), tile = info["tile"], hash = get(info, "hash", nothing),
+            images = Int.(info["images"]), image_names = String.(info["image_names"]), converged = info["converged"], passes = info["passes"],
+            t_cutout = info["seconds_cutouts"], t_setup = info["seconds_setup"], t_final = info["seconds_final"], meta = get(info, "meta", nothing))
+end
 
 # The tile's catalog in global columns (the schema of `bands` and the requested statistics `request`; a band the tile
 # lacks gets each column's empty value, NaN or a flag's -1; `u, v` on the full frame), with `tile` and `depth` (signed

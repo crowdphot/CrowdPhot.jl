@@ -1,19 +1,16 @@
 # [`plan`](@id cli_plan)
 
-!!! warning "Partly implemented"
-    `plan` is built. `photometry joint`, which runs the plan's jobs, and `merge` are not yet.
-
 ```
 crowdphot plan <config.toml>
 ```
 
 `plan` decides how the joint fit is divided up. It chooses the *cells* whose sources are reported, splits each cell
 into *tiles* small enough for the memory of the machines that will fit them, and lists for each tile the pixels of each
-image it reads. It also fixes each image's calibration from the earlier stages and the fit's options. A `photometry
-joint` job then needs only the plan and the image files, so the jobs can run anywhere, in any order, at once.
+image it reads. It also fixes each image's calibration from the earlier stages and the fit's options. The joint fit of
+a cell then needs only the plan and the image files, so the cells can be fitted anywhere, in any order, at once.
 
 Planning reads no pixels and takes seconds. It runs once for the whole run, in one process on the CPU, so it takes none
-of the `--image`, `--job`, `--cell`, or `--task` flags.
+of the `--image`, `--cell`, or `--task` flags.
 
 ## What it does
 
@@ -23,7 +20,7 @@ of the `--image`, `--job`, `--cell`, or `--task` flags.
 3. For each projection region holding cells, it splits each cell into tiles within the memory budgets. For each image
    that reaches a tile, it records the range of the image's rows and columns the tile's fit will read, found through
    the image's map. It reads no pixels.
-4. It writes one plan folder per region, and the list of every job of the run ([Outputs](@ref cli_plan_outputs)).
+4. It writes one plan folder per region, and the list of every cell of the run ([Outputs](@ref cli_plan_outputs)).
 
 The tiling itself is CrowdPhot's [`plan_tiles`](@ref CrowdPhot.Joint.plan_tiles), and each region's folder is written
 by [`write_plan`](@ref CrowdPhot.Joint.write_plan). Their documentation describes the tiles, their rings, how a cell is
@@ -175,11 +172,11 @@ their pairs, in `photometry joint`'s `precision`. The sources come from `density
 catalogs' density over the tile (in each part of it, the densest image there), times `density_factor`, since the joint
 fit finds more sources than any single image.
 
-A job's backend is not fixed by the plan ([Backend and precision](@ref cli_backend)): with a `backend` list, any node can
-run any job. So each tile must fit every kind of backend in `photometry joint`'s `backend`, each against its own
+The backend a cell is fitted on is not fixed by the plan ([Backend and precision](@ref cli_backend)): with a `backend`
+list, any node can fit any cell. So each tile must fit every kind of backend in `photometry joint`'s `backend`, each against its own
 budget, since a GPU's estimate is its device memory and the CPU's is the host's. `max_memory` gives one budget for
-every kind, or one per kind, `{gpu = "22GB", cpu = "56GB"}`, each for the smallest device of that kind the jobs may
-land on.
+every kind, or one per kind, `{gpu = "22GB", cpu = "56GB"}`, each for the smallest device of that kind the cells may
+be fitted on.
 
 `max_memory` is set by hand: the plan is often made on a login node, not the nodes that fit, and on a personal computer
 other programs share the memory. Without it every cell is one tile, and a deep cell can need more than a GPU holds
@@ -205,8 +202,8 @@ Every key at its default; all are optional.
 [photometry.joint]                        # read by plan: what the plan carries and the backends it estimates for
 # products = []
 # columns = []
-# backend = "gpu"                         # default: the run-wide backend
-# precision = "float32"                   # default: the run-wide precision
+# backend = "gpu"                         # for example; if unspecified, the run-wide backend
+# precision = "float32"                   # for example; if unspecified, the run-wide precision
 ```
 
 | Key | Default | Meaning |
@@ -239,7 +236,7 @@ Tips:
   | Where it is listed | What the image is left out of | What still happens to it |
   |:--|:--|:--|
   | `[register].exclude` | the astrometric solve: its stars constrain no other image | it gets a map, fitted after the solve against the others, and a flux scale; the joint fit uses it |
-  | `[plan].exclude` | every tile: `photometry joint` never fits it, so no merged catalog has its light | `photometry image` and `register` process it; each plan lists it as excluded in its image table |
+  | `[plan].exclude` | every tile: `photometry joint` never fits it, so no cell's catalog has its light | `photometry image` and `register` process it; each plan lists it as excluded in its image table |
   | not in `[images].list` | every stage | nothing |
 
   An image `register` leaves out of its solve (a guiding failure, say) is still fitted jointly unless it is also in
@@ -261,18 +258,18 @@ The plan carries what the earlier stages decided for each image, so that the fit
   same name changes the tiles it reaches.
 
 These enter the identity hash of each tile using the image, so a re-registered or re-refined image changes exactly the
-tiles it reaches, and only those are fitted again. The plan names each image, not its path: `photometry joint` finds
+tiles it reaches, and only their cells are fitted again. The plan names each image, not its path: `photometry joint` finds
 the file through `[images].list`, so a plan does not depend on where the data are mounted.
 
-## The fit's options
+## [The fit's options](@id cli_plan_options)
 
-The plan carries the joint fit's options, so that every tile and cell is fitted with the same ones and a job needs
+The plan carries the joint fit's options, so that every tile and cell is fitted with the same ones and a cell's fit needs
 nothing but the plan: the fitting options, the products, the catalog's columns, the precision, and the options of the
-loaders the run may use (`[images.roman]` and so on), which set how a job loads the pixels. `photometry joint`
+loaders the run may use (`[images.roman]` and so on), which set how the images' pixels are loaded. `photometry joint`
 takes them from the plan, not from the configuration. Changing one makes the plan stale, and with it every tile.
 
 The plan says what is computed; the configuration and the machine say where. So `precision` is in the plan, and the
-backend is not: each job reads its backend from the configuration on the machine it runs on. `plan` reads the
+backend is not: each process reads its backend from the configuration on the machine it runs on. `plan` reads the
 `backend` list only for its estimates, but changing it makes the plan stale, since it can change the tiling. Changing
 `precision` changes every tile's identity hash, so every tile is fitted again.
 
@@ -281,18 +278,18 @@ backend is not: each job reads its backend from the configuration on the machine
 ```
 <run_dir>/plan/
   record.toml            the stage's record: the estimates, each image's fraction inside the target, ...
-  run_jobs.toml          every job of the run, numbered across the regions; photometry joint --job j takes this number
+  run_cells.toml         every cell of the run, numbered across the regions; photometry joint --cell c takes this number
   270m27/                one plan folder per projection region, written by write_plan
     plan.toml            the index: the plan table, the image table, the excluded images, the cells, and one row per tile
-    jobs.toml            the region's jobs: one per cell, with its tiles and the shards holding them
-    tiles/shard_1.toml   each tile's pixel ranges in each image: a job reads only its shards
+    cells.toml           the region's cells, each with its tiles and the shards holding them
+    tiles/shard_1.toml   each tile's pixel ranges in each image: a cell's fit reads only its shards
 ```
 
 `<run_dir>/plan/`:
 
 | File | Content |
 |:--|:--|
-| `run_jobs.toml` | every job of the run, numbered from 1 across the regions: its `region`, its job there (`region_job`), its `cell`, and its number of `tiles`; each region's plan hash; and as `uncovered`, the named cells of regions that no image the plan fits comes near, with their regions. `photometry joint --job j` takes this number, so one job array covers every region |
+| `run_cells.toml` | every cell of the run, numbered from 1 across the regions, the regions in name order and each region's cells in name order (by `x`, then `y`), so that consecutive cells are neighbors: its `region`, its number there (`region_cell`), its name (`cell`), its number of `tiles`, and whether it is `uncovered`; and each region's plan hash. The named cells of regions that no image the plan fits comes near are numbered with the others, uncovered and with no tiles. `photometry joint --cell c` takes this number (or the name), so one job array covers every region |
 | `<region>/` | the region's plan folder (below), named by the region (`270m27`) |
 | `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), plus the frame's scale and pixels per core, per region its cells, each with its tiles, whether it is uncovered, and its tiles' memory estimates by kind, and per image the fraction of its footprint inside the target, its map's source, and its flux scale |
 
@@ -301,25 +298,26 @@ A region's plan folder, written by [`write_plan`](@ref CrowdPhot.Joint.write_pla
 | File | Content |
 |:--|:--|
 | `plan.toml` | the index: the region's frame, the options, the products, the bands, the overlap, the image table with each image's calibration, the excluded images, the cells (each with its name, core, and whether it is uncovered), and one row per tile with its core, padded and offset ranges, cell, memory estimates, shard, and identity hash; no pixel ranges. Its `meta` table, in every tile's identity hash, holds the precision and the loaders' options; its `info` table, in none, holds the region's name and the skycells reference the cells' names follow |
-| `tiles/shard_<k>.toml` | up to 256 tiles each, with the pixel ranges each reads in each image (the `cutouts` table) and everything their fits need: a job reads only its shards |
-| `jobs.toml` | the region's jobs: one per cell, with the cell's name, its tiles, and their shards |
+| `tiles/shard_<k>.toml` | up to 256 tiles each, with the pixel ranges each reads in each image (the `cutouts` table) and everything their fits need: a cell's fit reads only its shards |
+| `cells.toml` | the region's cells: each one's name, its tiles, and their shards |
 
-**A plan is written once and never edited.** Its files record decisions that later stages rely on: each `photometry
-joint` job reads its tiles from them, and its results are matched to tiles by their identity hashes. To change a plan,
+**A plan is written once and never edited.** Its files record decisions that later stages rely on: each cell's joint
+fit reads its tiles from them, and a finished cell is matched to its tiles by their identity hashes. To change a plan,
 change the configuration or the plan's inputs and run `plan` again (with `--rerun-stale`, since the change makes the
 finished plan stale). `plan` writes a new plan folder, and the tiles the change didn't affect keep their identity
-hashes, so their finished results are still used. An edited plan file no longer matches its hash, and a stage that
+hashes, so their cells' finished outputs are still used. An edited plan file no longer matches its hash, and a stage that
 reads it stops with an error.
 
-Each file carries a hash of its content, checked when it is read. A cell that no image reaches has a job with no tiles;
-a named cell in a region that no image the plan fits comes near (within 10°) has no folder or job, and `run_jobs.toml`
+Each file carries a hash of its content, checked when it is read. A cell that no image reaches has no tiles;
+a named cell in a region that no image the plan fits comes near (within 10°) has no plan folder, and `run_cells.toml`
 and the record list it as uncovered.
 
-**Re-planning while jobs run is not supported.** A re-plan replaces the plan folder and can renumber the jobs, and a
-job from the old plan that is still queued or running is not tied to the new one. Nothing is corrupted: a job reads the
-plan current when it starts, a job that reads parts of two plans stops with an error, since every plan file carries
-its plan's hash, and results belong to tiles, by their identity hash, not to job numbers. To re-plan, cancel the run's
-queued and running `photometry joint` jobs, re-plan, and submit the jobs again; finished tiles that the re-plan did not
-change are kept and skipped.
+**Re-planning while cells are fitted is not supported.** A re-plan replaces the plan folder and can renumber the
+cells, and a `photometry joint` process from the old plan that is still queued or running is not tied to the new one.
+Nothing is corrupted: a process reads the plan current when it starts, one that reads parts of two plans stops with an
+error, since every plan file carries its plan's hash, and a cell's output is identified by its tiles' identity hashes,
+not by its number. To re-plan,
+cancel the run's queued and running `photometry joint` jobs, re-plan, and submit the jobs again; finished cells whose
+tiles the re-plan did not change are kept and skipped.
 
 **Pixel indices.** The plan's pixel positions are 1-based; [How Runs Work](@ref cli_runs) describes them.

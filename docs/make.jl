@@ -30,6 +30,7 @@ makedocs(;
     # repo = GitHub("crowdphot/CrowdPhot.jl"),
     pages = [
         "Home" => "index.md",
+        "Installing" => "installing.md",
         "Reference Data" => "reference_data.md",
         "Command-Line Interface" => [
             "Overview" => "cli/index.md",
@@ -46,6 +47,7 @@ makedocs(;
             "photometry image" => "cli/photometry_image.md",
             "register" => "cli/register.md",
             "plan" => "cli/plan.md",
+            "photometry joint" => "cli/photometry_joint.md",
             "How Runs Work" => "cli/runs.md",
         ],
         "Julia API" => [

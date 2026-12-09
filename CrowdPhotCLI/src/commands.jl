@@ -5,7 +5,7 @@
 # whether its table turns PSF refinement on.
 const STAGE_KINDS = Dict("query" => (fits = false, psf_refine = false), "photometry.image" => (fits = true, psf_refine = true),
                          "register" => (fits = false, psf_refine = false), "plan" => (fits = false, psf_refine = false),
-                         "photometry.joint" => (fits = true, psf_refine = false), "merge" => (fits = false, psf_refine = false))
+                         "photometry.joint" => (fits = true, psf_refine = false))
 
 _bytes(n) = Base.format_bytes(n)
 _device(d::Device) = "$(d.kind) ($(d.name), $(_bytes(d.total_memory)))"
