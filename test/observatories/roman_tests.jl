@@ -1,5 +1,5 @@
 import CrowdPhot
-using CrowdPhot.Roman: crds_gridded_epsf, is_crds_epsf, load_image, load_metadata, load_l2, load_area, DQ_FLAGS, dq_mask_value,
+using CrowdPhot.Roman: crds_gridded_epsf, crds_extended_epsf, crds_epsf_orientation, is_crds_epsf, load_image, load_metadata, load_l2, load_area, DQ_FLAGS, dq_mask_value,
     parse_dq_mask, bad_pixel_mask, jansky_per_flux_unit, uniform_delta
 using CrowdPhot.PSF: GriddedPSFModel, ImagePSF, pixel_response_kernel
 using ASDF
@@ -22,7 +22,8 @@ using Test
 # ASDF/Python-order `shape` field `NDArray` expects, exactly mirroring how
 # the real files are laid out.
 function _write_synthetic_epsf(dir, data::Array{Float32, 5}; pixel_x, pixel_y,
-                               spectral_type = ["A0V", "G2V"], defocus = [0], oversample = 2, name = "synthetic_epsf.asdf")
+                               spectral_type = ["A0V", "G2V"], defocus = [0], oversample = 2, name = "synthetic_epsf.asdf",
+                               extended::Union{Nothing, Matrix{Float32}} = nothing, extended_key = "extended_psf", description = nothing)
     lbh = ASDF.LazyBlockHeaders()
     nd = ASDF.NDArray(lbh, nothing, data, reverse(collect(size(data))), "float32", nothing)
     # tagged as CRDS tags its ePSF files
@@ -34,6 +35,9 @@ function _write_synthetic_epsf(dir, data::Array{Float32, 5}; pixel_x, pixel_y,
         ),
         "psf" => nd,
     )))
+    description === nothing || (tree["roman"]["meta"]["description"] = description)
+    # the single extended stamp, in Julia (x, y) order like `data`
+    extended === nothing || (tree["roman"][extended_key] = ASDF.NDArray(lbh, nothing, extended, reverse(collect(size(extended))), "float32", nothing))
     path = joinpath(dir, name)
     ASDF.save(path, tree)
     return path
@@ -58,7 +62,7 @@ end
         mktempdir() do dir
             path = _write_synthetic_epsf(dir, data; pixel_x, pixel_y)
 
-            model = crds_gridded_epsf(path; defocus = 0, spectral_type = "G2V")
+            model = crds_gridded_epsf(path; extended = false, defocus = 0, spectral_type = "G2V")
             @test model isa GriddedPSFModel
             # node positions: the file's 0-based full-detector pixels, as L2 1-based pixels (less 3)
             @test model.ygrid == [-3.0, 17.0]
@@ -77,7 +81,7 @@ end
             end
 
             # Selecting the other spectral_type picks a different (scaled) marker value.
-            model_a0v = crds_gridded_epsf(path; defocus = 0, spectral_type = "A0V")
+            model_a0v = crds_gridded_epsf(path; extended = false, defocus = 0, spectral_type = "A0V")
             @test maximum(model_a0v.psfs[1].data) < maximum(model.psfs[1].data)
         end
     end
@@ -118,20 +122,20 @@ end
             path = _write_synthetic_epsf(dir, data; pixel_x = [7.0], pixel_y = [3.0],
                 spectral_type = ["G2V"], defocus = [0], oversample = 3)
 
-            model = crds_gridded_epsf(path)
+            model = crds_gridded_epsf(path; extended = false)
             node = model.psfs[1]
             @test node.oversampling == (3, 3) # read from meta.oversample, not a keyword
             @test node.origin == (y = 3.0, x = 3.0) # default origin: geometric center of a 5x5 stamp
             @test model.ygrid == [0.0]
             @test model.xgrid == [4.0]
 
-            model_origin = crds_gridded_epsf(path; origin = (y = 1.0, x = 1.0))
+            model_origin = crds_gridded_epsf(path; extended = false, origin = (y = 1.0, x = 1.0))
             @test model_origin.psfs[1].origin == (y = 1.0, x = 1.0)
 
             # `normalize = false` (default) preserves the (post pixel-response-
             # convolution) native flux scale; `normalize = true` forces
             # sum(data) == oversampling^2.
-            model_norm = crds_gridded_epsf(path; normalize = true)
+            model_norm = crds_gridded_epsf(path; extended = false, normalize = true)
             @test sum(model_norm.psfs[1].data) ≈ 9.0 # oversample^2 = 3^2
             @test !(sum(model.psfs[1].data) ≈ 9.0)
         end
@@ -145,7 +149,7 @@ end
         mktempdir() do dir
             path = _write_synthetic_epsf(dir, data; pixel_x = repeat(p, 3), pixel_y = repeat(p; inner = 3),
                 spectral_type = ["G2V"], defocus = [0])
-            model = crds_gridded_epsf(path)
+            model = crds_gridded_epsf(path; extended = false)
             @test model.xgrid == [1.0, 2044.5, 4088.0]
             @test model.ygrid == [1.0, 2044.5, 4088.0]
         end
@@ -177,7 +181,7 @@ end
         mktempdir() do dir
             path_old = _write_synthetic_epsf(dir, data_old; pixel_x = [0.0], pixel_y = [0.0],
                 spectral_type = ["G2V"], defocus = [0], oversample, name = "old_format.asdf")
-            model_old = crds_gridded_epsf(path_old)
+            model_old = crds_gridded_epsf(path_old; extended = false)
             kernel = Float32.(pixel_response_kernel(oversample))
             expected_old = Float32(oversample^2) .* CrowdPhot.correlate(
                 permutedims(old_stamp), kernel, :zero,
@@ -187,7 +191,7 @@ end
 
             # `pixel_integration` selects the quadrature; :box reproduces
             # romancal's Box2DKernel convolution.
-            model_box = crds_gridded_epsf(path_old; pixel_integration = :box)
+            model_box = crds_gridded_epsf(path_old; extended = false, pixel_integration = :box)
             expected_box = Float32(oversample^2) .* CrowdPhot.correlate(
                 permutedims(old_stamp), Float32.(pixel_response_kernel(oversample; type = :box)), :zero,
             )
@@ -196,8 +200,121 @@ end
 
             path_new = _write_synthetic_epsf(dir, data_new; pixel_x = [0.0], pixel_y = [0.0],
                 spectral_type = ["G2V"], defocus = [0], oversample, name = "new_format.asdf")
-            model_new = crds_gridded_epsf(path_new; defocus = 0)
+            model_new = crds_gridded_epsf(path_new; extended = false, defocus = 0)
             @test model_new.psfs[1].data == permutedims(new_stamp) # used unchanged, no extra scaling
+        end
+    end
+
+    @testset "the extended PSF grafted on (extended = true, the default)" begin
+        # a profile with a halo; the nodes (to 14 px) hold it to 12 px and taper beyond, as the empirical files do; the
+        # extended stamp (to 40 px) is the same profile three times as bright; oversampling 2, (x, y) order as stored
+        os = 2
+        prof(dy, dx) = (r = hypot(dy, dx); exp(-r^2 / 2) + 1e-3 / (1 + r^2))
+        taper(r) = r <= 12.5 ? 1.0 : clamp((20.5 - r) / 8, 0, 1)            # the nodes' taper, beyond the join
+        stamp(h, f) = Float32[f((i - h - 1) / os, (j - h - 1) / os) for j in 1:(2h + 1), i in 1:(2h + 1)]   # [x, y]
+        levels = (4.0, 4.4, 3.6, 4.2)
+        nodes = stack([stamp(28, (dy, dx) -> a * prof(dy, dx) * taper(hypot(dy, dx))) for a in levels])   # 2 x 2 new-format nodes
+        data = reshape(nodes, size(nodes, 1), size(nodes, 2), 4, 1, 1)
+        px, py = [4.0, 4091.0, 4.0, 4091.0], [4.0, 4.0, 4091.0, 4091.0]
+        ext = stamp(80, (dy, dx) -> 12 * prof(dy, dx))
+        mktempdir() do dir
+            path = _write_synthetic_epsf(dir, data; pixel_x = px, pixel_y = py, spectral_type = ["G2V"],
+                                         oversample = os, extended = ext)
+            m = crds_gridded_epsf(path; extent = 30, extended_orientation = :stored)   # a symmetric profile: no orientation to find
+            for (k, a) in enumerate(levels)
+                p = m.psfs[k]; c = Int(p.origin.y)
+                @test size(p.data) == (2 * (os * 30 + 2) + 1, 2 * (os * 30 + 2) + 1)
+                # within 7.5 px the node as stored; beyond 12.5 px the extended stamp on its flux scale (light within
+                # 12 px): the profile at the node's level
+                @test p.data[c, c + 2 * 7] == stamp(28, (dy, dx) -> a * prof(dy, dx))[29, 29 + 2 * 7]
+                @test p.data[c + 2 * 25, c] ≈ a * prof(25, 0) rtol = 1e-5
+            end
+            @test m.xgrid == [1.0, 4088.0] && m.ygrid == [1.0, 4088.0]
+            # the extended PSF alone, in (y, x) order and centered on its center sample
+            w = crds_extended_epsf(path; extended_orientation = :stored)
+            @test size(w.data) == (161, 161) && w.origin == (y = 81.0, x = 81.0) && w.oversampling == (os, os)
+            @test w.data[81 + 2 * 25, 81] ≈ 12 * prof(25, 0) rtol = 1e-6
+            @test_throws "psf_subtype must be" crds_extended_epsf(path; psf_subtype = "x")
+            # extended = false: the nodes as stored
+            @test size(crds_gridded_epsf(path; extended = false).psfs[1].data) == (57, 57)
+            @test_throws "has no \"extended_psf\"; pass extended = false" crds_gridded_epsf(_write_synthetic_epsf(dir, data;
+                pixel_x = px, pixel_y = py, spectral_type = ["G2V"], oversample = os, name = "none.asdf"))
+            # an old-format file (stamps summing to ~1, the optical PSF): its nodes reach 14 px and are kept whole up
+            # to their reach; beyond it, the extended stamp, convolved with the pixel response as they are, continues them
+            old = _write_synthetic_epsf(dir, data ./ sum(nodes[:, :, 1]); pixel_x = px, pixel_y = py,
+                                        spectral_type = ["G2V"], oversample = os, name = "old.asdf", extended = ext ./ sum(ext))
+            @test size(crds_gridded_epsf(old; extent = 10, extended_orientation = :stored).psfs[1].data) == (57, 57)        # within the nodes' reach: unchanged
+            mo = crds_gridded_epsf(old; extent = 30, extended_orientation = :stored)
+            @test size(mo.psfs[1].data) == (2 * (os * 30 + 2) + 1, 2 * (os * 30 + 2) + 1)
+            mo0 = crds_gridded_epsf(old; extended = false); c0 = Int(mo0.psfs[1].origin.y); c = Int(mo.psfs[1].origin.y)
+            @test mo.psfs[1].data[c - 2 * 13:c + 2 * 13, c - 2 * 13:c + 2 * 13] == mo0.psfs[1].data[c0 - 2 * 13:c0 + 2 * 13, c0 - 2 * 13:c0 + 2 * 13]
+        end
+    end
+
+    @testset "orientation: STPSF before 2.3.1 rotated by 180 degrees (crds_epsf_orientation)" begin
+        # an asymmetric profile (a lopsided core, as a field-dependent aberration gives) whose orientation can be told
+        os = 2
+        prof(dy, dx) = (r = hypot(dy, dx); exp(-r^2 / 2) * (1 + 0.9 * dx / (1 + r)) + 1e-3 / (1 + r^2))
+        stamp(h, f) = Float32[f((i - h - 1) / os, (j - h - 1) / os) for j in 1:(2h + 1), i in 1:(2h + 1)]   # [x, y]
+        rot(f) = (dy, dx) -> f(-dy, -dx)
+        px, py = [4.0, 4091.0, 4.0, 4091.0], [4.0, 4.0, 4091.0, 4091.0]
+        node = stamp(28, (dy, dx) -> 4 * prof(dy, dx))
+        data = reshape(stack(fill(node, 4)), size(node)..., 4, 1, 1)
+        emp = "Roman WFI empirical, effective PSF (ePSF) library computed using in-flight data."
+        mktempdir() do dir
+            w(name, ext; kw...) = _write_synthetic_epsf(dir, data; pixel_x = px, pixel_y = py, spectral_type = ["G2V"], oversample = os,
+                                                        name, extended = stamp(80, ext), kw...)
+            # empirical nodes, an extended PSF stored rotated (as the current files'): found by comparison, and rotated back
+            p1 = w("emp_rot.asdf", rot((dy, dx) -> 12 * prof(dy, dx)); description = emp)
+            o = crds_epsf_orientation(p1)
+            @test o.nodes === :stored && o.extended === :rotated && occursin("comparison", o.reason)
+            e = crds_extended_epsf(p1); c = Int(e.origin.y)
+            @test e.data[c, c + 2] ≈ 12 * prof(0, 1) && e.data[c, c - 2] ≈ 12 * prof(0, -1)       # +x brighter, as the nodes
+            m = crds_gridded_epsf(p1; extent = 30); q = m.psfs[1]; cq = Int(q.origin.y)
+            @test isapprox(q.data[cq, cq + 2 * 20], 4 * prof(0, 20); rtol = 1e-4) && isapprox(q.data[cq, cq - 2 * 20], 4 * prof(0, -20); rtol = 1e-4)
+            # stored the right way (as corrected references would be): kept
+            p2 = w("emp_ok.asdf", (dy, dx) -> 12 * prof(dy, dx); description = emp)
+            @test crds_epsf_orientation(p2).extended === :stored
+            # an old STPSF file of version 2.0.0: nodes and extended PSF both rotated, by its version, and consistent
+            old = "Simulated point spread functions (PSFs) made using stpsf version 2.0.0. Convolved with IPC to make them more like empirical PSFs."
+            p3 = w("old.asdf", (dy, dx) -> 12 * prof(dy, dx); description = old)
+            o3 = crds_epsf_orientation(p3)
+            @test o3.nodes === :rotated && o3.extended === :rotated && occursin("STPSF 2.0.0", o3.reason)
+            g3 = crds_gridded_epsf(p3; extended = false); c3 = Int(g3.psfs[1].origin.y)
+            @test g3.psfs[1].data[c3, c3 - 2] ≈ 4 * prof(0, 1)                                     # the node turned half way
+            # a version at or after the fix: as stored
+            p4 = w("new_stpsf.asdf", (dy, dx) -> 12 * prof(dy, dx); description = "PSFs made using stpsf version 2.3.1.")
+            @test crds_epsf_orientation(p4) |> o -> (o.nodes, o.extended) == (:stored, :stored)
+            # a stated version the comparison contradicts: warned
+            p5 = w("contra.asdf", rot((dy, dx) -> 12 * prof(dy, dx)); description = "PSFs made using stpsf version 2.3.1.")
+            @test_logs (:warn, r"comparison with the nodes says rotated") crds_epsf_orientation(p5)
+            # overrides, and a profile with no orientation to find (symmetric): an error naming the override
+            @test crds_epsf_orientation(p1; extended_orientation = :stored).extended === :stored
+            @test crds_epsf_orientation(p1; node_orientation = :rotated).nodes === :rotated
+            psym = w("sym.asdf", (dy, dx) -> 12 * exp(-hypot(dy, dx)^2 / 2); description = emp)
+            @test_throws "pass extended_orientation = :stored or :rotated" crds_epsf_orientation(psym)
+            @test_throws "extended_orientation must be :auto, :stored or :rotated" crds_epsf_orientation(p1; extended_orientation = :flip)
+            # a version stated for the extended PSF alone (copilot's case): empirical nodes kept, the extended PSF by its version
+            p6 = w("ext_version.asdf", rot((dy, dx) -> 12 * prof(dy, dx));
+                   description = "Roman WFI empirical ePSF library computed from data. The extended PSF was made using stpsf version 2.0.0.")
+            o6 = @test_logs crds_epsf_orientation(p6)
+            @test o6.nodes === :stored && o6.extended === :rotated && occursin("extended PSF made with STPSF 2.0.0", o6.reason)
+            # one slice decides for the file: a symmetric second spectral type read, the asymmetric default one decides
+            sym = stamp(28, (dy, dx) -> 4 * exp(-hypot(dy, dx)^2 / 2))
+            data2 = reshape(stack([fill(sym, 4); fill(node, 4)]), size(node)..., 4, 2, 1)       # (x, y, node, [A0V, G2V], defocus)
+            p7 = _write_synthetic_epsf(dir, data2; pixel_x = px, pixel_y = py, spectral_type = ["A0V", "G2V"], oversample = os,
+                                       name = "two_slices.asdf", extended = stamp(80, rot((dy, dx) -> 12 * prof(dy, dx))), description = emp)
+            m7 = crds_gridded_epsf(p7; spectral_type = "A0V", extent = 30)                     # no error: G2V decides, rotated
+            @test all(a.data == b.data for (a, b) in zip(m7.psfs, crds_gridded_epsf(p7; spectral_type = "A0V", extent = 30, extended_orientation = :rotated).psfs))
+            # the in-focus slice decides, wherever it is listed: here defocus 1 first (symmetric, undecidable), then 0
+            data3 = reshape(stack([fill(sym, 4); fill(node, 4)]), size(node)..., 4, 1, 2)       # (x, y, node, G2V, [1, 0])
+            p8 = _write_synthetic_epsf(dir, data3; pixel_x = px, pixel_y = py, spectral_type = ["G2V"], defocus = [1, 0], oversample = os,
+                                       name = "defocus_first.asdf", extended = stamp(80, rot((dy, dx) -> 12 * prof(dy, dx))), description = emp)
+            @test crds_epsf_orientation(p8).extended === :rotated
+            @test crds_gridded_epsf(p8; defocus = 1, extended = false).psfs[1].data == permutedims(sym)     # the slice read, as stored
+            # a given origin moves with a rotated node
+            g = crds_gridded_epsf(p3; extended = false, origin = (y = 20.0, x = 25.0))
+            @test g.psfs[1].origin == (y = 57 + 1 - 20.0, x = 57 + 1 - 25.0)
         end
     end
 

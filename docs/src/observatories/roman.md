@@ -24,6 +24,46 @@ The model's nodes are placed in an L2 image's pixels (1-based, as CrowdPhot numb
 STPSF's detector positions, 0-based pixels of the full 4096 × 4096 detector with its 4-pixel reference border, so
 `crds_gridded_epsf` subtracts 3: the file's 4.0, 2047.5 and 4091.0 are L2 pixels 1, 2044.5 and 4088.
 
+## The extended PSF
+
+Each file also holds an extended PSF (`extended_psf`), one model of the whole detector without spatial variation that
+reaches far beyond the nodes: ±455 native px, an STPSF model integrated over the pixels and convolved with the IPC
+kernel.  The newer, empirical files' nodes hold the empirical ePSF within 12 px, normalized there, and taper it to
+zero by about 24 px, so the light beyond 12 px (4% in F087, 7% in F146, 10% in F213) is the extended model's to
+supply.  By default `crds_gridded_epsf` grafts the extended PSF onto every node
+([`graft_psf`](@ref CrowdPhot.PSF.graft_psf)): within 7.5 px the node as stored, beyond 12.5 px the extended model put
+on the node's flux scale (their light within 12 px), and a linear blend between, so bright stars are subtracted out to
+their far wings and diffraction spikes.  The blend is wide because the empirical nodes' outer pixels fit data worse
+than the extended model does; it was chosen by fits to Roman data with the references of CRDS context
+`roman_0093.pmap`, and will be revisited with new references
+([issue 68](https://github.com/crowdphot/CrowdPhot.jl/issues/68)).  The nodes then reach
+`extent` native px (default 45, the size of the older, STPSF-based files' nodes, about 4.6 MB for 9 nodes in
+Float32).  With `model_rad = :auto` (the fitting default), only stars bright enough for the far wings to matter are
+rendered that far.
+
+```julia
+model = Roman.crds_gridded_epsf(path)                   # the nodes with the extended PSF grafted on, to 45 px
+model = Roman.crds_gridded_epsf(path; extent = 75)      # farther, for the brightest stars' spikes
+nodes = Roman.crds_gridded_epsf(path; extended = false) # the nodes as stored, as romancal uses them
+wings = Roman.crds_extended_epsf(path)                  # the extended PSF alone, an ImagePSF
+```
+
+**Orientation.** PSF models made with STPSF before version 2.3.1 are rotated by 180 degrees against the detector:
+STPSF applied the WFI's field-dependent wavefront error in flipped coordinates, which turns the aberrations' structure
+(not the diffraction spikes) half a turn.  It was fixed in STPSF 2.3.1
+([spacetelescope/stpsf#196](https://github.com/spacetelescope/stpsf/pull/196)).  The older, STPSF-made files' nodes and
+all current files' extended PSFs are affected; the newer files' empirical nodes are not.  The readers rotate what is
+affected, by the STPSF version a file states or, when it states none, by comparing its extended PSF with its nodes;
+[`crds_epsf_orientation`](@ref) says what they do with a file and why.  The older files' nodes are therefore returned
+rotated from how they are stored.
+
+Each node keeps its normalization within 12 px; the light the extended model adds beyond is extra.  Within the blend
+(7.5 to 12.5 px) the model is the two's blend at that scale, which changes the light within 12 px by a little (the
+difference between the node and the extended model there); Roman's flux calibration
+([`calibrate_psf`](@ref CrowdPhot.Roman.calibrate_psf)) normalizes the light within 12 nominal pixels (1.32″) of the
+PSF it is given, so it calibrates the grafted model as it stands.  An older, STPSF-based file's nodes are whole models out to 45 px, so they are used
+as they are unless `extent` reaches farther.
+
 ## Selecting a node PSF slice
 
 A CRDS ePSF reference file tabulates PSFs on a grid of detector positions,
@@ -98,8 +138,8 @@ against official Roman documentation, and may be revisited.
 ## Escape hatch: building the model by hand
 
 `crds_gridded_epsf` intentionally only covers the common case. For
-anything it does not support (a corrected `oversample`, the extended PSF,
-a non-CRDS file layout, etc.), read the file directly and construct the
+anything it does not support (a corrected `oversample`, the extended PSF
+alone, a non-CRDS file layout, etc.), read the file directly and construct the
 `GriddedPSFModel` yourself:
 
 ```julia
@@ -152,6 +192,8 @@ skycell_core
 
 ```@docs
 crds_gridded_epsf
+crds_extended_epsf
+crds_epsf_orientation
 is_crds_epsf
 band_limit
 ```
