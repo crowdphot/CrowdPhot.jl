@@ -4,6 +4,7 @@ using CrowdPhot.PSF: CircularGaussianPRF
 using StableRNGs: StableRNG
 using Statistics: median, std
 using Test
+import Parquet2           # the catalogs' methods, for write_tile and read_tile
 
 const J = CrowdPhot.Joint
 
@@ -455,6 +456,15 @@ end
     imgs = [f.imgs[1:3]; JointImage(f.imgs[4].data, w, f.imgs[4].psf, f.imgs[4].to_sky; band = :A)]
     Rm = fit_joint_tiled(imgs, f.frame; tile_size = 380, options = JointLoopOptions(max_iter = 1))
     @test [t.images for t in Rm.tiles] == [[1], [1, 2, 3, 4], [2, 3, 4]]
+    # the plan's bands given (a run's, over frames whose images differ): in their order, a band no image has empty
+    imA = f.imgs[[1, 4]]
+    p = plan_tiles(imA, f.frame; tile_size = 380, options = JointLoopOptions(max_iter = 1), bands = [:C, :A])
+    @test p.bands == [:C, :A]
+    r1 = fit_tile(p, 1, imA)
+    @test findfirst(==(:flux_C), propertynames(r1.catalog)) < findfirst(==(:flux_A), propertynames(r1.catalog)) &&
+          all(isnan, r1.catalog.flux_C) && all(isfinite, r1.catalog.flux_A)
+    @test_throws "lack the images' band A" plan_tiles(imA, f.frame; tile_size = 380, bands = [:B])
+    @test_throws "repeat a band" plan_tiles(imA, f.frame; tile_size = 380, bands = [:A, :A])
 end
 
 @testset "plan folders" begin
@@ -575,7 +585,7 @@ end
         @test_throws "option coadd_options.clip_grow: 1.5 is not a Int64" plan_tiles(fps, f.frame; overlap = 80, coadd_options = (; clip_grow = 1.5))
         dir = joinpath(root, "plan")
         h = write_plan(dir, p; shard_size = 1)
-        @test readdir(dir) == ["jobs.toml", "plan.toml", "tiles"] && readdir(joinpath(dir, "tiles")) == ["shard_$k.toml" for k in eachindex(p.tiles)]
+        @test readdir(dir) == ["cells.toml", "plan.toml", "tiles"] && readdir(joinpath(dir, "tiles")) == ["shard_$k.toml" for k in eachindex(p.tiles)]
         @test readdir(root) == ["plan"]                    # the temporary folder was renamed into place
         # the folder's permissions are any folder's (the umask's), not a private temporary folder's
         plain = joinpath(mktempdir(), "plain"); mkdir(plain)
@@ -591,72 +601,72 @@ end
         # the index's tiles are the plan's without cutouts, frames exact, with each one's shard and hash
         @test [Base.structdiff(t, NamedTuple{(:shard, :hash)}) for t in rp.tiles] == [Base.structdiff(t, NamedTuple{(:cutouts,)}) for t in p.tiles]
         @test [t.shard for t in rp.tiles] == collect(eachindex(p.tiles)) && allunique(t.hash for t in rp.tiles)
-        # one job per cell, read from its shards alone: the tiles exactly as planned, and the images they use
-        jobs = [read_job(dir, j) for j in eachindex(p.cells)]
-        @test [jb.cells for jb in jobs] == [[1], [2], [3]] && all(jb -> jb.plan_hash == h, jobs) && isempty(jobs[3].tiles)
-        @test [jb.cell_names for jb in jobs] == [["north"], ["south"], ["far"]] && all(jb -> jb.info === nothing, jobs)
+        # each cell read from its shards alone: the tiles exactly as planned, and the images they use
+        jobs = [read_cell(dir, c) for c in eachindex(p.cells)]
+        @test [jb.cell for jb in jobs] == [1, 2, 3] && all(jb -> jb.plan_hash == h, jobs) && isempty(jobs[3].tiles)
+        @test [jb.cell_name for jb in jobs] == ["north", "south", "far"] && all(jb -> jb.info === nothing, jobs)
         @test sort(vcat([collect(keys(jb.tiles)) for jb in jobs]...)) == collect(eachindex(p.tiles))
         @test all(jb -> all(k -> Base.structdiff(jb.tiles[k], NamedTuple{(:hash,)}) == p.tiles[k] && jb.tiles[k].hash == rp.tiles[k].hash &&
-                                 p.tiles[k].cell == only(jb.cells), keys(jb.tiles)), jobs)
+                                 p.tiles[k].cell == jb.cell, keys(jb.tiles)), jobs)
         @test all(jb -> all(e -> jb.images[e] == p.images[e], keys(jb.images)), jobs) && !isempty(jobs[1].images)
         @test J._toml(jobs[3].options) == J._toml(p.options) && jobs[3].product_eltype === Float64 && jobs[3].products == p.products
-        @test_throws "has jobs 1 to 3, not 4" read_job(dir, 4)
+        @test_throws "has cells 1 to 3, not 4" read_cell(dir, 4)
         @test_throws "exists: a plan folder is written once" write_plan(dir, p)
-        # what read_plan or read_job returns can't be written back: they don't keep every tile's cutouts
+        # what read_plan or read_cell returns can't be written back: they don't keep every tile's cutouts
         @test_throws "write_plan needs plan_tiles' result" write_plan(joinpath(mktempdir(), "again"), rp)
         @test_throws "write_plan needs plan_tiles' result" write_plan(joinpath(mktempdir(), "again"), jobs[1])
         # a path with a trailing separator is the same folder, its temporary folder beside it and gone
         slashed = mktempdir()
         write_plan(joinpath(slashed, "plan") * "/", p; shard_size = 1)          # as `dir` was: the shards are in the hash
         @test readdir(slashed) == ["plan"] && read_plan(joinpath(slashed, "plan")).hash == h
-        # any edit to a file is refused by its hash: the index's plan table or a tile's core, a job's tiles, a shard's
+        # any edit to a file is refused by its hash: the index's plan table or a tile's core, a cell's tiles, a shard's
         # cutout, its image index (img1 and img2 have the same size and band), or its plan table
         copied(name) = (d = joinpath(root, name); cp(dir, d); d)
         edit!(file, pat) = write(file, replace(read(file, String), pat; count = 1))
         shard1(d) = joinpath(d, "tiles", "shard_1.toml")
         for (name, file, pat, reader, msg) in (("index_plan", "plan.toml", "overlap = 80" => "overlap = 81", read_plan, "plan.toml doesn't match its hash"),
                                                ("index_core", "plan.toml", r"core = \[\[\d+" => "core = [[41", read_plan, "plan.toml doesn't match its hash"),
-                                               ("job_tiles", "jobs.toml", r"tiles = \[\d+\]" => "tiles = [2]", d -> read_job(d, 1), "jobs.toml doesn't match its hash"),
-                                               ("cutout_rows", shard1, r"rows = \[\d+" => "rows = [2", d -> read_job(d, 1), "shard_1.toml doesn't match its hash"),
-                                               ("cutout_image", shard1, r"^(\s*)image = 1$"m => s"\1image = 2", d -> read_job(d, 1), "shard_1.toml doesn't match its hash"),
-                                               ("shard_plan", shard1, "max_iter = 3" => "max_iter = 4", d -> read_job(d, 1), "shard_1.toml doesn't match its hash"))
+                                               ("cell_tiles", "cells.toml", r"tiles = \[\d+\]" => "tiles = [2]", d -> read_cell(d, 1), "cells.toml doesn't match its hash"),
+                                               ("cutout_rows", shard1, r"rows = \[\d+" => "rows = [2", d -> read_cell(d, 1), "shard_1.toml doesn't match its hash"),
+                                               ("cutout_image", shard1, r"^(\s*)image = 1$"m => s"\1image = 2", d -> read_cell(d, 1), "shard_1.toml doesn't match its hash"),
+                                               ("shard_plan", shard1, "max_iter = 3" => "max_iter = 4", d -> read_cell(d, 1), "shard_1.toml doesn't match its hash"))
             bad = copied(name); edit!(file isa String ? joinpath(bad, file) : file(bad), pat)
             @test_throws msg reader(bad)
         end
         # a shard rewritten consistently (its hash recomputed) is still refused: the tile's identity hash, which takes
-        # each cutout's image through the image table, or the plan table against the job file's
+        # each cutout's image through the image table, or the plan table against the cell file's
         rehash!(file) = (d = J.TOML.parsefile(file); d["hash"] = J._content_hash(d); open(io -> J.TOML.print(io, d; sorted = true), file, "w"))
         for (name, pat, msg) in (("rehashed_rows", r"rows = \[\d+" => "rows = [2", "tile 1 doesn't match its hash"),
                                  ("rehashed_image", r"^(\s*)image = 1$"m => s"\1image = 2", "tile 1 doesn't match its hash"),
                                  ("rehashed_plan", "max_iter = 3" => "max_iter = 4", "plan table differs from"))
             bad = copied(name); edit!(shard1(bad), pat); rehash!(shard1(bad))
-            @test_throws msg read_job(bad, 1)
+            @test_throws msg read_cell(bad, 1)
         end
         # another pixel convention, stated consistently, is refused by both readers
-        for (file, reader) in (("plan.toml", read_plan), ("jobs.toml", d -> read_job(d, 1)))
+        for (file, reader) in (("plan.toml", read_plan), ("cells.toml", d -> read_cell(d, 1)))
             bad = copied("pixels_" * file); edit!(joinpath(bad, file), "pixel_indices = \"1-based\"" => "pixel_indices = \"0-based\""); rehash!(joinpath(bad, file))
             @test_throws "states pixel indices \"0-based\"; this CrowdPhot reads \"1-based\"" reader(bad)
         end
         @test any(c -> c.image == 1, p.tiles[1].cutouts) && p.images[1].dims == p.images[2].dims && p.images[1].band == p.images[2].band
-        bad = copied("other_version"); edit!(joinpath(bad, "plan.toml"), r"^version = 1$"m => "version = 2")
-        @test_throws "has plan version 2; this CrowdPhot reads version 1" read_plan(bad)
+        bad = copied("other_version"); edit!(joinpath(bad, "plan.toml"), r"^version = 2$"m => "version = 3")
+        @test_throws "has plan version 3; this CrowdPhot reads version 2" read_plan(bad)
         other = joinpath(root, "other_plan")
         write_plan(other, plan_tiles(fps, f.frame; cores, overlap = 80, options = JointLoopOptions(max_iter = 2)); shard_size = 1)
         bad = copied("foreign_shard"); cp(joinpath(other, "tiles", "shard_1.toml"), joinpath(bad, "tiles", "shard_1.toml"); force = true)
-        @test_throws "belongs to plan" read_job(bad, 1)
+        @test_throws "belongs to plan" read_cell(bad, 1)
     end
 
-    @testset "a job's tiles through fit_tile and merge_tiles" begin
+    @testset "a cell's tiles through fit_tile and merge_tiles" begin
         p = plan_tiles(f.imgs, f.frame; tile_size = 330, options = o3)
         R = fit_joint_tiled(f.imgs, f.frame; tile_size = 330, options = o3)
         dir = joinpath(mktempdir(), "even")
         write_plan(dir, p; shard_size = 3)
-        jb = read_job(dir, 1)
+        jb = read_cell(dir, 1)
         @test sort(collect(keys(jb.tiles))) == 1:4 && sort(unique(rp_t.shard for rp_t in read_plan(dir).tiles)) == [1, 2]
         # a unit loads each image its cutouts use by name (here the JointImages, named by their index)
         parents = Dict(im.name => f.imgs[parse(Int, im.name)] for im in values(jb.images))
         res = [fit_tile(jb, k, parents) for k in sort(collect(keys(jb.tiles)))]
-        # a job lists only its tiles' images, so a vector can't be checked against the plan's list: refused,
+        # a cell lists only its tiles' images, so a vector can't be checked against the plan's list: refused,
         # even the full list (a filtered one would shift every later index onto the wrong image, silently)
         @test_throws "pass them as a dictionary keyed by name" fit_tile(jb, first(keys(jb.tiles)), f.imgs)
         # names are matched exactly: the images of a dictionary keyed by other names are missing
@@ -673,6 +683,30 @@ end
         @test_throws "has no hash, but the plan was read from a plan folder" merge_tiles(read_plan(dir), 1, [Base.structdiff(res[1], NamedTuple{(:hash,)})])
     end
 
+    @testset "results saved by write_tile merge as fitted" begin
+        # maps, coadds in two types (data and the Int32 image counts) and forced photometry, saved and read back:
+        # the cell they merge to is the one the results in memory merge to
+        p = plan_tiles(f.imgs, f.frame; tile_size = 330, options = o3, products = (:nu, :coadd_data, :coadd_nimg), columns = (:flux_forced,))
+        dir = joinpath(mktempdir(), "plan")
+        write_plan(dir, p; shard_size = 3)
+        jb = read_cell(dir, 1)
+        res = [fit_tile(jb, k, Dict(im.name => f.imgs[parse(Int, im.name)] for im in values(jb.images))) for k in sort(collect(keys(jb.tiles)))]
+        saved = mktempdir()
+        for r in res
+            @test write_tile(joinpath(saved, r.hash), r; meta = Dict("device" => "cpu")) == joinpath(saved, r.hash)
+        end
+        @test sort(readdir(saved)) == sort([r.hash for r in res])            # renamed into place: no temporary folder left
+        back = [read_tile(joinpath(saved, r.hash)) for r in res]
+        bs = collect(keys(res[1].products.coadd_data))                     # the bands the tile has
+        @test readdir(joinpath(saved, res[1].hash)) == sort(["catalog.parquet", ("coadd_$b.fits" for b in bs)..., "forced.parquet", "maps.fits", "tile.toml"])
+        b = back[1]
+        @test isequal(b.catalog, res[1].catalog) && isequal(b.forced, res[1].forced) && b.products.grid == res[1].products.grid
+        @test eltype(b.products.coadd_nimg[first(bs)]) == Int32 && b.meta == Dict("device" => "cpu") && b.passes == length(res[1].history)
+        mem, disk = merge_tiles(read_plan(dir), 1, res), merge_tiles(read_plan(dir), 1, back)
+        @test isequal(disk.catalog, mem.catalog) && isequal(disk.forced, mem.forced) && isequal(disk.products, mem.products)
+        @test_throws "exists: write_tile writes a new folder" write_tile(joinpath(saved, res[1].hash), res[1])
+    end
+
     @testset "results found by their hash after a re-plan renumbers the tiles" begin
         root = mktempdir()
         top = (1:(ny ÷ 2), 1:nx); bottom = ((ny ÷ 2 + 1):ny, 1:nx)
@@ -682,8 +716,8 @@ end
         write_plan(d2, plan_tiles(fps, f.frame; cores = [bottom, top], overlap = 80, options = o3, products = (:nu,)))
         p1 = read_plan(d1); p2 = read_plan(d2)
         @test p1.tiles[1].hash == p2.tiles[2].hash && p1.tiles[1].core == p2.tiles[2].core
-        fitjob(d, k) = (jb = read_job(d, k); fit_tile(jb, k, Dict(im.name => f.imgs[e] for (e, im) in jb.images)))
-        old = fitjob(d1, 1); fresh = fitjob(d2, 2)
+        fitcell(d, k) = (jb = read_cell(d, k); fit_tile(jb, k, Dict(im.name => f.imgs[e] for (e, im) in jb.images)))
+        old = fitcell(d1, 1); fresh = fitcell(d2, 2)
         @test old.tile == 1 && all(==(1), old.catalog.tile)
         # the old result merges into the new plan as its tile 2, its rows renumbered and its products in place
         m = merge_tiles(p2, 2, [old]); mf = merge_tiles(p2, 2, [fresh])
@@ -728,14 +762,14 @@ end
         @test r1.meta == Dict("precision" => "float32") && ra.meta === nothing && r1.images[2].meta == Dict("flux_scale" => 1.0) && ra.images == pa.images
         @test r1.tiles[1].hash == r2.tiles[1].hash != ra.tiles[1].hash && r1.tiles[3].hash != r2.tiles[3].hash
         @test all(k -> r3.tiles[k].hash != r1.tiles[k].hash, eachindex(r1.tiles))
-        jb = read_job(dm2, 1)
+        jb = read_cell(dm2, 1)
         @test jb.meta == r2.meta && all(e -> jb.images[e].meta == cal(1.1)[e], keys(jb.images))
         @test_throws "image_meta must be one table per image" write_plan(joinpath(root, "meta4"), pa; image_meta = cal(1.0)[1:2])
         # info (how the plan names things) and the cells' names are in no tile's identity hash
         pn = plan_tiles(gfps, g.frame; tile_size = 380, overlap = 80, cell_names = ["renamed"])
         di = joinpath(root, "info"); write_plan(di, pn; meta = Dict("precision" => "float32"), image_meta = cal(1.0), info = Dict("region" => "r1"))
         ri = read_plan(di)
-        @test ri.info == Dict("region" => "r1") && read_job(di, 1).info == ri.info && ri.cell_names == ["renamed"]
+        @test ri.info == Dict("region" => "r1") && read_cell(di, 1).info == ri.info && ri.cell_names == ["renamed"]
         @test [t.hash for t in ri.tiles] == [t.hash for t in r1.tiles] && ri.hash != r1.hash
     end
 end

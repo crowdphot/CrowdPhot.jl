@@ -117,7 +117,7 @@ end
                                   reverse(collect(size(a))), t, nothing)
 
     # # The joint fit on the CPU: two images in two bands (each band its own PSF, as PSF refinement requires) with 40
-    # # stars, enough for refinement to fit both PSFs, and the products a `photometry joint` job writes. A fresh
+    # # stars, enough for refinement to fit both PSFs, and the products `photometry joint` writes for a cell. A fresh
     # # process otherwise spends about 30 s compiling before its first fit. Float32 only, the default precision:
     # # Float64 serves reference checks and would add about 20 s here. A run with another number of bands still
     # # compiles a few seconds more.

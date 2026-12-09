@@ -215,7 +215,7 @@ end
     mktempdir() do dir
         write_plan(joinpath(dir, "plan"), plan)
         @test read_plan(joinpath(dir, "plan")).columns == plan.columns
-        @test read_job(joinpath(dir, "plan"), 1).columns == plan.columns
+        @test read_cell(joinpath(dir, "plan"), 1).columns == plan.columns
     end
     R = fit_tile(plan, 1, F.imgs)
     @test hasproperty(R.catalog, :bkg_shift_B) && hasproperty(R.catalog, :depth) && eltype(R.catalog.bkg_flag_A) === Int8
