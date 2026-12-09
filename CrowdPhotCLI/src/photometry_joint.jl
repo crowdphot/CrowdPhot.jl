@@ -294,10 +294,18 @@ function joint_catalog(cat, bands, facts)
     return cols, filter(((k, _),) -> k in names, units)
 end
 
+# The unit of coadd quantity `q`, a value per pixel of the detection grid (the plan's coadds are always in flux units),
+# in flux unit `fu`; `nothing` for a count, or a weight in a compound flux unit.
+function coadd_unit(q, fu)
+    q in ("data", "background", "model", "residual", "rms", "rms_aperture") && return "$fu/pixel"
+    q == "weight" && occursin(r"^[A-Za-z]+$", fu) && return "pixel2/$(fu)2"       # an inverse variance
+    return nothing
+end
+
 # The cell's products over its core (`merge_tiles`' `P`, on the cell's detection grid): the maps in one file, and each
-# band's coadd quantities in one file per band, for the `bands` with data, in `format`.  A map is a matrix, a coadd a
-# table of matrices by band.
-function write_cell_products(dir, P, bands, format)
+# band's coadd quantities in one file per band, for the `bands` with data (`facts` give their flux units), in `format`,
+# each array's unit beside it.  A map is a matrix, a coadd a table of matrices by band.
+function write_cell_products(dir, P, bands, facts, format)
     write, ext = format == "asdf" ? (CrowdPhot.Joint.write_asdf, "asdf") : (CrowdPhot.Joint.write_fits, "fits")
     written = String[]
     maps = Tuple(String(k) => v for (k, v) in pairs(P) if v isa AbstractMatrix)
@@ -306,7 +314,12 @@ function write_cell_products(dir, P, bands, format)
     for b in bands
         hdus = Tuple(replace(String(k), "coadd_" => "") => getproperty(v, b) for (k, v) in coadds if haskey(v, b))
         isempty(hdus) && continue
-        write(joinpath(dir, "coadd_$b.$ext"), P.grid, hdus)
+        units = Dict{String, String}()
+        for (q, _) in hdus
+            u = coadd_unit(q, facts[b].flux_unit)
+            u === nothing || (units[q] = u)
+        end
+        write(joinpath(dir, "coadd_$b.$ext"), P.grid, hdus; units)
         push!(written, "coadd_$b.$ext")
     end
     return written
@@ -389,7 +402,7 @@ function joint_run(ctx, u, dir)
             push!(fc, "image_name" => [plan.images[Int(i)].name for i in F.image[sel]])
             write_catalog(joinpath(dir, "forced.parquet"), fc; meta = Dict("plan_hash" => plan.hash, "cell" => w.cell, "region" => w.region))
         end
-        products = write_cell_products(dir, m.products, bands, s.format)
+        products = write_cell_products(dir, m.products, bands, facts, s.format)
     end
     n_dup = sum(m.n_dedup; init = 0)
     @info "  joined in $(round(t_join; digits = 1)) s: $(length(kept)) sources ($(n_dup) duplicates between tiles removed, $(length(own) - length(kept)) " *

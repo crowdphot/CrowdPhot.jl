@@ -960,25 +960,28 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         @test rec["options"]["images.roman"]["dq_flags"] == ["DO_NOT_USE", "NO_LIN_CORR", "HOT"] && haskey(rec["inputs"], "image r01_wfi02_f146_cal")
         # products: each on the image's pixels, in the L2 layout with the file's GWCS; asking for one makes the image stale
         write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
-                                                "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\"]\n")
+                                                "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\", \"background\"]\n")
         code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "products.toml"))))
         @test code == 0 || (println(text); false)
         pout = joinpath(dir, "runp", "photometry", "image", "r01_wfi02_f146_cal")
-        @test isfile(joinpath(pout, "residual.asdf")) && isfile(joinpath(pout, "model.asdf")) && !isfile(joinpath(pout, "rms.asdf"))
+        @test isfile(joinpath(pout, "residual.asdf")) && isfile(joinpath(pout, "model.asdf")) && isfile(joinpath(pout, "background.asdf")) &&
+              !isfile(joinpath(pout, "rms.asdf"))
         md = CrowdPhot.load_metadata(joinpath(pout, "model.asdf"); loader = :roman)
         fmd = CrowdPhot.load_metadata(joinpath(dir, "data", "r01_wfi02_f146_cal.asdf"))
         @test (md.ny, md.nx) == (64, 64) && md.to_sky(10.0, 20.0) == fmd.to_sky(10.0, 20.0)
-        @test md.meta["crowdphot"]["product"] == "model" && md.meta["crowdphot"]["pixel_origin"] == 0 && md.meta["crowdphot"]["unit"] == "nJy per pixel"
+        @test md.meta["crowdphot"]["product"] == "model" && md.meta["crowdphot"]["pixel_origin"] == 0 && md.meta["crowdphot"]["unit"] == "nJy/pixel"
         @test md.meta["crowdphot"]["version"] == string(pkgversion(CrowdPhot))
-        model = permutedims(ASDF.load(joinpath(pout, "model.asdf"); extensions = true)["roman"]["data"][])
-        # in the catalog's units: a source's sum over the model is its fitted flux (an isolated star, its stamp holding the light)
+        product(n) = permutedims(ASDF.load(joinpath(pout, "$n.asdf"); extensions = true)["roman"]["data"][])
+        # the model is the stars and the background: model - background is the stars alone, and, in the catalog's units,
+        # a source's sum over it is its fitted flux (an isolated star, its stamp holding the light)
+        model = product("model") .- product("background")
         pcat, _ = read_catalog(joinpath(pout, "catalog.parquet"))
         k = argmax(pcat.flux_F146); y, x = round(Int, pcat.y[k]) + 1, round(Int, pcat.x[k]) + 1
         @test isapprox(sum(model[y - 6:y + 6, x - 6:x + 6]), pcat.flux_F146[k]; rtol = 0.02)
         @test all(maximum(model[round(Int, y) - 1:round(Int, y) + 1, round(Int, x) - 1:round(Int, x) + 1]) > 10 for (y, x) in stars)   # the stars are in the model
-        @test TOML.parsefile(joinpath(pout, "record.toml"))["options"]["photometry.image"]["products"] == ["model", "residual"]
+        @test TOML.parsefile(joinpath(pout, "record.toml"))["options"]["photometry.image"]["products"] == ["background", "model", "residual"]
         write(joinpath(dir, "products.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"runp\"") *
-                                                "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\", \"rms\"]\n")
+                                                "[loop]\nmax_iter = 2\n[photometry.image]\nproducts = [\"residual\", \"model\", \"background\", \"rms\"]\n")
         @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "products.toml")))
         write(joinpath(dir, "bad.toml"), BASE * "[photometry.image]\nproducts = [\"resid\"]\n")
         @test_throws "unknown \"resid\"; valid: \"residual\", \"model\", \"background\", \"rms\"" run_stage(stage, load_config(joinpath(dir, "bad.toml")))
@@ -1167,7 +1170,7 @@ end
         for p in ("residual", "model")
             pm = CrowdPhot.GenericFITS.load_metadata(joinpath(out, "$p.fits"))
             @test (pm.ny, pm.nx) == (64, 64) && pm.to_sky(10.0, 20.0) == md.to_sky(10.0, 20.0)
-            @test pm.meta["PRODUCT"] == p && pm.meta["BUNIT"] == "ELECTRONS/S per pixel" && pm.meta["PIXORIG"] == 1 && pm.meta["IMAGE"] == "f01_flt"
+            @test pm.meta["PRODUCT"] == p && pm.meta["BUNIT"] == "ELECTRONS/S/pixel" && pm.meta["PIXORIG"] == 1 && pm.meta["IMAGE"] == "f01_flt"
             @test pm.meta["ORIGIN"] == "CrowdPhot" && pm.meta["CRPHTVER"] == string(pkgversion(CrowdPhot))
         end
         g = CrowdPhot.PSF.read_stpsf(joinpath(out, "psf.fits"))
@@ -1737,6 +1740,8 @@ end
         end
         FITSIO.FITS(joinpath(out, "coadd_F146.fits")) do f
             @test [FITSIO.read_header(h)["EXTNAME"] for h in f] == ["data", "nimg"] && maximum(read(f[2])) == 2
+            # each value's unit in its header (the band's flux unit per detection-grid pixel); none for a count
+            @test FITSIO.read_header(f["data"])["BUNIT"] == "nJy/pixel" && !haskey(FITSIO.read_header(f["nimg"]), "BUNIT")
         end
         rec = TOML.parsefile(joinpath(out, "record.toml"))
         tr = only(rec["tiles"])
@@ -1766,6 +1771,7 @@ end
         a = ASDF.load(joinpath(out, "coadd_F146.asdf"); extensions = true)
         w = GWCS.parse_wcs(a["wcs"])
         @test size(a["data"][]) == reverse(K .* length.(only(p.cells)))           # the core, in Python's (row, col) order
+        @test a["units"] == Dict("data" => "nJy/pixel")                             # beside the arrays; none for nimg
         @test all(isapprox.(GWCS.pixel_to_world(w, 0, 0), CrowdPhot.Joint.grid_to_world(CrowdPhot.Joint.oversample(p.frame, K), K * (first(only(p.cells)[1]) - 1) + 1,
                                                                                     K * (first(only(p.cells)[2]) - 1) + 1); atol = 1e-10))
         # back to FITS: the kept tile is reused, not fitted again, and the catalog is the same

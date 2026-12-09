@@ -668,7 +668,7 @@ function image_stage_run(ctx, u, dir)
     # each product on the image's own pixels, in its file's format with its file's WCS (an L2 file's layout for Roman, a
     # FITS image's WCS keywords for a FITS image), in the catalog's flux unit per pixel: the fit's products are in the
     # image's data units, and flux_scale is data units per flux_unit (each product is linear in the data)
-    unit = "$(img.flux_unit) per pixel"
+    unit = "$(img.flux_unit)/pixel"
     for name in s.products
         a = only(getproperty(R.products, Symbol(name))) ./ img.flux_scale
         if roman

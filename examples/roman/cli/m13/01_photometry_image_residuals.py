@@ -1,5 +1,5 @@
-"""Figures of `crowdphot photometry image`'s fits: each image minus its background, the fitted model, and the residual,
-the whole image (binned) above and a zoom below, in nJy per pixel.
+"""Figures of `crowdphot photometry image`'s fits: each image, the fitted model, and the residual, the whole image
+(binned) above and a zoom below, in nJy per pixel.
 
     python 01_photometry_image_residuals.py                      # the first image of images.txt
     python 01_photometry_image_residuals.py --image 3            # the third, or an image by its name
@@ -9,9 +9,9 @@ the whole image (binned) above and a zoom below, in nJy per pixel.
     python 01_photometry_image_residuals.py --run other_run --out figures/other
 
 Run it after `crowdphot photometry image config.toml`, with `products = ["residual", "model"]` in config.toml. The
-image less its background is residual + model: the image as the fit saw it (its pixel areas applied, its masked
-pixels blank), without the background the fit estimated, so the three panels of a row are in the same units on the
-same scale. Needs numpy, matplotlib, and asdf. Writes figures/<image>_residuals.pdf (--out sets another folder).
+model is the stars and the background the fit estimated, so the image is model + residual: the image as the fit saw it
+(its pixel areas applied, its masked pixels blank). The image and the model are drawn on one scale, the residual about
+0. Needs numpy, matplotlib, and asdf. Writes figures/<image>_residuals.pdf (--out sets another folder).
 """
 import argparse
 import os
@@ -38,7 +38,7 @@ def image_names(path):
 
 
 def read_product(name, product):
-    """One of an image's products, rows y and columns x (0-based), and its unit (nJy per pixel, for a calibrated image)."""
+    """One of an image's products, rows y and columns x (0-based), and its unit (nJy/pixel, for a calibrated image)."""
     with asdf.open(os.path.join(PRODUCTS, name, product + ".asdf")) as f:
         return np.array(f["roman"]["data"], dtype=np.float64), f["roman"]["meta"]["crowdphot"]["unit"]
 
@@ -61,7 +61,8 @@ def figure(name, center, size, bin_px, out):
     (residual, unit), (model, _) = read_product(name, "residual"), read_product(name, "model")
     image = residual + model
     sigma = robust_sigma(residual)      # sets the stretches' linear parts
-    stretch = AsinhNorm(linear_width=3 * sigma, vmin=-3 * sigma, vmax=np.nanpercentile(image, 99.9))
+    # the image and the model on the background: from the image's low end, linear over the noise, asinh above
+    stretch = AsinhNorm(linear_width=3 * sigma, vmin=np.nanpercentile(image, 0.5) - 3 * sigma, vmax=np.nanpercentile(image, 99.9))
     ny, nx = image.shape
     if not 1 <= size <= min(ny, nx):
         sys.exit(f"--size {size}: the zoom's side must be from 1 to {min(ny, nx)} pixels, the image's smaller side")
@@ -76,7 +77,7 @@ def figure(name, center, size, bin_px, out):
         # the residual on a linear scale about 0, 5 times the noise of what is shown: the binned image's (binning
         # averages the noise down), or the zoom's own (a crowded area's residual is larger than the image's)
         rs = 5 * robust_sigma(cut(residual))
-        for c, (title, a, norm) in enumerate([("image - background", image, stretch), ("model", model, stretch),
+        for c, (title, a, norm) in enumerate([("image", image, stretch), ("model", model, stretch),
                                               ("residual", residual, Normalize(-rs, rs))]):
             ax = axes[r, c]
             im = ax.imshow(cut(a), origin="lower", extent=extent, norm=norm, cmap="RdBu_r" if c == 2 else "gray",

@@ -516,14 +516,16 @@ the terminal pass's, the ones the final fit used); `products.grid` is always the
 (`TanGrid`):
 - per image, one matrix per image in `images` order on its pixel grid (a window's own, for a window), in the image's
   data units (divide by its `flux_scale` for its band's flux units): `:background`, `:rms` (the measured background
-  RMS), `:model`, `:residual` (data - background - model; `NaN` where the fit a weight of 0);
+  RMS), `:model` (the fit's model of the image: the background plus every source), `:residual` (data - model; `NaN`
+  where the fit had a weight of 0), so that data, model and residual compare side by side;
 - detection maps, one matrix on `products.grid`: `:nu` (the calibrated joint significance),
   `:snm` (`ν / √(χ²_red + 0.25)`, the statistic peaks are found on), `:chi2` (`χ²_red`), each
   computed on data - background, the same three with suffix `_residual` computed on the final
   residual (what a further detection pass would search), and `:nimg` (images with data at each
   node).  `:chi2` needs `method = :dolphot`;
 - per-band coadds on `products.grid` ([`coadd`](@ref) of the images with the final background,
-  RMS and model, computed from the scene's own arrays), each a `NamedTuple` keyed by band:
+  RMS and sources' model, computed from the scene's own arrays; `:coadd_model` the background plus the sources, as
+  `:model`), each a `NamedTuple` keyed by band:
   `:coadd_data`, `:coadd_background`, `:coadd_model`, `:coadd_residual`, `:coadd_rms`,
   `:coadd_weight`, `:coadd_nimg`, which `:coadd` requests together (one pass per band), and `:coadd_rms_aperture`,
   the per-pixel noise for sums over large areas such as aperture photometry on the coadd, which
@@ -761,9 +763,10 @@ function _products(st, θh, products, coadd_options, product_eltype; rendered = 
     host(x) = convert(Array{product_eltype}, Array(x))   # no copy when the fit's `T` is `product_eltype`
     per_image(x) = (h = host(x); [reshape(h[(sc.offsets[e] + 1):sc.offsets[e + 1]], sc.dims[e]) for e in 1:nimages(sc)])
     vals = Dict{Symbol, Any}()
-    for (p, x) in ((:background, st.bkg), (:rms, st.rms), (:model, model), (:residual, st.det_data))
+    for (p, x) in ((:background, st.bkg), (:rms, st.rms), (:residual, st.det_data))
         p in products && (vals[p] = per_image(x))
     end
+    :model in products && (vals[:model] = per_image(model .+ st.bkg))      # the sources and the background
     if haskey(vals, :residual)  # NaN where the fit had weight 0, as a viewer should show it
         w = Array(sc.weight)
         for (e, r) in enumerate(vals[:residual]); r[view(w, (sc.offsets[e] + 1):sc.offsets[e + 1]) .== 0] .= NaN; end
