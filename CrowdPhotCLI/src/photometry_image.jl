@@ -6,7 +6,7 @@
 
 const IMAGE_STAGE_KEYS = ("products", "columns", "backend", "precision", "psf", "loop", "fit", "detection", "psf_refine", "astrometry")
 const PSF_START_KEYS = ("file", "format", "model", "broaden", "band_limit", "spectral_type", "defocus", "ipc", "pixel_integration",
-                        "bootstrap", "refine")
+                        "extended", "extent", "bootstrap", "refine")
 # Keys of [photometry.image.psf] that moved, and where to
 const PSF_MOVED = Dict("oversampling" => "the model's table (model = {..., oversampling}) or [photometry.image.psf.bootstrap]",
                        "size" => "the model's table (model = {..., size}) or [photometry.image.psf.bootstrap]",
@@ -59,8 +59,13 @@ function psf_start_settings(cfg::Config)
         @warn "[photometry.image.psf].format has no effect without [photometry.image.psf].file"
         format = nothing
     end
+    # extended: the CRDS ePSF's extended PSF grafted onto its nodes (the start) and onto the bootstrap's ePSF (its wings),
+    # out to extent native px
+    extent = setting(t, tn, "extent", Float64; default = 45.0)
+    isfinite(extent) && extent > 0 || cli_error("[$tn].extent must be a positive number of native px, not $extent")
     s = (; spectral_type = setting(t, tn, "spectral_type", String; default = "G2V"), defocus = setting(t, tn, "defocus", Float64; default = 0.0),
-         ipc = setting(t, tn, "ipc", Bool; default = true), pixel_integration = integration)
+         ipc = setting(t, tn, "ipc", Bool; default = true), pixel_integration = integration, extended = setting(t, tn, "extended", Bool; default = true),
+         extent)
     rec = Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
     format === nothing || (rec["format"] = format)
     model, model_rec = psf_model_setting(t, tn)
@@ -434,6 +439,7 @@ function bootstrap_record(rp, band_limit)
                             "chi2_fit" => rp.chi2_fit, "chi2_reserve" => rp.chi2_reserve, "half_width" => rp.R, "oversampling" => rp.oversampling,
                             "fwhm_start" => rp.fwhm)
     band_limit === nothing || (out["band_limit"] = band_limit)
+    rp.extent === nothing || (out["extent"] = rp.extent)            # with wings, the grafted ePSF's half-width
     # the reserved stars' χ²/dof under the median reference, the build, and with check_constant a constant build
     h = rp.heldout
     h === nothing || (out["heldout"] = Dict{String, Any}(string(k) => v for (k, v) in pairs(h) if v !== nothing))
@@ -536,7 +542,8 @@ function image_stage_run(ctx, u, dir)
         if roman
             md = get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name)
             model === nothing && p.file !== nothing && pf === nothing && @info "  band $(md.band) is not in [photometry.image.psf].file: starting from its CRDS ePSF"
-            context, refs = roman_references(r, md.meta, model === nothing && pf === nothing ? ["epsf"] : String[])
+            # the CRDS ePSF: the start, or the bootstrap's wings (its extended PSF)
+            context, refs = roman_references(r, md.meta, (model === nothing && pf === nothing) || (p.bootstrap !== nothing && p.extended) ? ["epsf"] : String[])
             img = load_roman_image(r, im.path, refs)
         elseif wfc3
             context, refs = nothing, Dict{String, String}()
@@ -579,8 +586,15 @@ function image_stage_run(ctx, u, dir)
     bl = p.bootstrap !== nothing || p.band_prior ? band_cutoff(p.band_limit, img.band, loader) : nothing
     boot = nothing
     if p.bootstrap !== nothing
+        # a Roman image's bootstrap with extended: the CRDS ePSF's extended PSF as its wings, at the bootstrap's oversampling
+        wings = roman && p.extended ? CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = p.ipc ? "psf" : "psf_noipc",
+                                                                         pixel_integration = Symbol(p.pixel_integration)) : nothing
+        wings === nothing || wings.oversampling == (p.bootstrap.kw.oversampling, p.bootstrap.kw.oversampling) ||
+            cli_error("image $(im.name): [photometry.image.psf].extended grafts the CRDS extended PSF ($(basename(refs["epsf"])), oversampling " *
+                      "$(wings.oversampling[1])) onto the bootstrap's ePSF, of oversampling $(p.bootstrap.kw.oversampling): set " *
+                      "[photometry.image.psf.bootstrap].oversampling = $(wings.oversampling[1]), or extended = false")
         t_boot = @elapsed (B = CrowdPhot.Joint.bootstrap_psf([ji], frame; p.bootstrap.kw..., band_limit = bl, refine_kw = p.bootstrap.refine_kw,
-                                                             options = o, backend = dev.backend, T = precision_type(ctx)))
+                                                             options = o, backend = dev.backend, T = precision_type(ctx), wings, extent = p.extent))
         boot = bootstrap_record(B.report, bl)
         st = B.report.stars
         @info "  bootstrap in $(round(t_boot; digits = 1)) s: $(st.chosen) PSF stars (of $(st.catalog) sources: S/N $(st.snr), cutout $(st.cutout), " *
