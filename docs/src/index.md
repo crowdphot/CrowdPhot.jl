@@ -20,21 +20,9 @@ a pipeline of your own, or to study one step of a reduction. Start with the [Jul
 
 ## Installing
 
-CrowdPhot is a Julia package. In Julia's package manager (press `]` at the `julia>` prompt), add it to a project:
-
-```
-pkg> add CrowdPhot
-```
-
-The command line is a separate package, CrowdPhotCLI, installed as an app through Julia's package manager. It puts the
-command `crowdphot` in `~/.julia/bin`, which must be on your `PATH`:
-
-```
-pkg> app add CrowdPhotCLI
-```
-
-CrowdPhot works with Julia 1.10 or later, and the command line needs Julia 1.12 or later. The command line's
-[Installing](@ref cli_install) section has the details, including its GPU support.
+CrowdPhot is a Julia package (Julia 1.10 or later) providing the API functions and low-level numerical kernels. The
+command line interface is provided through a second package, CrowdPhotCLI, which is installed as an “app” of Julia's
+package manager (Julia 1.12 or later). See [Installing](@ref installing) for installation instructions.
 
 ## How these pages are organized
 
