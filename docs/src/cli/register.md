@@ -16,7 +16,7 @@ polynomial correction to the image's pixel coordinates, applied before the file'
 on its own, so two images line up only as well as their reference stars allow. `register` instead uses every star the
 images share to line them up with each other, and uses the reference to place the whole set on the sky.
 
-It runs once over all the images, in one process on the CPU, so it takes none of the `--image`, `--job`, `--cell`, or
+It runs once over all the images, in one process on the CPU, so it takes none of the `--image`, `--cell`, or
 `--task` flags. It uses Julia's threads and computes in `Float64`; `backend` and `precision` do not apply (set in `[register]`, they warn).
 
 The later stages use this stage's maps when it has run, and otherwise each image's `astrometry.toml` from
