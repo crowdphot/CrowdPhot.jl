@@ -183,6 +183,33 @@ end
     @test length(r.report.refine[1].steps) == 15
 end
 
+@testset "bootstrap_psf with wings" begin
+    # Data rendered to 12 px, an ePSF to R = 8; the wings, the truth itself (to 12 px), grafted beyond R: the result
+    # reaches extent, its core is still the truth's shape, and beyond R it is the truth's wings matched to the core
+    F = boot_field(; npix = 260)
+    kw = (; size_fwhm = 4.0, oversampling = 4, start_fwhm = 2.0, step_tol = 1e-3)
+    r = bootstrap_psf(F.imgs, F.frame; kw..., wings = F.truth, extent = 11)
+    @test r.report.extent == 11 && r.report.R == 8 && size(r.psf.data) == (2 * (4 * 11 + 2) + 1, 2 * (4 * 11 + 2) + 1)
+    @test shape_error(r.psf, F.truth, r.report.R) < 0.03
+    # along the axes beyond R + 0.5 px, the wings alone (rings there also cross the square core's corners, its least
+    # constrained samples): the truth's, on the core's flux scale (both normalized within R)
+    off = -8:0.25:8; k(p) = sum(evaluate(p, dy, dx) for dy in off, dx in off)
+    rel(dy, dx) = (evaluate(r.psf, dy, dx) / k(r.psf)) / (evaluate(F.truth, dy, dx) / k(F.truth)) - 1
+    @test all(d -> maximum(abs, (rel(0, d), rel(0, -d), rel(d, 0), rel(-d, 0))) < 0.03, 9:0.5:11)
+    # the built ePSF's wings rescaled, not grafted again: beyond the refined table (R = 8 and 2 samples) scaled by the change
+    # in the light within R, the refined samples kept
+    m = CrowdPhot.PSF.graft_psf(J._fitted_table(r.report.reference, 8), F.truth; radius = 8, extent = 11)
+    b = ImagePSF(m.data .* [max(abs(i - 47), abs(j - 47)) <= 34 ? 1.1 : 1.0 for i in 1:93, j in 1:93]; origin = m.origin, oversampling = 4)
+    q = J._rescale_wings(b, m, 8)
+    @test q.data[47, 47 + 34] == b.data[47, 47 + 34] && q.data[47, 47 + 40] ≈ 1.1 * b.data[47, 47 + 40]
+    # the reference keeps the core alone (cropped to R); without wings the result stops at R
+    @test size(r.report.reference.data) == (2 * 4 * 8 + 5, 2 * 4 * 8 + 5)
+    @test bootstrap_psf(F.imgs, F.frame; kw...).report.extent === nothing
+    @test_throws "extent must reach past the ePSF's half-width R + 2 / oversampling = 8.5 px" bootstrap_psf(F.imgs, F.frame; kw..., wings = F.truth, extent = 8.2)
+    w2 = ImagePSF(F.truth.data; oversampling = 2)
+    @test_throws "the wings' oversampling (2, 2) differs from the core's (4, 4)" bootstrap_psf(F.imgs, F.frame; kw..., wings = w2, extent = 11)
+end
+
 @testset "bootstrap_psf: overrides, smoothing, small sets" begin
     F = boot_field()
     kw = (; size_fwhm = 4.0, oversampling = 4, start_fwhm = 2.0, step_tol = 1e-3)
