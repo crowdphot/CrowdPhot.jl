@@ -99,7 +99,9 @@ fig # hide
 `photometry image` stands alone: its outputs are finished per-image catalogs. The later stages build a joint
 catalog from them.
 
-## Invocation
+## Running a command
+
+The command line installs as an app of Julia's package manager ([Installing](@ref cli_install)).
 
 ```
 crowdphot <command> <config.toml> [--image k | --cell c | --task i/n] [--rerun-stale | --keep-stale]
@@ -134,22 +136,6 @@ Julia. A mistake in what the user gave (the configuration, an input) is one line
 code 1; a mistake in the command line itself shows the usage, with exit code 2. An error of CrowdPhot's own is shown
 with its stack trace, as an error that stops a command is with `CROWDPHOT_DEBUG=1`. A command whose units ran, some of
 them failing, reports each failure (an error of CrowdPhot's own with its trace) and exits with code 1.
-
-### [Installing](@id cli_install)
-
-The command line is the package CrowdPhotCLI, an app of Julia's package manager (Julia 1.12 or later), kept in the
-same repository as CrowdPhot. It installs the command `crowdphot` into `~/.julia/bin`, which must be on the `PATH`:
-
-```
-pkg> app add CrowdPhotCLI
-pkg> app update CrowdPhotCLI
-```
-
-The app has an environment of its own, with CrowdPhot and the GPU packages (CUDA.jl, AMDGPU.jl and Metal.jl), so it
-does not depend on, or change, any project's. `app update` brings in a newer CrowdPhot within CrowdPhotCLI's compat
-without a new release of the command line. A local development clone installs with `pkg> app develop path/to/CrowdPhot.jl/CrowdPhotCLI`.
-Using CrowdPhot from Julia is an ordinary `Pkg.add("CrowdPhot")`, which installs neither the command line nor the GPU
-packages.
 
 ### [Threads](@id cli_threads)
 

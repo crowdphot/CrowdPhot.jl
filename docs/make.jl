@@ -30,6 +30,7 @@ makedocs(;
     # repo = GitHub("crowdphot/CrowdPhot.jl"),
     pages = [
         "Home" => "index.md",
+        "Installing" => "installing.md",
         "Reference Data" => "reference_data.md",
         "Command-Line Interface" => [
             "Overview" => "cli/index.md",
