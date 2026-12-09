@@ -1,11 +1,5 @@
 # [`photometry joint`](@id cli_photometry_joint)
 
-!!! warning "Being redesigned"
-    This page is the contract of the stage's next version, which ends each cell's fit by joining its tiles into the
-    cell's catalog and coadds, and whose unit is the cell (`--cell`). The version built today calls the unit a job
-    (`--job`), writes each tile's results as the stage's outputs, and has no cell outputs. Items marked **Open** are
-    not decided.
-
 ```
 crowdphot photometry joint <config.toml> [--cell c | --task i/n]
 ```
@@ -135,8 +129,11 @@ stale for having run on another kind of device.
 **Choose `format` before the run.** A cell's outputs depend on it, so changing it makes the finished cells stale, and
 since their tiles' working files are gone (without `keep_tiles`), redoing a cell refits it. Because the WCS of the cells
 are simple tangent planes, they are exactly convertible between the FITS and GWCS standards with a little post-processing
-code without rerunning the whole fit. **Open:** whether the
-coadds are compressed (tile compression for FITS), deferred until measured.
+code without rerunning the whole fit.
+
+ASDF files are compressed with lz4, as Roman's own files are; reading them in Python needs the `lz4` package, which
+is standard for Roman ASDF workflows (e.g., `roman_datamodels` also requires it). FITS files are not compressed.
+A compressed array is read whole, so FITS suits applications that want to make cutouts of the coadds.
 
 Per-image products (each image's residual, model, background, and rms) are not written by this stage: they belong to
 images, not to sky positions, and a cell's tiles cut each image into pieces. `photometry image` writes them for each
@@ -183,12 +180,14 @@ fluxes, `source_id` numbered from 1 in the cell, plus
 
 and no pixel positions, since a source lies in several images.
 
-The file's metadata holds the bands, each band's `flux_unit_<band>`, `mag_system_<band>`, and `zeropoint_<band>`, and
-the format version, which are the same in every cell of a run, and the `cell`, its projection `region`, the region's
+Every cell's catalog has the same columns: a band without data in the cell has its fluxes and magnitudes `NaN`. The
+file's metadata holds the bands with data in the cell, each one's `flux_unit_<band>`, `mag_system_<band>`, and
+`zeropoint_<band>`, which are the same in every cell of a run, the format version, and the `cell`, its projection `region`, the region's
 `frame`, and `pixel_indices` (`"1-based"`), as strings.
 
 A cell no image reaches, which happens only when the target names cells or an area beyond the images, has a folder
-holding only its record, with status `uncovered`.
+holding only its record, with status `uncovered`. A cell whose images have no usable pixel in it has the same, with
+status `empty`.
 
 ### `forced.parquet`
 
@@ -206,16 +205,18 @@ are `NaN`, and a band no image reaches in the cell has no coadd file.
 ### `record.toml`
 
 As every unit's ([How Runs Work](@ref cli_runs)), plus the plan's hash, the cell's number, the region, and per tile its identity
-hash, the images it read with their pixel ranges, its passes and whether its fit converged, the device it ran on with
-its memory beside the plan's estimate, and its timings; and the cell's counts (sources, and those removed as duplicates
-between its tiles).
+hash, whether it was fitted or reused from its working files, the images it read with their pixel ranges, its passes
+and whether its fit converged, the device it ran on with its memory beside the plan's estimate, and its timings; and the
+cell's counts: its sources, those removed as duplicates between its tiles, and those its tiles found outside the cell,
+which are left to the neighboring cells.
 
 ### [Working files](@id cli_photometry_joint_tiles)
 
 While a cell is fitted, each tile's result is in `photometry/joint/tiles/<hash>/`, named by the tile's identity hash, as
-[`fit_tile`](@ref CrowdPhot.Joint.fit_tile) returns it: the catalog of every source the fit kept over the whole padded
-tile (its ring included, with each source's `depth` inside the tile's core), the forced fluxes, and the products over
-the padded tile. They are what the join reads for a tile an earlier attempt finished, and are removed once the cell's
+[`write_tile`](@ref CrowdPhot.Joint.write_tile) saves what [`fit_tile`](@ref CrowdPhot.Joint.fit_tile) returns: the
+catalog of every source the fit kept over the whole padded tile (its ring included, with each source's `depth` inside
+the tile's core), the forced fluxes, and the products over the padded tile, always in FITS. A tile no image has a usable
+pixel in has only `empty.toml`. They are what the join reads for a tile an earlier attempt finished, and are removed once the cell's
 outputs are in place. With `keep_tiles = true` they are kept for diagnostic purposes (e.g., checking fits in the ring
 of a tile against its neighbor's), and a re-plan reuses a cell's unchanged tiles from them instead of refitting them.
 
@@ -247,5 +248,5 @@ placed at those offsets, with no resampling. Cells of different regions lie on d
 needs resampling. When reprojecting these coadds across cells, use a flux-conserving reprojection that does not require
 a border, for example `reproject_exact` from the Python package `reproject`: the cells' files hold their cores only,
 which meet without overlapping, and methods that interpolate leave a seam a few pixels wide where cells meet. The
-Roman command-line example ([`examples/roman/cli/com1/`](https://github.com/crowdphot/CrowdPhot.jl/tree/main/examples/roman/cli/com1))
+Roman command-line example ([`examples/roman/cli/m13/`](https://github.com/crowdphot/CrowdPhot.jl/tree/main/examples/roman/cli/m13))
 stitches its cells' coadds this way.

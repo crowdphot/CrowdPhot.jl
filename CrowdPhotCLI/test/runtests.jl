@@ -534,8 +534,8 @@ end
     @test code == 0 && RUNS[] == 4 && finished_record(outs[2])["options"]["placeholder"]["value"] == 5 && finished_record(outs[1])["options"]["placeholder"]["value"] == 2
     code, text = runp("--image=r01_cal", "--rerun-stale")
     @test code == 0 && RUNS[] == 5
-    code, text = runp("--job", "1")
-    @test code == 2 && occursin("placeholder image takes --image, not --job", text)
+    code, text = runp("--cell", "1")
+    @test code == 2 && occursin("placeholder image takes --image, not --cell", text)
     code, text = runp("--rerun-stale", "--keep-stale")
     @test code == 2 && occursin("give one", text)
 
@@ -1581,11 +1581,11 @@ end
     out = joinpath(dir, "run", "plan")
     r, i, j = CrowdPhot.Roman.skycell_at(CrowdPhot.load_metadata(joinpath(dir, "data", names[1] * ".asdf")).to_sky(32.5, 32.5)...)
     region, cell = CrowdPhot.Roman.region_name(r), CrowdPhot.Roman.skycell_name(r, i, j)
-    @test readdir(out) == sort([region, "run_jobs.toml", "record.toml"])
-    jf = TOML.parsefile(joinpath(out, "run_jobs.toml"))
-    @test jf["jobs"] == [Dict("job" => 1, "region" => region, "region_job" => 1, "cell" => cell, "tiles" => 1)]
+    @test readdir(out) == sort([region, "run_cells.toml", "record.toml"])
+    jf = TOML.parsefile(joinpath(out, "run_cells.toml"))
+    @test jf["cells"] == [Dict("number" => 1, "region" => region, "region_cell" => 1, "cell" => cell, "tiles" => 1, "uncovered" => false)]
     p = CrowdPhot.Joint.read_plan(joinpath(out, region))
-    @test jf["regions"][region] == p.hash && p.meta["precision"] == "float32" && isempty(jf["uncovered"])
+    @test jf["regions"][region] == p.hash && p.meta["precision"] == "float32"
     # how the plan names things, in no tile's identity hash: the region, the skycells reference, the cells' names
     @test p.info == Dict("region" => region, "skycells" => "roman_wfi_skycells_0002.asdf") && p.cell_names == [cell] && !haskey(p.meta, "region")
     # the frame is the region's, at the images' scale rounded to a whole number of pixels per core, and the core is the cell's
@@ -1602,7 +1602,7 @@ end
     @test code == 0 && occursin("already finished", text)
     write(joinpath(dir, "f64.toml"), toml * "[photometry.joint]\nprecision = \"float64\"\n")
     @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "f64.toml")))
-    # so do the loader's options (how a job loads the pixels) and, for a CRDS ePSF, which of its PSFs is taken; both are in the plan
+    # so do the loader's options (how a cell's fit loads the pixels) and, for a CRDS ePSF, which of its PSFs is taken; both are in the plan
     @test p.meta["loaders"]["images.roman"]["scale_err"] == true && p.images[1].meta["psf_format"] == "roman" && p.images[1].meta["psf_choice"]["spectral_type"] == "G2V"
     write(joinpath(dir, "scale.toml"), toml * "[images.roman]\nscale_err = false\n")
     @test_throws "stale" run_stage(stage, load_config(joinpath(dir, "scale.toml")))
@@ -1621,7 +1621,7 @@ end
     pc = CrowdPhot.Joint.read_plan(joinpath(out, region))
     @test only(pc.tiles).mem_est > only(p.tiles).mem_est && haskey(TOML.parsefile(joinpath(out, "record.toml"))["inputs"], "catalog $(names[1])")
     # named cells: one far away is uncovered (its tile has no image), and one in a region no image comes near has no plan
-    # folder but is listed in run_jobs.toml; an area holding the images gives their cell
+    # folder but is numbered in run_cells.toml with the others; an area holding the images gives their cell
     far = CrowdPhot.Roman.skycell_name(r, i + 3, j)
     rd_, id_, jd_ = CrowdPhot.Roman.skycell_at(10.0, 60.0); distant = CrowdPhot.Roman.skycell_name(rd_, id_, jd_)
     write(joinpath(dir, "named.toml"), toml * "skycells = [$(repr(far)), $(repr(cell)), $(repr(distant))]\n")
@@ -1629,8 +1629,10 @@ end
     @test code == 0 || (println(text); false)
     rec = TOML.parsefile(joinpath(out, "record.toml"))
     cr = rec["plan"]["regions"][region]["cells"]
-    @test cr[far]["uncovered"] && cr[far]["tiles"] == 0 && !cr[cell]["uncovered"] && rec["plan"]["jobs"] == 2
-    @test TOML.parsefile(joinpath(out, "run_jobs.toml"))["uncovered"] == [Dict("region" => CrowdPhot.Roman.region_name(rd_), "cell" => distant)]
+    @test cr[far]["uncovered"] && cr[far]["tiles"] == 0 && !cr[cell]["uncovered"] && rec["plan"]["cells"] == 3
+    rc = Dict(e["cell"] => e for e in TOML.parsefile(joinpath(out, "run_cells.toml"))["cells"])
+    @test sort([e["number"] for e in values(rc)]) == 1:3 && rc[distant]["region"] == CrowdPhot.Roman.region_name(rd_) && rc[distant]["tiles"] == 0 &&
+          rc[distant]["uncovered"] && rc[far]["uncovered"] && !rc[cell]["uncovered"]
     @test !isdir(joinpath(out, CrowdPhot.Roman.region_name(rd_))) && rec["plan"]["regions"][CrowdPhot.Roman.region_name(rd_)]["cells"][distant]["uncovered"]
     write(joinpath(dir, "area.toml"), toml * "area = {cone = [268.5, -28.6, 0.2]}\n")
     code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "area.toml")); mode = :rerun))
@@ -1711,39 +1713,66 @@ end
     with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> Dict("apcorr" => APCORR)) do
         code, text = capture(() -> run_stage(joint, cfg()))
         @test code == 0 || (println(text); false)
-        out = joinpath(dir, "run", "photometry", "joint", "tiles", t.hash)
+        cell = only(p.cell_names)
+        out = joinpath(dir, "run", "photometry", "joint", "cells", cell)
+        tiles = joinpath(dir, "run", "photometry", "joint", "tiles")
         @test sort(readdir(out)) == ["catalog.parquet", "coadd_F146.fits", "forced.parquet", "maps.fits", "record.toml"]
+        # the tile's working files are removed once the cell's outputs are in place
+        @test !isdir(joinpath(tiles, t.hash))
         cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
         # each image's nine stars at the same pixels, its WCS 0.72" from the other's: 18 stars on the sky, with magnitudes beside the fluxes
-        @test length(cat.u) == 18 && all(in(propertynames(cat)), (:u, :v, :depth, :tile, :ra, :dec, :flux_F146, :mag_F146, :mag_err_F146, :chisq_F146))
+        @test length(cat.u) == 18 && all(in(propertynames(cat)), (:u, :v, :depth, :ra, :dec, :flux_F146, :mag_F146, :mag_err_F146, :chisq_F146))
+        @test !hasproperty(cat, :tile) && cat.source_id == 1:18 && all(>(0), cat.depth)
         @test all(isfinite, cat.mag_F146) && cat.mag_F146 ≈ parse(Float64, meta["zeropoint_F146"]) .- 2.5 .* log10.(cat.flux_F146)
-        @test meta["tile_hash"] == t.hash && meta["plan_hash"] == p.hash && meta["region"] == region && meta["bands"] == "F146" &&
+        @test meta["cell"] == cell && meta["plan_hash"] == p.hash && meta["region"] == region && meta["bands"] == "F146" &&
               meta["pixel_indices"] == "1-based" && meta["flux_unit_F146"] == "nJy" && meta["mag_system_F146"] == "AB"
         # the sky positions are the frame's at u, v
         @test all(isapprox.(CrowdPhot.Joint.grid_to_world(p.frame, cat.u[1], cat.v[1]), (cat.ra[1], cat.dec[1]); atol = 1e-10))
         F, _ = read_catalog(joinpath(out, "forced.parquet"))
-        @test sort(unique(F.image_name)) == names && length(F.source_id) == 36
-        # the products over the core, with the frame's WCS: K = 2 detection nodes per frame pixel each way
+        @test sort(unique(F.image_name)) == names && length(F.source_id) == 36 && sort(unique(F.source_id)) == 1:18
+        # the products over the cell's core, with the frame's WCS: K = 2 detection nodes per frame pixel each way
         K = p.options.detection.detection_oversampling
         FITSIO.FITS(joinpath(out, "maps.fits")) do f
-            @test FITSIO.read_header(f[1])["EXTNAME"] == "nu" && size(read(f[1])) == K .* length.(reverse(t.core))
+            @test FITSIO.read_header(f[1])["EXTNAME"] == "nu" && size(read(f[1])) == K .* length.(reverse(only(p.cells)))
         end
         FITSIO.FITS(joinpath(out, "coadd_F146.fits")) do f
             @test [FITSIO.read_header(h)["EXTNAME"] for h in f] == ["data", "nimg"] && maximum(read(f[2])) == 2
         end
         rec = TOML.parsefile(joinpath(out, "record.toml"))
-        @test rec["tile"]["hash"] == t.hash && rec["tile"]["job"] == 1 && rec["tile"]["cell"] == only(p.cell_names) && rec["status"] == "finished"
-        @test sort([im["name"] for im in rec["tile"]["images"]]) == names && rec["fit"]["sources"] == 18 && haskey(rec["memory"], "estimate")
-        # finished: skipped, whichever flag selects it; --task over the jobs
-        for flags in ((;), (; unit = (:job, "1")), (; unit = (:task, "1/1")))
+        tr = only(rec["tiles"])
+        @test rec["cell"]["number"] == 1 && rec["cell"]["region"] == region && rec["cell"]["plan_hash"] == p.hash && rec["status"] == "finished"
+        @test tr["hash"] == t.hash && tr["status"] == "fitted" && !tr["reused"] && sort([c["name"] for c in tr["cutouts"]]) == names && haskey(tr, "memory_estimate")
+        @test rec["sources"]["kept"] == 18 && rec["inputs"]["tiles"] == [t.hash] && rec["options"]["photometry.joint"]["format"] == "fits"
+        # finished: skipped, whichever flag selects it (the cell's number or name); --task over the cells
+        for flags in ((;), (; unit = (:cell, "1")), (; unit = (:cell, cell)), (; unit = (:task, "1/1")))
             code, text = capture(() -> run_stage(joint, cfg(); flags...))
             @test code == 0 && occursin("already finished", text)
         end
-        # tasks take blocks of consecutive jobs: with one job and two tasks, the first's block is empty
+        # tasks take blocks of consecutive cells: with one cell and two tasks, the first's block is empty
         code, text = capture(() -> run_stage(joint, cfg(); unit = (:task, "1/2")))
         @test code == 0 && occursin("0 of its units", text)
-        @test_throws "--job 2: no job 2 in this run (they are numbered 1 to 1)" run_stage(joint, cfg(); unit = (:job, "2"))
-        @test_throws "--job takes the job's number" run_stage(joint, cfg(); unit = (:job, "first"))
+        @test_throws "--cell 2: no cell 2 in this run" run_stage(joint, cfg(); unit = (:cell, "2"))
+        @test_throws "--cell \"first\": no cell of that name" run_stage(joint, cfg(); unit = (:cell, "first"))
+        # the format is the stage's option: changed, the cell is stale; redone in ASDF, keeping its tile's working files
+        write(joinpath(dir, "asdf.toml"), toml * "format = \"asdf\"\nkeep_tiles = true\n")
+        @test_throws r"1 finished unit is stale.*format: \"fits\" → \"asdf\""s run_stage(joint, load_config(joinpath(dir, "asdf.toml")))
+        # a save an earlier attempt left unfinished (killed while writing) is removed when the cell is fitted again
+        abandoned = mkpath(joinpath(tiles, ".$(t.hash).tmp-abandoned"))
+        code, text = capture(() -> run_stage(joint, load_config(joinpath(dir, "asdf.toml")); mode = :rerun))
+        @test code == 0 || (println(text); false)
+        @test !ispath(abandoned)
+        @test sort(readdir(out)) == ["catalog.parquet", "coadd_F146.asdf", "forced.parquet", "maps.asdf", "record.toml"]
+        @test sort(readdir(joinpath(tiles, t.hash))) == ["catalog.parquet", "coadd_F146.fits", "forced.parquet", "maps.fits", "tile.toml"]
+        a = ASDF.load(joinpath(out, "coadd_F146.asdf"); extensions = true)
+        w = GWCS.parse_wcs(a["wcs"])
+        @test size(a["data"][]) == reverse(K .* length.(only(p.cells)))           # the core, in Python's (row, col) order
+        @test all(isapprox.(GWCS.pixel_to_world(w, 0, 0), CrowdPhot.Joint.grid_to_world(CrowdPhot.Joint.oversample(p.frame, K), K * (first(only(p.cells)[1]) - 1) + 1,
+                                                                                    K * (first(only(p.cells)[2]) - 1) + 1); atol = 1e-10))
+        # back to FITS: the kept tile is reused, not fitted again, and the catalog is the same
+        write(joinpath(dir, "keep.toml"), toml * "keep_tiles = true\n")
+        code, text = capture(() -> run_stage(joint, load_config(joinpath(dir, "keep.toml")); mode = :rerun))
+        @test code == 0 && occursin("finished earlier, reused", text) && only(TOML.parsefile(joinpath(out, "record.toml"))["tiles"])["reused"]
+        @test isequal(read_catalog(joinpath(out, "catalog.parquet"))[1], cat) && isdir(joinpath(tiles, t.hash))
         # a change to the fit's options makes the plan stale: the stage stops, naming it
         write(joinpath(dir, "more.toml"), replace(toml, "max_iter = 2" => "max_iter = 3"))
         @test_throws r"the plan is stale.*\[loop\]\.max_iter: 2 → 3"s run_stage(joint, load_config(joinpath(dir, "more.toml")))
@@ -1753,19 +1782,33 @@ end
         # and an astrometric reference added since the plan: each image's map would now be photometry image's, not the WCS
         write(joinpath(dir, "ref.toml"), toml * "[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
         @test_throws r"the plan is stale.*image r01_wfi02_f146_cal: the plan used the file's WCS; now it would use photometry image's map"s run_stage(joint, load_config(joinpath(dir, "ref.toml")))
-        # a job with no tiles (a cell no image reaches) is selected and runs nothing; one past the last is an error
-        us = [Unit("c tile 1", "/x/a", 1), Unit("c tile 2", "/x/b", 1), Unit("e tile 1", "/x/c", 3)]
-        @test isempty(CrowdPhotCLI._select_group(us, "2", :job, 3)) && length(CrowdPhotCLI._select_group(us, "1", :job, 3)) == 2
-        @test_throws "--job 4: no job 4 in this run (they are numbered 1 to 3)" CrowdPhotCLI._select_group(us, "4", :job, 3)
-        # blocks of consecutive jobs: of 3, task 1 of 2 takes job 1 (its two tiles), task 2 jobs 2 and 3
-        @test [u.index for u in CrowdPhotCLI._task_units(us, 1, 2, 3)] == [1, 1] && [u.index for u in CrowdPhotCLI._task_units(us, 2, 2, 3)] == [3]
-        # units without a number go by their position
-        @test [u.name for u in CrowdPhotCLI._task_units([Unit("a", "/a"), Unit("b", "/b"), Unit("c", "/c")], 2, 2, 3)] == ["b", "c"]
+        # every cell's catalog has the plan's bands' magnitude columns, NaN for a band without data in the cell
+        cols, units = CrowdPhotCLI.joint_catalog((; flux_A = [10.0], flux_err_A = [1.0], flux_B = [NaN], flux_err_B = [NaN]), [:A, :B],
+                                                 Dict(:A => (; zeropoint = 31.4, flux_unit = "nJy")))
+        bycol = Dict(cols)
+        @test first.(cols) == ["flux_A", "flux_err_A", "mag_A", "mag_err_A", "flux_B", "flux_err_B", "mag_B", "mag_err_B"]
+        @test bycol["mag_A"] ≈ [31.4 - 2.5] && isnan(only(bycol["mag_B"])) && units["flux_A"] == "nJy" && !haskey(units, "flux_B") && units["mag_B"] == "mag"
+        # blocks of consecutive cells by number: of 3, task 1 of 2 takes cell 1, task 2 cells 2 and 3; units without a
+        # number go by their position
+        us = [Unit("a", "/x/a", 1), Unit("b", "/x/b", 2), Unit("c", "/x/c", 3)]
+        @test [u.index for u in CrowdPhotCLI._task_units(us, 1, 2)] == [1] && [u.index for u in CrowdPhotCLI._task_units(us, 2, 2)] == [2, 3]
+        @test [u.name for u in CrowdPhotCLI._task_units([Unit("a", "/a"), Unit("b", "/b"), Unit("c", "/c")], 2, 2)] == ["b", "c"]
         # so does an image removed from the list since the plan
         write(joinpath(dir, "images.txt"), join(names[1:1] .* ".asdf", "\n") * "\n")
         @test_throws r"the plan is stale.*input image r02_wfi02_f146_cal: changed"s run_stage(joint, cfg())
         write(joinpath(dir, "images.txt"), join(names .* ".asdf", "\n") * "\n")
-        # images straddling a cell corner: each job reads both, and the next job keeps them rather than loading them again
+        # a named cell no image comes near: re-planned, the finished cell keeps its tiles' hashes and is kept, and the
+        # distant one gets a folder holding only its record
+        rd_, id_, jd_ = CrowdPhot.Roman.skycell_at(10.0, 60.0); distant = CrowdPhot.Roman.skycell_name(rd_, id_, jd_)
+        write(joinpath(dir, "named.toml"), replace(toml, "density = 0.0\n" => "density = 0.0\nskycells = [$(repr(cell)), $(repr(distant))]\n"))
+        code, text = capture(() -> run_stage(plan, load_config(joinpath(dir, "named.toml")); mode = :rerun))
+        @test code == 0 || (println(text); false)
+        code, text = capture(() -> run_stage(joint, load_config(joinpath(dir, "named.toml"))))
+        @test code == 0 && occursin("1 already finished", text) && occursin("uncovered, no image reaches it", text)
+        dd = joinpath(dir, "run", "photometry", "joint", "cells", distant)
+        @test readdir(dd) == ["record.toml"] && TOML.parsefile(joinpath(dd, "record.toml"))["status"] == "uncovered"
+        # images straddling a cell corner: each cell reads both, and the next cell keeps them rather than loading them
+        # again; each star is in exactly one cell's catalog
         cdir = mktempdir()
         r, i, j = CrowdPhot.Roman.skycell_at(268.5, -28.6)
         k = round(Int, 264 / 0.108); fr = CrowdPhot.Roman.skycell_frame(r, k); core = CrowdPhot.Roman.skycell_core(r, k, i, j)
@@ -1777,10 +1820,14 @@ end
         write(joinpath(cdir, "run.toml"), replace(toml, "products = [\"nu\", \"coadd_data\", \"coadd_nimg\"]\ncolumns = [\"flux_forced\"]\n" => ""))
         code, text = capture(() -> run_stage(plan, load_config(joinpath(cdir, "run.toml"))))
         @test code == 0 || (println(text); false)
-        njobs = length(TOML.parsefile(joinpath(cdir, "run", "plan", "run_jobs.toml"))["jobs"])
+        ncells = length(TOML.parsefile(joinpath(cdir, "run", "plan", "run_cells.toml"))["cells"])
         code, text = capture(() -> run_stage(joint, load_config(joinpath(cdir, "run.toml"))))
         @test code == 0 || (println(text); false)
-        @test njobs == 4 && occursin("0 images kept from the last job, 2 loaded", text) && count("2 images kept from the last job, 0 loaded", text) == 3
+        @test ncells == 4 && occursin("2 images: 0 kept from the last cell, 2 loaded", text) && count("2 images: 2 kept from the last cell, 0 loaded", text) == 3
+        cells = readdir(joinpath(cdir, "run", "photometry", "joint", "cells"); join = true)
+        cats = [first(read_catalog(joinpath(c, "catalog.parquet"))) for c in cells]
+        @test length(cells) == 4 && sum(c -> length(c.u), cats) == 18
+        @test all(((c, x),) -> all(q -> CrowdPhot.Roman.skycell_name(CrowdPhot.Roman.skycell_at(q...)...) == basename(c), zip(x.ra, x.dec)), zip(cells, cats))
         # a per-image product is plan's error, before any work
         write(joinpath(dir, "bad.toml"), replace(toml, "products = [\"nu\"," => "products = [\"residual\", \"nu\","))
         @test_throws "[photometry.joint].products: \"residual\" is a per-image product" run_stage(plan, load_config(joinpath(dir, "bad.toml")); mode = :rerun)
@@ -1789,7 +1836,7 @@ end
 
 # The examples' configurations are what users copy: they must stay valid as the stages are built (no data needed).
 @testset "examples' configurations" begin
-    for cfg in (joinpath(@__DIR__, "..", "..", "examples", "roman", "cli", "com1", "config.toml"),)
+    for cfg in (joinpath(@__DIR__, "..", "..", "examples", "roman", "cli", "m13", "config.toml"),)
         code, text = capture(() -> check(cfg))
         @test code == 0 || (println(text); false)
     end

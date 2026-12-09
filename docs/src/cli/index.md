@@ -4,8 +4,7 @@
     This section is the contract the command-line interface is being built to. The rules on this page, the
     commands `check` and `backends`, and the stages [`query`](@ref cli_query),
     [`photometry image`](@ref cli_photometry_image), [`register`](@ref cli_register), [`plan`](@ref cli_plan), and
-    [`photometry joint`](@ref cli_photometry_joint) are implemented, each with the limits its page lists (`photometry
-    joint` is being redesigned to join each cell's tiles itself). `report` is not built yet.
+    [`photometry joint`](@ref cli_photometry_joint) are implemented, each with the limits its page lists. `report` is not built yet.
     Items marked **Open** are not decided.
 
 CrowdPhot runs as a sequence of *stages*, each of which can be run from the command line. A stage reads its inputs

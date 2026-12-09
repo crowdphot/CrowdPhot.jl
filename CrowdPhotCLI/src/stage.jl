@@ -2,9 +2,9 @@
 # outputs in parallel stages, build each unit in its temporary folder, record it and move it into place.
 
 """
-A unit of a stage: its name (an image's, a cell's, a job's number, `\"run\"`), its output folder, and its index in
-the list its flag counts (the run's image list for `--image`), so that `--image k` is the k-th image of the list
-whether or not the stage left some images out.
+A unit of a stage: its name (an image's, a cell's, `\"run\"`), its output folder, and its index in the list its flag
+counts (the run's image list for `--image`, `run_cells.toml` for `--cell`), so that `--image k` is the k-th image of
+the list whether or not the stage left some images out.
 """
 struct Unit
     name::String
@@ -17,12 +17,10 @@ Unit(name::AbstractString, output::AbstractString) = Unit(name, output, 0)
 A stage, as its command runs it.
 
 - `name`: the command (`"photometry image"`); `table`: its configuration table (`"photometry.image"`), which is
-  also its folder in the run (`photometry/image/`); `unit`: the flag that picks one unit (`:image`, `:job`,
+  also its folder in the run (`photometry/image/`); `unit`: the flag that picks one unit (`:image`,
   `:cell`), or `:run` for a stage that is one unit.
 - `parallel`: its units claim their outputs, as several processes run them at once; `tasks`: `--task i/n` divides
-  its units between `n` processes (docs: "Invocation"); `grouped`: its units are grouped by their `index` (the tiles
-  of a job: `photometry joint`), so that its unit flag picks a whole group and `--task` divides the groups;
-  `groups(ctx)`: a grouped stage's number of groups, numbered from 1 (a group may have no units: a cell no image reaches).
+  its units between `n` processes (docs: "Invocation").
 - `fits`: it resolves a backend and has a precision, which is one of its options; `backend_is_option`: the backends
   listed are an option too, so that changing them makes a unit stale (`plan`, whose tiling they set).
 - `settings(cfg) -> (settings, options)`: what its units use, checked, and its options as recorded (a table of tables:
@@ -31,7 +29,9 @@ A stage, as its command runs it.
 - `units(ctx) -> Vector{Unit}`, in order; `unit_dir(ctx)`: the folder their outputs are in (where orphans are
   looked for; the stage's folder by default); `inputs(ctx, unit)`: the content hashes of what the unit reads, by
   name; `run(ctx, unit, dir)`: write the unit's outputs into `dir` and return what its record adds.  It is called
-  through `invokelatest`, so that it sees the GPU package resolving the backend loaded.
+  through `invokelatest`, so that it sees the GPU package resolving the backend loaded.  `after(ctx, unit)`: what to do
+  once the unit's output is in place (`photometry joint` removes its cell's working files); a failure there is a warning,
+  since the output is finished.
 """
 Base.@kwdef struct Stage
     name::String
@@ -39,8 +39,6 @@ Base.@kwdef struct Stage
     unit::Symbol = :run
     parallel::Bool = false
     tasks::Bool = false
-    grouped::Bool = false
-    groups::Function = ctx -> 0
     fits::Bool = false
     backend_is_option::Bool = false
     settings::Function
@@ -49,6 +47,7 @@ Base.@kwdef struct Stage
     unit_dir::Function = ctx -> stage_dir(ctx.run_dir, ctx.stage)
     inputs::Function = (ctx, u) -> Dict{String, Any}()
     run::Function
+    after::Function = (ctx, u) -> nothing
 end
 
 "The stages, by command."
@@ -93,25 +92,13 @@ function _select(units::Vector{Unit}, value::AbstractString, flag::Symbol)
     return units[k]
 end
 
-# The units of group `k` (their `index`), for a grouped stage's unit flag: a number only, from 1 to the stage's `n`
-# groups; a group with no units selects none.
-function _select_group(units::Vector{Unit}, value::AbstractString, flag::Symbol, n::Int)
-    (!isempty(value) && all(isdigit, value)) || cli_error("--$flag takes the $flag's number, not $(repr(value))")
-    k = parse(Int, value)
-    1 <= k <= n || cli_error("--$flag $value: no $flag $k in this run (they are numbered 1 to $n)")
-    sel = filter(u -> u.index == k, units)
-    isempty(sel) && @info "--$flag $value: it has no units (a cell no image reaches)"
-    return sel
-end
-
 # Task `i` of `n`: the units numbered in the i-th of n consecutive blocks of 1:N, (i - 1)N/n + 1 to iN/n (rounded down),
-# so that a task's units follow each other in the stage's order (a joint job's next cell shares most of its images).  A
-# unit's number is its `index` (an image's place in the list, a job's number), or its position without one.  By number, so
-# that a group without units (a job with no tiles) doesn't shift the others between tasks.  `N` is the number of groups
-# (a grouped stage's), by default the largest unit number.
-function _task_units(units::Vector{Unit}, i::Int, n::Int, N::Union{Nothing, Int} = nothing)
+# so that a task's units follow each other in the stage's order (a joint cell's next one shares most of its images).  A
+# unit's number is its `index` (an image's place in the list, a cell's in run_cells.toml), or its position without one.
+# By number, so that units the stage leaves out don't shift the others between tasks.
+function _task_units(units::Vector{Unit}, i::Int, n::Int)
     num = [u.index > 0 ? u.index : j for (j, u) in enumerate(units)]
-    N = something(N, maximum(num; init = 0))
+    N = maximum(num; init = 0)
     lo, hi = fld((i - 1) * N, n) + 1, fld(i * N, n)
     return units[lo .<= num .<= hi]
 end
@@ -187,10 +174,10 @@ function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :de
         flag, value = unit
         if flag === :task
             i, n = _task(value)
-            units = _task_units(units, i, n, stage.grouped ? stage.groups(ctx) : nothing)
+            units = _task_units(units, i, n)
             @info "$(stage.name): task $i of $n, $(length(units)) of its units"
         else
-            units = stage.grouped ? _select_group(units, value, flag, stage.groups(ctx)) : [_select(units, value, flag)]
+            units = [_select(units, value, flag)]
         end
     end
     # tell finished, stale and missing apart before any work
@@ -383,6 +370,12 @@ function run_unit(ctx::Context, u::Unit, setup::RecordingLogger; mode::Symbol = 
         installed = install!(tmp, u.output; current, on_stale)
         # a stage without claims cleared no earlier failure when it started: its finished output now has none
         installed && rm(failed_file(u.output); force = true)
+        installed && try
+            Base.invokelatest(stage.after, ctx, u)
+        catch err
+            err isa InterruptException && rethrow()
+            @warn "$(stage.name) $(u.name): finished, but what follows its output failed: $(sprint(showerror, err))"
+        end
         installed || @info "$(stage.name) $(u.name): finished meanwhile by another process; this run's output is discarded"
         return installed ? :finished : :skipped
     catch err

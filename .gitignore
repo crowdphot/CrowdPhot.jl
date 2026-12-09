@@ -11,5 +11,6 @@ Manifest.toml
 /examples/**/data
 /examples/**/run
 /examples/**/figures
+/examples/**/mosaic
 # Python bytecode, from running the examples' scripts
 __pycache__/
