@@ -4,8 +4,8 @@
     This section is the contract the command-line interface is being built to. The rules on this page, the
     commands `check` and `backends`, and the stages [`query`](@ref cli_query),
     [`photometry image`](@ref cli_photometry_image), [`register`](@ref cli_register), [`plan`](@ref cli_plan), and
-    [`photometry joint`](@ref cli_photometry_joint) are implemented, each with the limits its page lists. `merge` and
-    `report` are not built yet.
+    [`photometry joint`](@ref cli_photometry_joint) are implemented, each with the limits its page lists (`photometry
+    joint` is being redesigned to join each cell's tiles itself). `report` is not built yet.
     Items marked **Open** are not decided.
 
 CrowdPhot runs as a sequence of *stages*, each of which can be run from the command line. A stage reads its inputs
@@ -21,8 +21,7 @@ its function and gives the same results.
 | `crowdphot photometry image` | photometry of each image alone, with PSF refinement and, given a reference catalog, astrometry ([page](@ref cli_photometry_image)) | per image |
 | `crowdphot register` | registration across the images, from their single-image catalogs ([page](@ref cli_register)) | once for the run |
 | `crowdphot plan` | the tile plan of a joint fit ([page](@ref cli_plan)) | once for the run |
-| `crowdphot photometry joint` | the joint fit of all images, tile by tile ([page](@ref cli_photometry_joint)) | per job (one cell) |
-| `crowdphot merge` | each cell's catalog and products from its tiles | per cell |
+| `crowdphot photometry joint` | the joint fit of all images, cell by cell, with each cell's catalog and coadds ([page](@ref cli_photometry_joint)) | per cell |
 | `crowdphot report` | the status of every unit | |
 
 ```@setup cli_pipeline
@@ -38,11 +37,9 @@ stages = [
     (name = "register", mode = "once for the run", kind = :optional, note = ("optional: runs only with an", "astrometric reference"),
      out = ("register/", "astrometry/<image>.toml (maps) and images.parquet (flux scales)")),
     (name = "plan", mode = "once for the run", kind = :built,
-     out = ("plan/", "run_jobs.toml and one plan folder per region")),
-    (name = "photometry joint", mode = "per job: --job j or --task i/n", kind = :built,
-     out = ("photometry/joint/tiles/<hash>/", "one result per tile")),
-    (name = "merge", mode = "per cell: --cell c or --task i/n", kind = :planned,
-     out = ("merge/cells/<cell>/", "each cell's catalog and products")),
+     out = ("plan/", "run_cells.toml and one plan folder per region")),
+    (name = "photometry joint", mode = "per cell: --cell c or --task i/n", kind = :built,
+     out = ("photometry/joint/cells/<cell>/", "each cell's catalog and coadds")),
 ]
 
 W, bh, gh, ih, g0 = 800, 52, 54, 36, 34          # width, stage box height, gap height, input box height and gap
@@ -60,11 +57,11 @@ function arrow!(p, d; color = ink, linestyle = :solid)
     scatter!(ax, [p + d - 5u]; marker = :utriangle, markersize = 12, color, rotation = atan(u[2], u[1]) - pi / 2)
 end
 
-# the input: the image files, read by every stage but merge
+# the input: the image files, read by every stage
 ytop = H - 12
 poly!(ax, Rect2f(x0, ytop - ih, x1 - x0, ih); color = (ink, 0.06), strokecolor = ink, strokewidth = 1.2)
 text!(ax, cx, ytop - ih / 2; text = "the image files, listed in [images].list", align = (:center, :center), color = ink)
-text!(ax, x1 + 16, ytop - ih / 2; text = "read by every stage except merge", align = (:left, :center), color = ink, font = :italic, fontsize = 13)
+text!(ax, x1 + 16, ytop - ih / 2; text = "read by every stage", align = (:left, :center), color = ink, font = :italic, fontsize = 13)
 tops = [ytop - ih - g0 - (k - 1) * (gh + bh) for k in eachindex(stages)]   # each stage box's top
 boxmid, gapmid = tops .- bh / 2, tops .- bh .- gh / 2                   # mid-heights of each box and the gap below it
 for (k, s) in enumerate(stages)
@@ -82,7 +79,7 @@ for (k, s) in enumerate(stages)
     # the files this stage writes, beside the arrow below it
     text!(ax, cx + 14, gapmid[k]; text = rich(rich(s.out[1]; font = :bold), "\n", s.out[2]), align = (:left, :center), fontsize = 13, color = col)
 end
-arrow!(Point2f(cx, tops[end] - bh), Point2f(0, -gh + 10); color = c_plan, linestyle = :dash)
+arrow!(Point2f(cx, tops[end] - bh), Point2f(0, -gh + 10))
 
 # outputs read past the next stage: the Gaia catalog by register, and photometry image's files by plan
 for (from, to, xa) in ((1, 3, 70), (2, 4, 40))
@@ -98,7 +95,7 @@ scatter!(ax, Point2f[(cx, gapmid[1]), (cx, gapmid[2])]; color = ink, markersize 
 fig # hide
 ```
 
-*The stages of a run, in order, with how each one runs and the main files it writes under `run_dir`. Each arrow carries a stage's outputs to the stages that read them: `register` also reads the Gaia catalog from `query`, and `plan` also reads each image's PSF, catalog, and, when `register` has not run, astrometric correction from `photometry image`. The orange stages run only with an astrometric reference; without one, each image's file WCS is used as it is. The gray, dashed stages are planned and not built yet.*
+*The stages of a run, in order, with how each one runs and the main files it writes under `run_dir`. Each arrow carries a stage's outputs to the stages that read them: `register` also reads the Gaia catalog from `query`, and `plan` also reads each image's PSF, catalog, and, when `register` has not run, astrometric correction from `photometry image`. The orange stages run only with an astrometric reference; without one, each image's file WCS is used as it is.*
 
 `photometry image` stands alone: its outputs are finished per-image catalogs. The later stages build a joint
 catalog from them.
@@ -106,7 +103,7 @@ catalog from them.
 ## Invocation
 
 ```
-crowdphot <command> <config.toml> [--image k | --job j | --cell c | --task i/n] [--rerun-stale | --keep-stale]
+crowdphot <command> <config.toml> [--image k | --cell c | --task i/n] [--rerun-stale | --keep-stale]
 ```
 
 Without a unit, a command runs every unit of its stage and skips those already finished. With one, it runs only
@@ -118,13 +115,13 @@ images out. To run without any network access (on compute nodes, after downloadi
 environment variable `CROWDPHOT_OFFLINE=1` ([Working offline](@ref reference_data_offline)).
 
 `--task i/n` makes the process task `i` of `n` tasks that divide a stage between them, with `i` from 1 to `n`. Of the
-stage's `N` units (the images of `photometry image`, the jobs of `photometry joint`, the cells of `merge`), task `i`
-takes a block of consecutive ones, `(i - 1)N/n + 1` to `iN/n` (rounded down), in the order of the run's image list, of
-`run_jobs.toml`, or of the cells. A block keeps neighbors together: in `photometry joint`, a task's next job is a
-neighboring cell whose images are mostly loaded already. A task skips its finished
+stage's `N` units (the images of `photometry image`, the cells of `photometry joint`), task `i` takes a block of
+consecutive ones, `(i - 1)N/n + 1` to `iN/n` (rounded down), in the order of the run's image list or of
+`run_cells.toml`. A block keeps neighbors together: in `photometry joint`, a task's next cell is a
+neighbor whose images are mostly loaded already. A task skips its finished
 units and claims each one it works on (below), so it can be run again after a failure, and alongside other processes
 running the same stage. `--task` serves job arrays, whose `n` tasks then divide the stage without contending for the
-same units. `--image`, `--job`, `--cell` and `--task` are exclusive.
+same units. `--image`, `--cell` and `--task` are exclusive.
 
 Two commands are not stages:
 
@@ -328,20 +325,17 @@ without being told. An explicit path in the configuration overrides it.
   photometry/image/<image>/     one folder per image, named by the image's name
   register/
   plan/                         the plan folder
-  photometry/joint/tiles/<hash>/   one folder per tile, named by its identity hash
-  merge/cells/<cell>/           one folder per cell
+  photometry/joint/cells/<cell>/   one folder per cell, named by its skycell
+  photometry/joint/tiles/<hash>/   each tile's working files while its cell is fitted, named by its identity hash
   images/<image>.toml           each image file's content hash, size and modification time ([below](@ref cli_image_inputs))
   .cache/pocl/                  the CPU backend's compiled kernels (above), unless POCL_CACHE_DIR is set
 ```
 
 A stage's folder follows its configuration table: `[photometry.image]` writes into `photometry/image/`.
 
-Joint results are kept per tile, not per job: a job only groups tiles for scheduling, and may run several, so the
-tile is the unit a result belongs to. Naming a tile's folder by its identity hash means a tile that a re-plan leaves
-unchanged already has its result, and is skipped as finished.
-
-A cell's folder is named by its skycell, for every instrument (`merge/cells/270m27x71y50/`).
-`merge/cells/` leaves room for merges over larger areas beside it.
+The joint fit's results are kept per cell, its unit: a cell's folder is named by its skycell, for every
+instrument (`photometry/joint/cells/270m27x71y50/`). A cell's tiles are working files, named by their identity hashes,
+removed once the cell's outputs are in place ([Working files](@ref cli_photometry_joint_tiles)).
 
 ## Images
 
