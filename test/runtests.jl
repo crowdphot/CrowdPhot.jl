@@ -16,6 +16,7 @@ import CrowdPhot
 @safetestset "Gridded PSF model" include("psf/gridded_psf_tests.jl")
 @safetestset "STPSF grid files" include("psf/stpsf_tests.jl")
 @safetestset "Tabulated ePSFs" include("psf/tabulate_tests.jl")
+@safetestset "Grafted ePSFs" include("psf/graft_tests.jl")
 @safetestset "PSF autocorrelation" include("psf/autocorrelation_tests.jl")
 @safetestset "Loaders: names and times" include("observatories/common_tests.jl")
 @safetestset "Roman" include("observatories/roman_tests.jl")
