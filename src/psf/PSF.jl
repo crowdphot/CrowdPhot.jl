@@ -12,7 +12,7 @@ using StaticArrays: SA, SVector, MMatrix
 using Statistics: median, mean, quantile, std
 
 export AbstractPSFModel, AiryPSF, CircularGaussianPSF, GaussianPSF, CircularGaussianPRF, GaussianPRF, CircularMoffatPSF, MoffatPSF, ImagePSF, GriddedPSFModel
-export evaluate, evaluate_fg, centroid, integral, render, peak, amplitude, effective_area, effective_fwhm, core_fwhm, fit_star, fit_psf, broaden, scale_nodes, shift_nodes,
+export evaluate, evaluate_fg, centroid, integral, render, peak, amplitude, effective_area, effective_fwhm, core_fwhm, fit_star, fit_psf, broaden, graft_psf, scale_nodes, shift_nodes,
     interpolate_nodes
 export read_stpsf, write_stpsf, is_stpsf, read_stdpsf, is_stdpsf, tabulate_epsf
 export LMResult, MADScale, FixedScale, MScale, estimate_scale, TukeyLoss, weight, KnownWeightsCovarianceEstimator, ReweightedCovarianceEstimator
@@ -688,6 +688,7 @@ include("gridded_psf.jl")
 include("stpsf.jl")
 include("stdpsf.jl")
 include("tabulate.jl")
+include("graft.jl")
 include("autocorrelation.jl")
 include("psf_fitting.jl")
 include("pick.jl")
