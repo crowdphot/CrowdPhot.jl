@@ -37,7 +37,8 @@ stars' positions matter, as in `register`. With either choice the loader's error
 describes the optimal fit, so with `"uniform"` the errors of faint sources are somewhat optimistic.
 
 The image's starting PSF is chosen by the stage that fits it, `[photometry.image.psf]`
-([The starting PSF](@ref cli_starting_psf)); by default it is the image's CRDS ePSF. Its cutoff for the band prior is
+([The starting PSF](@ref cli_starting_psf)); by default it is the image's CRDS ePSF, with the file's extended PSF grafted
+on to 45 px (`extended`, `extent`). Its cutoff for the band prior is
 its filter's, from Roman's aperture, its pixel scale, and the filter's short-wavelength edge ([Roman tools](@ref roman)).
 
 **Total fluxes.** A PSF fit measures the light the PSF holds. Most library PSFs are *not* normalized such that a PSF fit

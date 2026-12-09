@@ -338,11 +338,11 @@ end
 
 The PSF file `path` in `format` (`psf_file_format`'s).  `border` is the reference-pixel border of an STPSF grid's
 detector pixels (4 for Roman); a Roman CRDS ePSF takes the choices `p` (`spectral_type`, `defocus`, `ipc`,
-`pixel_integration`), as the CRDS start does.
+`pixel_integration`, and `extended` and `extent`, its extended PSF grafted on), as the CRDS start does.
 """
 function read_psf_file(path::AbstractString, format::AbstractString, p; border::Integer)
     format == "stpsf" && return CrowdPhot.PSF.read_stpsf(path; border)
     format == "stdpsf" && return CrowdPhot.PSF.read_stdpsf(path)
     return CrowdPhot.Roman.crds_gridded_epsf(path; p.defocus, p.spectral_type, psf_subtype = p.ipc ? "psf" : "psf_noipc",
-                                             pixel_integration = Symbol(p.pixel_integration))
+                                             pixel_integration = Symbol(p.pixel_integration), p.extended, p.extent)
 end

@@ -868,9 +868,13 @@ function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 1
     # STPSF's detector pixels: the L2 file's plus 3 (0-based, with the 4-pixel reference border)
     # tagged as CRDS tags its ePSF files, which the format's detection reads
     tag = "asdf://stsci.edu/datamodels/roman/tags/reference_files/epsf-1.0.0"
+    # its extended PSF, the same Gaussian to 48 px (the default extent, 45, and the stencil's samples); the description
+    # states an STPSF version after the orientation fix, which decides the orientation of a profile too symmetric to tell
+    ext = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 20)
     ASDF.save(epsf, OrderedDict("roman" => ASDF.TaggedMapping(tag, OrderedDict("meta" => OrderedDict("pixel_x" => [4.0, nx + 3.0, 4.0, nx + 3.0], "pixel_y" => [4.0, 4.0, ny + 3.0, ny + 3.0],
-                                                                             "oversample" => 2, "spectral_type" => ["A0V", "G2V"], "defocus" => [0]),
-                                                       "psf" => nd(cube, "float32")))))
+                                                                             "oversample" => 2, "spectral_type" => ["A0V", "G2V"], "defocus" => [0],
+                                                                             "description" => "Synthetic PSFs made using stpsf version 2.3.1."),
+                                                       "psf" => nd(cube, "float32"), "extended_psf" => nd(Float32.(permutedims(ext.data)), "float32")))))
     return stars, epsf
 end
 
@@ -1352,6 +1356,18 @@ end
         @test found(first(read_catalog(joinpath(out("run_boot"), "catalog.parquet"))))
         rboot = TOML.parsefile(joinpath(out("run_boot"), "record.toml"))
         @test rboot["bootstrap"]["stars"]["chosen"] >= 2 && rboot["bootstrap"]["oversampling"] == 2 && rboot["bootstrap"]["refine_steps"] >= 1
+        # the CRDS ePSF's extended PSF as the bootstrap's wings (extended, the default): its ePSF reaches extent
+        @test rboot["bootstrap"]["extent"] == 45 && rboot["options"]["photometry.image.psf"]["extended"] == true
+        # extended = false: no wings, the ePSF stops at the bootstrap's half-width; extent recorded as given
+        code, text = capture(() -> run_stage(stage, conf("boot_nowings.toml", model * "extended = false\nextent = 30\n" *
+                                                         "[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nsteps = 2\n"; run = "run_boot_nowings")))
+        @test code == 0 || (println(text); false)
+        r0 = TOML.parsefile(joinpath(out("run_boot_nowings"), "record.toml"))
+        @test !haskey(r0["bootstrap"], "extent") && r0["options"]["photometry.image.psf"]["extended"] == false && r0["options"]["photometry.image.psf"]["extent"] == 30
+        # the wings' oversampling must be the bootstrap's (the CRDS file's is 2)
+        code, text = capture(() -> run_stage(stage, conf("boot_os4.toml", model * "[photometry.image.psf.bootstrap]\noversampling = 4\nsize = 3\nsteps = 2\n";
+                                                         run = "run_boot_os4")))
+        @test code != 0 && occursin("set [photometry.image.psf.bootstrap].oversampling = 2, or extended = false", text)
         # the bootstrap's constant ePSF, refined in the fit, written at the image's center
         @test CrowdPhot.PSF.read_stpsf(joinpath(out("run_boot"), "psf.fits"); border = 4).grid_y == [32.5]
         @test rboot["options"]["photometry.image.psf"]["bootstrap"] == Dict("oversampling" => 2, "size" => 3, "steps" => 2, "snr_max" => 1.0e6, "prior_width" => 0.2,
@@ -1368,6 +1384,7 @@ end
                              ("[photometry.image.psf.bootstrap]\noversampling = 2\nsize = 3\nmodel_rad_nsigma = inf\n", "model_rad_nsigma must be a finite positive number"),
                              ("[photometry.image.psf]\nbroaden = {F062 = 0.2}\n", "[photometry.image.psf].broaden: no image of the run is in band F062"),
                              ("[photometry.image.psf]\nband_limit = -1\n", "band_limit must be a cutoff in cycles per native pixel"),
+                             ("[photometry.image.psf]\nextent = -1\n", "[photometry.image.psf].extent must be a positive number of native px"),
                              ("[photometry.image.psf]\nband_limit = \"none\"\n[photometry.image.psf.refine]\nband_prior = true\n", "band_limit = \"none\" turns it off"),
                              ("[photometry.image.psf]\nband_limit = {F158 = 1.0}\n[photometry.image.psf.refine]\nband_prior = true\n", "band_limit gives no cutoff for its band F146"))
             @test_throws msg run_stage(stage, conf("bad.toml", extra; run = "run_bad"))
