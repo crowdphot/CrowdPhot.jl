@@ -119,6 +119,11 @@ function plan_settings(cfg::Config)
 end
 
 # The plan's path for image `im`'s PSF, from `[plan].psf` and the image's metadata `md`.
+# A CRDS ePSF file's choice of its PSFs from [photometry.image.psf] (`psf_start_settings`'s): which slice, and whether
+# its extended PSF is grafted on and how far, as the plan records it and `photometry joint` reads the file again
+psf_choice(p) = Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
+                                  "pixel_integration" => string(p.pixel_integration), "extended" => p.extended, "extent" => p.extent)
+
 function plan_psf_path(ctx, im, md)
     p = replace(ctx.settings.psf, "{name}" => im.name)
     detector = get(md, :detector, nothing)
@@ -180,9 +185,7 @@ function plan_resolve!(ctx)
                                 "psf_format" => get!(() -> psf_file_format(psf), fhash, "format " * psf), "map_source" => source)
         # a CRDS ePSF file holds several PSFs: the choice of [photometry.image.psf] is part of what the fit reads
         if cal["psf_format"] == "roman"
-            p = first(psf_start_settings(ctx.cfg))
-            cal["psf_choice"] = Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
-                                                  "pixel_integration" => string(p.pixel_integration))
+            cal["psf_choice"] = psf_choice(first(psf_start_settings(ctx.cfg)))
             inputs["psf choice $(im.name)"] = toml_hash(cal["psf_choice"])
         end
         if mfile !== nothing

@@ -44,8 +44,7 @@ function plan_input_changes(ctx, rec, plans)
     hashes = Dict{String, String}()
     fh(f) = isfile(f) ? get!(() -> file_hash(f), hashes, f) : "(missing)"
     # a CRDS ePSF's choice of its PSFs, as [photometry.image.psf] gives it now
-    q = first(psf_start_settings(ctx.cfg))
-    choice = toml_hash(Dict{String, Any}("spectral_type" => q.spectral_type, "defocus" => q.defocus, "ipc" => q.ipc, "pixel_integration" => string(q.pixel_integration)))
+    choice = toml_hash(psf_choice(first(psf_start_settings(ctx.cfg))))
     now = Dict{String, Any}()
     for k in keys(old)
         if startswith(k, "image ")
@@ -164,7 +163,8 @@ function joint_image(ctx, entry, cal)
     end
     psf_path = joinpath(rd, cal["psf"])
     format = cal["psf_format"]
-    choice = format == "roman" ? (c = cal["psf_choice"]; (; spectral_type = c["spectral_type"], defocus = c["defocus"], ipc = c["ipc"], pixel_integration = c["pixel_integration"])) : nothing
+    choice = format == "roman" ? (c = cal["psf_choice"]; (; spectral_type = c["spectral_type"], defocus = c["defocus"], ipc = c["ipc"],
+                                                          pixel_integration = c["pixel_integration"], extended = c["extended"], extent = c["extent"])) : nothing
     psf = read_psf_file(psf_path, format, choice; border = loader == "roman" ? CrowdPhot.Roman.REFERENCE_BORDER : 0)
     offset = get(img, :detector_offset, (0, 0))
     psf = shift_nodes(psf, .-offset)                   # a PSF file's nodes are on the full frame, a subarray's pixels fewer by its offset
