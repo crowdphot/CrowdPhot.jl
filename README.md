@@ -16,22 +16,20 @@ CrowdPhot measures the brightnesses and positions of stars in crowded fields by 
 
 ## Why use CrowdPhot?
 
-- **Every exposure at once.** The joint fit detects sources in all the exposures of a field together, and fits each
+- CrowdPhot fits every image at once. The joint fit detects sources in all the exposures of a field together, and fits each
   star's position and its flux in every band to every exposure that covers it, each through that exposure's own PSF
   and astrometric map. Simultaneous fitting of dithered images is the primary way to suppress the pixel-phase bias
   characteristic of the undersampled PSFs of many space telescopes.
-- **The PSFs space telescopes use.** CrowdPhot reads spatially varying effective PSFs in the formats their authors
-  publish: STPSF's gridded PSFs, J. Anderson's STDPSF libraries, and Roman's CRDS ePSF reference files. It interpolates
-  between the grid's nodes at each star's position, on the CPU or a GPU. Precise photometry and astrometry from space
-  need PSFs like these.
-- **PSFs that match the data.** It can refine each image's PSF from its own stars during the fit, or build PSF models
+- CrowdPhot reads the spatially varying effective PSFs needed for precision photometry and astrometry with space telescopes,
+  such as STPSF's gridded PSFs, Jay Anderson's STDPSF libraries, and Roman's CRDS ePSF reference files.
+- CrowdPhot can refine each image's PSF from its own stars during the fit, or build PSF models
   from scratch when no good PSF exists. It calibrates the PSFs to the observatory's encircled-energy curves, so the fluxes it
   measures are total fluxes, in nanojanskys.
-- **Astrometry tied to Gaia.** Before the joint fit, a registration step aligns all the overlapping images on Gaia DR3
-  by fitting a distortion correction for each image. When the images span several epochs, it also fits the motions of
+- CrowdPhot produces calibrated astrometry tied to Gaia. Before the joint fit, a registration step aligns all the overlapping images on Gaia DR3
+  by fitting a polynomial correction for each image. When the images span several epochs, it also fits the motions of
   the stars it aligns them with, so that stars that moved between epochs don't bend the corrections. The joint fit then
   measures every star through these corrected maps.
-- **From a laptop to a cluster.** The same code runs on NVIDIA, AMD, and Apple GPUs. Its results are identical for any
+- CrowdPhot scales from laptops to clusters. The same code runs on NVIDIA, AMD, and Apple GPUs. Its results are identical for any
   number of threads. Between the CPU and a GPU only the floating-point rounding differs, though over several passes
   that can change which of the faintest peaks are detected. The `crowdphot` command line splits a
   reduction into stages that can be spread over a SLURM cluster's nodes and restarted after a failure.
