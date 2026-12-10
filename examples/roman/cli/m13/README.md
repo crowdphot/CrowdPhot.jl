@@ -10,6 +10,7 @@ joint`.
 | `images.txt` | the 18 images, as MAST names them |
 | `download.py` | downloads them from MAST into `data/` |
 | `config.toml` | the run's configuration: every stage reads it |
+| `00_gaia_regions.py` | a DS9 region file of the Gaia DR3 stars, moved to the images' epoch, to overplot on the images and coadds |
 | `01_photometry_image_residuals.py` | figures of each image's fit: the image, the model, and the residual |
 | `02_register.py` | figures of the registration: per-image statistics, relative astrometry, and the fit against Gaia |
 | `03_joint_catalog.py` | figures of the joint catalog: color-magnitude (Hess) diagrams and the shape statistics |
@@ -59,12 +60,12 @@ each cell, so every star has one position and one flux per band from every expos
 loaded once and kept from one cell to the next, since every cell here reads all 18.
 
 A run of this size needs neither `--cell` nor `--task`: without them, the 6 cells are fitted in order. On an Apple M5
-Max the stage took about 4 minutes, at a peak of 14 GB of memory, and wrote 6.7 GB, nearly all of it coadds. On a
-cluster, `--task` divides the cells of a larger program between the tasks of a job array (CrowdPhot's documentation,
-"photometry joint").
+Max the stage takes about 3 minutes, at a peak of about 15 GB of memory, and writes about 7 GB, nearly all of it
+coadds. On a cluster, `--task` divides the cells of a larger program between the tasks of a job array (CrowdPhot's
+documentation, "photometry joint").
 
 Each cell's folder (named by its skycell) holds its catalog and its coadds. The catalog has each star once, in the cell
-whose core holds it: 712,078 stars over the 6 cells. Each `coadd_<band>.fits` holds three images over the cell's core,
+whose core holds it: over half a million stars over the 6 cells. Each `coadd_<band>.fits` holds three images over the cell's core,
 the data, the fitted model, and the residual, each in the frame's WCS (any FITS viewer opens them). The cells' catalogs
 read as one table (CrowdPhot's documentation, "photometry joint", "Beyond one cell"), and `04_joint_mosaic.py` joins
 their coadds.
@@ -75,6 +76,7 @@ The numbered Python scripts make figures from a stage's outputs, into `figures/`
 run each:
 
 ```
+python 00_gaia_regions.py                            # after query: figures/gaia_dr3.reg
 python 01_photometry_image_residuals.py              # after photometry image: the first image's fit
 python 01_photometry_image_residuals.py --image 5    # the fifth image of images.txt (or an image by its name)
 python 01_photometry_image_residuals.py --all        # every image fitted so far
@@ -109,11 +111,51 @@ from the Python package `reproject`. The cells' coadds cover their cores only, s
 `reproject_exact` joins them without a seam. Each band and quantity takes about 4 minutes on one core, and the 12 mosaics
 here (4 bands of data, model, and residual) take about 7 GB; `--bands` and `--quantities` choose fewer.
 
+A cell's coadds can also be viewed directly, for example in [SAOImage DS9](https://sites.google.com/cfa.harvard.edu/saoimageds9).
+From this folder, this shows the F146 coadds of the cell the images cover best (the cluster's center) side by side, the
+data, the model, and the residual, locked on the sky:
+
+```
+ds9 -multiframe run/photometry/joint/cells/249p38x37y29/coadd_F146.fits \
+  -tile yes -tile mode column -lock frame wcs -lock scale yes -lock scalelimits yes \
+  -frame first -scale asinh -scale mode 97 \
+  -lock scale no -lock scalelimits no -frame last -scale linear -scale mode zscale \
+  -cmap gray -nan magenta -zoom to fit
+```
+
+The data and the model share one stretch, the range of the data's central 97%, so the two compare directly; the
+residual, centered on 0, has its own linear scale. Pixels no image covers are magenta. Adding
+`-regions load all figures/gaia_dr3.reg` (from `00_gaia_regions.py`) circles the Gaia DR3 stars in every frame, moved
+by their proper motions to the images' epoch: green where Gaia's astrometric fit is good (RUWE < 1.4), red where it is
+not. They should sit on stars in both the data and the model; the script also reports their offsets from the joint
+catalog's sources (a fraction of a mas in the median here).
+
+DS9 8.8's multicolor frames show all four bands at once. This shows the same cell's data (left) and model (right) in
+color, each band a layer scaled to its own central 97%:
+
+```
+c=run/photometry/joint/cells/249p38x37y29
+layers() {   # the four bands of one extension (0 for the data, or model) as color layers, bluest first
+  echo -layer color '#0000ff' "$c/coadd_F087.fits[$1]" -scale asinh -scale mode 97 \
+       -layer create -layer blend screen -layer color '#008080' "$c/coadd_F146.fits[$1]" -scale asinh -scale mode 97 \
+       -layer create -layer blend screen -layer color '#808000' "$c/coadd_F158.fits[$1]" -scale asinh -scale mode 97 \
+       -layer create -layer blend screen -layer color '#ff8000' "$c/coadd_F213.fits[$1]" -scale asinh -scale mode 97
+}
+ds9 -multicolor system wcs $(layers 0) -frame new -multicolor system wcs $(layers model) \
+    -frame delete 1 -frame delete 3 -tile yes -tile mode column -lock frame wcs -nan black -zoom to fit
+```
+
+The four colors add to white, so a star as bright in every band looks white: the main sequence is white, the giants
+orange. Each layer's range comes from its own frame, so the model's colors are close to the data's but not on exactly
+the same scale.
+
 ## The configuration
 
 - `[images]`: the image list, the folder `download.py` writes to, and the Roman loader.
 - `[images.roman]`: the CRDS context current on a given date, which chooses each image's starting ePSF. The files' own
-  contexts are those of their processing, whose ePSFs are older. `ramp_weights = "uniform"` takes the uniformly weighted ramp fit
+  contexts are those of their processing, whose ePSFs are older. By default the CRDS extended PSF's wings are grafted
+  onto it out to 45 pixels (`[photometry.image.psf].extended` and `extent`), so bright stars are subtracted out to
+  their far wings. `ramp_weights = "uniform"` takes the uniformly weighted ramp fit
   (`data + dumo`) instead of the files' `data`. romancal's default fit flags false jumps in the cores of most bright
   stars and leaves those parts of the ramp out. Because the pointing moves during an exposure, that shifts the bright
   stars' positions differently in each image. This effect is small (~0.01 px) but noticeable at the level of precision
