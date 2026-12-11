@@ -1467,6 +1467,17 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     end
     # 8. the diagnostics and the maps
     out = diagnostics(R, sets, fit, Θ, kfin, Σex, exfit, ro, o, W, Wg, epoch_id)
+    for (b, ph) in sort!(collect(out.phase); by = first)
+        ph.terms > 0 && max(ph.rms_y, ph.rms_x) > PHASE_CHECK_MPX &&
+            warn!("band $b: its positions are still biased with sub-pixel phase, rms $(round(ph.rms_y; digits = 1)) x $(round(ph.rms_x; digits = 1)) mpx (y x), " *
+                  "p = $(round(ph.p; sigdigits = 2)) (images.parquet's phase_rms_y, phase_rms_x per image; docs: \"The pixel-phase check\")")
+    end
+    im = out.images
+    biased = [e for e in 1:ne if im.phase_p[e] < o.phase_p && max(im.phase_rms_y[e], im.phase_rms_x[e]) > PHASE_CHECK_MPX]
+    isempty(biased) || warn!("$(length(biased)) image$(length(biased) == 1 ? "'s" : "s'") positions are still biased with sub-pixel phase by more than " *
+                             "$PHASE_CHECK_MPX mpx rms: " * join(("$(R.names[e]) ($(round(im.phase_rms_y[e]; digits = 1)) x $(round(im.phase_rms_x[e]; digits = 1)) mpx)"
+                                                                 for e in biased[1:min(end, 10)]), ", ") * (length(biased) > 10 ? ", ..." : "") *
+                             " (docs: \"The pixel-phase check\")")
     final = map(1:ne) do e
         k = kfin[e]; Σe = excluded[e] ? Σex[e] : out.Σblock[e]
         combined_map(maps[e], mfs[e], R.origin[e], k, Θ[1:nterms(k), e], Θ[nt .+ (1:nterms(k)), e], Σe, nt)
@@ -1481,7 +1492,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
               coarse = [isnan(c[1]) ? nothing : (c[1], c[2]) for c in coarse],
               epochs = [(; epoch = k, first = minimum(epochs[epoch_id .== k]), last = maximum(epochs[epoch_id .== k]), images = count(==(k), epoch_id)) for k in 1:maximum(epoch_id)],
               solves = (; base = base.solves, final = fit.solves), relinearizations = R.relinearizations, linearization_error = fit.lin_error,
-              n_stars = length(R.members), n_reference = length(G), n_reference_matched = count(>(0), R.ref), check_notes = out.notes, warnings)
+              n_stars = length(R.members), n_reference = length(G), n_reference_matched = count(>(0), R.ref), check_notes = out.notes, phase = out.phase, warnings)
     return (; maps = final, report)
 end
 
@@ -1704,13 +1715,40 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
         bright = v[R.snr[ii] .>= 200]; n_bright[e] = length(bright); dmag_rms_bright[e] = 1000 * _mad(bright)
     end
     floor_ = [R.excluded[e] ? mpx * exfit[e].floor : mpx * fit.floors[e] for e in 1:ne]
+    # the pixel-phase check (docs: register's "The pixel-phase check"): a bias with sub-pixel phase left in the detections'
+    # offsets from their stars' other detections, independent of the reference. Each residual weighted by its detection's
+    # covariance with its band's median floor, not its image's (a bias inflates its own image's floor, which would hide
+    # it), and the covariance of the other detections' mean it is taken from (V_int, frame px², to image px). Per image,
+    # its first harmonic (rms over phase and the test's p); per band (its images in the solve), the harmonics chosen by
+    # the per-image correction's nested tests
+    usable(i) = used[i] && all(isfinite, dint[i]) && all(isfinite, st.V_int[i])
+    bfloor = Dict(b => median(floor_[[e for e in 1:ne if R.bands[e] == b]]) for b in unique(R.bands))
+    pcov(i) = (Ji = inv(R.J[i]); R.C[i] + (bfloor[R.bands[R.img[i]]] / mpx)^2 * I2 + Ji * st.V_int[i] * Ji')
+    phase_args(ii) = ([R.p[i][1] for i in ii], [R.p[i][2] for i in ii], dint[ii], [pcov(i) for i in ii])
+    phase_img = fill((NaN, NaN), ne); phase_img_p = fill(NaN, ne)
+    for e in 1:ne
+        ii = filter(usable, byimg[e])
+        length(ii) >= 4 * FEW_STARS || continue
+        f = fit_phase_bias(phase_args(ii)...)
+        f === nothing && continue
+        phase_img[e] = mpx .* phase_rms(f.bias); phase_img_p[e] = f.p
+    end
+    phase = Dict{String, Any}()
+    for b in sort!(unique(R.bands))
+        ii = [i for e in 1:ne if R.bands[e] == b && !R.excluded[e] for i in byimg[e] if usable(i)]
+        sel = select_phase_bias(phase_args(ii)...; max_terms = max(o.phase_terms, 1), p = o.phase_p, min_per_coefficient = FEW_STARS)
+        sel.fit === nothing && continue
+        f = sel.fit; ry, rx = phase_rms(f.bias)
+        phase[b] = (; terms = sel.terms, cy = f.bias.cy, cx = f.bias.cx, rms_y = mpx * ry, rms_x = mpx * rx, chi2 = f.chi2, dof = f.dof, p = f.p,
+                    steps = sel.steps, n = length(ii), floor = bfloor[b])
+    end
     images = (; image = copy(R.names), band = copy(R.bands), n_det, n_ref, floor = floor_,
               rms_int_x = last.(rms_int), rms_int_y = first.(rms_int), rms_ref_x = last.(rms_ref), rms_ref_y = first.(rms_ref),
               inc_x = last.(inc), inc_y = first.(inc), inc_err_x = last.(inc_err), inc_err_y = first.(inc_err),
               inc_rms_x = last.(inc_rms), inc_rms_y = first.(inc_rms), err_rel_x = last.(err_rel), err_rel_y = first.(err_rel),
               err_common_x = last.(err_common), err_common_y = first.(err_common), band_x = last.(band), band_y = first.(band),
               excluded = copy(R.excluded), epoch = copy(epoch_id), epoch_x = last.(epoch), epoch_y = first.(epoch),
-              dmag, dmag_err, dmag_bf, dmag_rms, dmag_rms_bright, n_bright)
+              dmag, dmag_err, dmag_bf, dmag_rms, dmag_rms_bright, n_bright, phase_rms_y = first.(phase_img), phase_rms_x = last.(phase_img), phase_p = phase_img_p)
     det = findall(i -> R.star[i] > 0, 1:n)
     matches = (; image = R.names[R.img[det]], band = R.bands[R.img[det]], star = R.star[det],
                ref_id = [R.ref[R.star[i]] > 0 ? R.source_id[R.ref[R.star[i]]] : Int64(0) for i in det],
@@ -1721,7 +1759,7 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
                # with the image's fitted floor: the per-detection error the solve uses (the catalog's lacks it)
                sigma_total = [sqrt((R.C[i][1, 1] + R.C[i][2, 2]) / 2 + (floor_[R.img[i]] / mpx)^2) for i in det])
     tabs = star_tables(R, sets, fit, st, epoch_id, W, Wg, u)
-    return (; images, matches, tabs.stars, tabs.populations, tabs.memberships, Σblock, notes)
+    return (; images, matches, tabs.stars, tabs.populations, tabs.memberships, Σblock, notes, phase)
 end
 
 # A 2 x 2 block of a star's D x D matrix: the position's (a = 1) or the motion's (a = 3).

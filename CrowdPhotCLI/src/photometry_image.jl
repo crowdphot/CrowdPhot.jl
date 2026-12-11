@@ -466,21 +466,35 @@ function astrometry_record(rep)
                             if v isa Union{Number, Symbol, AbstractString, Tuple})
     haskey(rep, :cv) && (out["cv"] = Dict{String, Any}(string(k) => [getfield(r, k) for r in rep.cv] for k in keys(first(rep.cv))))
     haskey(rep, :map_error) && (out["map_error"] = Dict{String, Any}("y" => rep.map_error.y, "x" => rep.map_error.x))
+    if haskey(rep, :phase)
+        ph = rep.phase
+        out["phase"] = Dict{String, Any}(string(k) => (k === :steps ? [Dict{String, Any}(string(a) => b for (a, b) in pairs(t)) for t in v] : v)
+                                         for (k, v) in pairs(ph) if !(k === :reason && v == ""))
+    end
     delete!(out, "image")
     return out
 end
 
 
 # The catalog's columns (docs: "catalog.parquet"): positions in the file's pixels (`origin`) and on the sky through
-# `to_sky`, fluxes (`flux`, `flux_err`: the fit's, or corrected, each divided by its factor in `fcorr`) and magnitudes, and
-# the fitter's statistics but those one image cannot have (the flux-normalized `qfit` ones multiplied by `fcorr`).
+# `to_sky`, less the pixel-phase correction `phase` (a PhaseBias, or nothing), fluxes (`flux`, `flux_err`: the fit's, or
+# corrected, each divided by its factor in `fcorr`) and magnitudes, and the fitter's statistics but those one image
+# cannot have (the flux-normalized `qfit` ones multiplied by `fcorr`).
 function image_catalog(cat, m, to_sky, band, origin, zeropoint; flux = getproperty(cat, Symbol(:flux_, band)), flux_err = getproperty(cat, Symbol(:flux_err_, band)),
-                       fcorr = nothing)
+                       fcorr = nothing, phase = nothing)
     p = image_positions(cat, m; origin)
+    # the pixel-phase correction moves each source by its phase's bias, a fixed offset per source: its errors are the
+    # fit's, carried through the map without it (the bias's slope along the pixel is no part of the measurement)
+    if phase !== nothing
+        b = [CrowdPhot.Astrometry.phase_bias(phase, y, x) for (y, x) in zip(p.y, p.x)]
+        p = merge(p, (; y = p.y .- first.(b), x = p.x .- last.(b)))
+    end
+    shifted(y, x) = phase === nothing ? (y, x) : ((by, bx) = CrowdPhot.Astrometry.phase_bias(phase, y, x); (y - by, x - bx))
     # the sky through `to_sky` at each source's pixel, and the frame covariance carried through the whole map from the
     # fit's frame to the sky
     sky_uv(u, v) = ((y, x) = m(u, v); to_sky(y, x))
-    sky = [(sky_uv(u, v)..., sky_errors(sky_uv, u, v, σu, σv, c)...) for (u, v, σu, σv, c) in zip(cat.u, cat.v, cat.u_err, cat.v_err, cat.uv_cov)]
+    sky_at(u, v) = ((y, x) = m(u, v); to_sky(shifted(y, x)...))
+    sky = [(sky_at(u, v)..., sky_errors(sky_uv, u, v, σu, σv, c)...) for (u, v, σu, σv, c) in zip(cat.u, cat.v, cat.u_err, cat.v_err, cat.uv_cov)]
     cols = Pair{String, AbstractVector}["source_id" => collect(cat.source_id)]
     append!(cols, ["x" => p.x, "y" => p.y, "x_err" => p.x_err, "y_err" => p.y_err, "xy_cov" => p.xy_cov])
     append!(cols, ["ra", "dec", "ra_err", "dec_err", "radec_cov"] .=> [getindex.(sky, i) for i in 1:5])
@@ -643,7 +657,8 @@ function image_stage_run(ctx, u, dir)
     flux, flux_err = getproperty(R.catalog, Symbol(:flux_, b)) ./ fcorr, getproperty(R.catalog, Symbol(:flux_err_, b)) ./ fcorr
     # the astrometric correction, from the catalog's stars in the image's pixels; the catalog's sky positions take it
     a = s.astrometry
-    to_sky, sky_map, arec = img.to_sky, "wcs", nothing
+    to_sky, sky_map, arec, phase = img.to_sky, "wcs", nothing, nothing
+    phase_note = "no astrometric reference"
     if a !== nothing
         t_astrometry = @elapsed begin
             stars = merge(image_positions(R.catalog, only(R.maps); origin),
@@ -658,15 +673,20 @@ function image_stage_run(ctx, u, dir)
             rp = A.report; mpx(v) = round(1000v; digits = 1)
             @info "  astrometry in $(round(t_astrometry; digits = 1)) s: $(rp.n_matched) matches, $(rp.n_used) used, order $(rp.order) ($(rp.order_choice)), " *
                   "rms $(mpx(rp.rms_y)) x $(mpx(rp.rms_x)) mpx, the map's error $(mpx(rp.map_error.y)) x $(mpx(rp.map_error.x)) mpx (y x)"
+            ph = rp.phase; phase = A.phase
+            phase_note = ph.applied ? "applied, $(ph.terms) harmonic$(ph.terms == 1 ? "" : "s"), rms $(mpx(ph.rms_y)) x $(mpx(ph.rms_x)) mpx (y x)" : ph.reason
+            @info "  pixel-phase correction: " * (ph.applied ? "$phase_note, p = $(round(ph.p; sigdigits = 2))" : phase_note)
+        else
+            phase_note = "no astrometric correction"
         end
     end
     t_write = time()
-    write_catalog(joinpath(dir, "catalog.parquet"), image_catalog(R.catalog, only(R.maps), to_sky, img.band, origin, img.zeropoint; flux, flux_err, fcorr);
+    write_catalog(joinpath(dir, "catalog.parquet"), image_catalog(R.catalog, only(R.maps), to_sky, img.band, origin, img.zeropoint; flux, flux_err, fcorr, phase);
                   units = Dict("x" => "pix", "y" => "pix", "x_err" => "pix", "y_err" => "pix", "xy_cov" => "pix2", "ra" => "deg", "dec" => "deg",
                                "ra_err" => "deg", "dec_err" => "deg", "radec_cov" => "deg2", "flux_$(img.band)" => img.flux_unit,
                                "flux_err_$(img.band)" => img.flux_unit, "mag_$(img.band)" => "mag", "mag_err_$(img.band)" => "mag"),
                   meta = Dict("band" => img.band, "flux_unit" => img.flux_unit, "mag_system" => img.mag_system, "zeropoint" => string(img.zeropoint),
-                              "pixel_origin" => string(origin), "epoch" => string(img.epoch), "sky_map" => sky_map, "image" => im.name,
+                              "pixel_origin" => string(origin), "epoch" => string(img.epoch), "phase_correction" => phase_note, "sky_map" => sky_map, "image" => im.name,
                               "format_version" => string(IMAGE_CATALOG_VERSION),
                               # a Vega zeropoint's source: the observatory's own AB-Vega offset (none of CrowdPhot's)
                               (haskey(refs, "abvegaoffset") ? ("zeropoint_source" => "the AB-Vega offset of $(basename(refs["abvegaoffset"])), CRDS context $context",) : ())...,
@@ -696,7 +716,13 @@ function image_stage_run(ctx, u, dir)
     card(k) = string(something(get(img.meta, k, nothing), ""))
     # psf.fits in the normalization the fit started from: the calibration undone, node by node, so that any later fit
     # calibrates it as it would its own start; and on the full frame's pixels, as PSF files are
-    written = shift_nodes(pc === nothing ? final : CrowdPhot.PSF.scale_nodes(final, inv.(pc.node_scale)), offset)
+    # with the pixel-phase correction, shifted phase by phase so that a star it fits lands where the catalog puts it: by
+    # the harmonics the PSF's sampling holds (below half its oversampling), which the record notes
+    os = final isa CrowdPhot.PSF.ImagePSF ? final.oversampling : first(final.psfs).oversampling
+    pphase = phase === nothing ? nothing : CrowdPhot.Astrometry.phase_harmonics(phase, CrowdPhot.Astrometry.psf_harmonics(os))
+    phase === nothing || (arec["phase"]["psf_terms"] = pphase === nothing ? 0 : length(pphase.cy) ÷ 2)
+    phased = pphase === nothing ? final : CrowdPhot.PSF.shift_phases(final, pphase)
+    written = shift_nodes(pc === nothing ? phased : CrowdPhot.PSF.scale_nodes(phased, inv.(pc.node_scale)), offset)
     kw = (; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0, window = refined ? something(o.psf_refine.window, o.fit.fit_rad) : 0,
           instrument = roman ? "WFI" : card("INSTRUME"), detector = something(detector, roman ? "" : card("DETECTOR")), filter = img.band)
     # a PSF the same everywhere (a model's, or a bootstrap's without nodes) is a grid of one node at the image's center

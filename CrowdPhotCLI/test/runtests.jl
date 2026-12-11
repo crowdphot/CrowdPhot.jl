@@ -1443,6 +1443,11 @@ end
         @test all(isapprox(collect(corrected(cat.y[k] + 1, cat.x[k] + 1)), [cat.ra[k], cat.dec[k]]; atol = 1e-10) for k in eachindex(cat.x))
         rec = TOML.parsefile(joinpath(out, "record.toml"))
         @test rec["astrometry"]["n_matched"] == length(stars) && haskey(rec["options"], "astrometry") && haskey(rec["inputs"], "reference gaia_dr3")
+        # nine stars, too few for the pixel-phase test (the error model is held): no correction, and the record and the
+        # catalog say why
+        ph = rec["astrometry"]["phase"]
+        @test ph["applied"] == false && ph["terms"] == 0 && ph["reason"] == "the error model was not fitted (few)" && meta["phase_correction"] == ph["reason"]
+        @test rec["options"]["astrometry"]["phase_terms"] == 3 && rec["options"]["astrometry"]["phase_p"] == 0.001
         # only the row groups of the image's area are read: the stars 5 degrees away are not
         synthetic_gaia(joinpath(dir, "gaia.parquet"), stars, to_sky; far = true)
         a = CrowdPhotCLI.astrometry_settings(load_config(joinpath(dir, "run.toml")), "photometry.image")

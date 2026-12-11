@@ -183,6 +183,25 @@ end
     @test isapprox(r.report.images.dmag[1], 0; atol = 1e-9) && isapprox(r.report.images.dmag[2], 3000; atol = 3)
 end
 
+@testset "Register: the pixel-phase check" begin
+    o = AstrometryOptions(max_order = 2, snr_min = 20.0)
+    # no bias: none found, and each image's first harmonic is at the noise
+    m = mosaic()
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = o)
+    ph = r.report.phase["F158"]
+    @test ph.terms == 0 && ph.n > 1000 && length(ph.steps) == 3 && all(<(3), r.report.images.phase_rms_x) && all(<(3), r.report.images.phase_rms_y)
+    # image 3's positions biased by 0.04 px with their phase: the check finds it in that image, and in the band, with a warning
+    m = mosaic()
+    b = CrowdPhot.Astrometry.PhaseBias([0.04, 0.0], [0.0, 0.04])
+    c3 = m.catalogs[3]; bb = [CrowdPhot.Astrometry.phase_bias(b, y, x) for (y, x) in zip(c3.y, c3.x)]
+    m.catalogs[3] = merge(c3, (; y = c3.y .+ first.(bb), x = c3.x .+ last.(bb)))
+    r = @test_logs (:warn, r"band F158: its positions are still biased") (:warn, r"1 image's positions are still biased .* img3 ") match_mode = :any register_images(
+        m.catalogs, m.images, m.gaia; maps = m.maps, options = o)
+    im = r.report.images
+    @test im.phase_rms_y[3] > 15 && im.phase_rms_x[3] > 15 && all(<(6), im.phase_rms_y[[1, 2, 4, 5, 6]]) && all(<(6), im.phase_rms_x[[1, 2, 4, 5, 6]])
+    @test im.phase_p[3] < 1e-10 && r.report.phase["F158"].terms >= 1 && r.report.phase["F158"].p < 1e-10 && r.report.phase["F158"].rms_y > 2
+end
+
 @testset "Register: stars' motions" begin
     # a cluster moving (-3, -4) mas/yr with 0.3 mas/yr spread, a fifth of the stars field stars spread over 6 mas/yr, two
     # epochs two years apart (the cluster moves about 70 mpx between them)

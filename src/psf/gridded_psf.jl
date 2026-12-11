@@ -311,6 +311,29 @@ scales the nodes this way, and the same with `inv.(scale)` undoes it.
 scale_nodes(psf::ImagePSF, scale::Real) =
     ImagePSF(psf.data .* scale; psf.y, psf.x, psf.flux, psf.bkg, psf.origin, psf.oversampling, psf.fill_value)
 scale_nodes(psf::ImagePSF, scale::AbstractVector) = scale_nodes(psf, only(scale))
+
+"""
+    shift_phases(psf, bias) -> psf
+
+`psf` shifted phase by phase, so that a star it fits lands `bias` less far along each axis than with `psf`: `bias(φy, φx)`
+returns `(by, bx)` px for a star at sub-pixel phases `(φy, φx)` (as `CrowdPhot.Astrometry.PhaseBias` does). Each
+sample stands for one phase, that of a star seen at that offset from a pixel's center, `φ = -Δ - round(-Δ)` along each
+axis, and takes the PSF's value at `Δ - b(φ)`, `P'(Δ) = P(Δ - b(φ(Δ)))`, by the PSF's own interpolant. A
+`GriddedPSFModel`'s nodes are each shifted the same way. The pixel-phase correction (docs/src/cli/astrometry.md)
+writes its image's PSF so.
+"""
+function shift_phases(psf::ImagePSF{T}, bias) where {T}
+    sx, sy = psf.oversampling; oy, ox = psf.origin.y, psf.origin.x
+    out = similar(psf.data)
+    for j in axes(out, 2), i in axes(out, 1)
+        Δy = (i - oy) / sy; Δx = (j - ox) / sx
+        by, bx = bias(-Δy - round(-Δy), -Δx - round(-Δx))
+        out[i, j] = first(bicubic_interpolate(psf.data, oy + sy * (Δy - by), ox + sx * (Δx - bx); fill_value = psf.fill_value))
+    end
+    return ImagePSF(out; psf.y, psf.x, psf.flux, psf.bkg, psf.origin, psf.oversampling, psf.fill_value)
+end
+shift_phases(psf::GriddedPSFModel, bias) =
+    GriddedPSFModel([shift_phases(n, bias) for n in psf.psfs], psf.grid_y, psf.grid_x; psf.y, psf.x, psf.flux, psf.bkg)
 function scale_nodes(psf::GriddedPSFModel, scale::AbstractVector)
     length(scale) == length(psf.psfs) || throw(DimensionMismatch("scale has $(length(scale)) entries, and the PSF $(length(psf.psfs)) nodes"))
     return GriddedPSFModel([scale_nodes(n, s) for (n, s) in zip(psf.psfs, scale)], psf.grid_y, psf.grid_x; psf.y, psf.x, psf.flux, psf.bkg)
