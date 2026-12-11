@@ -123,6 +123,10 @@ px², a number or a function of frame `(u, v)` taken at the tile's center, e.g. 
 catalogs, or a function of the padded tile's frame ranges `(rows, cols)` giving its mean density, used when it has no
 method for two numbers; such a function may return `(mean, weighted)`, where `weighted` is the density-weighted mean
 density ∑ρ²/∑ρ, by which the source pairs are counted where the density varies).  A finite `max_memory` needs `density`; without one `mem_est` counts the pixels alone.
+`reserve`, a function of the indices (in the list given) of the images reaching a cell, gives the bytes the process
+holds besides the fit while it fits that cell (the images themselves, which a caller loads whole, say), added to the
+estimates on the CPU, whose budget is the same memory; a GPU's is its own.  A cell whose reserve alone reaches a CPU
+budget throws, since no split can help.  Each tile's `reserve` is its cell's (0 without one).
 
 `cells` are the cells' `(rows, cols)`, `cell_names` their names (unique: skycells' names, say; by default `"1"`,
 `"2"`, ...), and `uncovered` the indices of those no image reaches, which have no tiles (their merge is empty).  Each entry of `tiles` (in the order of the cells, each
@@ -157,7 +161,7 @@ plan_tiles(footprints::AbstractVector{<:ImageFootprint}, frame::TanGrid; psfs = 
 function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = nothing, tile_size::Integer = TILE_SIZE, max_memory = Inf, density = nothing,
         overlap = :auto, options::JointLoopOptions = JointLoopOptions(), products = (), coadd_options::NamedTuple = (;),
         product_eltype::Type{<:AbstractFloat} = Float32, exclude = (), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, columns = (),
-        bands = nothing)
+        bands = nothing, reserve = nothing)
     isempty(fps) && throw(ArgumentError("no images"))
     prods = _check_run_args(options, products, coadd_options)
     request = catalog_request(columns, options)
@@ -220,9 +224,11 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
     box = _box_dims(options)
     # source pairs in H: positions within linearize's pair_reach, here at worst (45 deg) rotation
     reach = (2 * options.fit.fit_rad + 1) * sqrt(2) * maximum(_native_scale(fps[e]) for e in keep) / frame.scale * 1.01
-    # the tile of core (cr, cc) in cell ic from footprints `es`, or `nothing` where none reaches it (no default for
-    # `es`: a second method would make `tile_at` reassigned, boxing it in split_cell)
-    function tile_at(cr, cc, ic, es)
+    # the bytes held besides the fit while the cell of images `es` is fitted (`reserve`), on the CPU only
+    cell_reserve(es) = reserve === nothing ? 0.0 : Float64(reserve(es))
+    # the tile of core (cr, cc) in cell ic from footprints `es`, with the cell's reserve `r`, or `nothing` where none
+    # reaches it (no defaults: a second method would make `tile_at` reassigned, boxing it in split_cell)
+    function tile_at(cr, cc, ic, es, r)
         # the even split's padding stops at the frame; given cores' rings go past it wherever images reach,
         # since sources just outside a core affect those inside
         pr, pc = cores === nothing ? (_grow(cr, o, frame.ny), _grow(cc, o, frame.nx)) : ((first(cr) - o):(last(cr) + o), (first(cc) - o):(last(cc) + o))
@@ -241,9 +247,9 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
         ρ, ρp = d isa Tuple ? d : (d, d)
         ns = ρ * length(pr) * length(pc)
         est(b) = _memory_estimate(sum(c -> length(c.rows) * length(c.cols), cutouts), length(cutouts), length(unique(fps[c.image].band for c in cutouts)),
-                                  ns, ns * ρp * (2reach)^2 / 2, b, T)
+                                  ns, ns * ρp * (2reach)^2 / 2, b, T) + (is_cpu(b) ? r : 0.0)
         mem_ests = [est(first(b)) for b in budgets]
-        return (; core = (cr, cc), padded = (pr, pc), offset, frame = tf, cell = ic, mem_est = est(backend), mem_ests, cutouts = [c for c in cutouts])
+        return (; core = (cr, cc), padded = (pr, pc), offset, frame = tf, cell = ic, mem_est = est(backend), mem_ests, reserve = r, cutouts = [c for c in cutouts])
     end
     # cell ic's tiles: its core split into the fewest near-equal parts, then the least padded area, whose
     # estimates fit max_memory; no part narrower than the overlap, where the ring would dominate
@@ -252,8 +258,14 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
         nmax = (max(1, fld(h, max(o, 1))), max(1, fld(w, max(o, 1))))
         # the footprints reaching the cell's padded box, which contains every part's
         es = [e for e in keep if _cutout_box(lats[e], (first(cr) - o - 0.5, last(cr) + o + 0.5, first(cc) - o - 0.5, last(cc) + o + 0.5), box, fps[e].dims) !== nothing]
+        isempty(es) && return []                     # uncovered: no tiles, nothing loaded, no reserve to check
+        r = cell_reserve(es)
+        for (b, m) in budgets
+            is_cpu(b) && r >= m && throw(ArgumentError("cell $ic ($cr, $cc): what the process holds besides the fit (reserve: $(round(Int, r)) bytes) reaches " *
+                                                       "max_memory = $(round(Int, m)) bytes on the CPU by itself; no split into tiles can fit"))
+        end
         # the tiles of the cell's core split into n1 x n2 near-equal parts, less those no image reaches
-        parts(n1, n2) = filter(!isnothing, [tile_at((first(cr) - 1) .+ _part(h, n1, k), (first(cc) - 1) .+ _part(w, n2, l), ic, es) for l in 1:n2 for k in 1:n1])
+        parts(n1, n2) = filter(!isnothing, [tile_at((first(cr) - 1) .+ _part(h, n1, k), (first(cc) - 1) .+ _part(w, n2, l), ic, es, r) for l in 1:n2 for k in 1:n1])
         fits(t) = all(t.mem_ests .<= last.(budgets))
         fail(why) = throw(ArgumentError("cell $ic ($cr, $cc): no split into parts at least the overlap ($o px) across has every tile within max_memory = $max_memory bytes$why"))
         spent = 0; checked = false
@@ -279,8 +291,9 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
     end
     tiles = []
     if cores === nothing
+        r1 = cell_reserve(keep)
         for l in 1:M, k in 1:N
-            t = tile_at(_part(frame.ny, N, k), _part(frame.nx, M, l), 1, keep)
+            t = tile_at(_part(frame.ny, N, k), _part(frame.nx, M, l), 1, keep, r1)
             t === nothing || push!(tiles, t)
         end
     else

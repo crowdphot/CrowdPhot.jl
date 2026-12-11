@@ -2,6 +2,14 @@
 # each split into tiles within the memory budgets, with each tile's cutouts and each image's calibration, as one plan
 # folder per projection region (CrowdPhot.Joint's `plan_tiles` and `write_plan` on the region's frame).
 
+# What photometry joint's process holds besides a tile's fit while it fits a cell, which [plan].max_memory's cpu budget
+# (the host's memory) must also cover.  The cell's images are loaded whole and kept for its tiles: their data and weight,
+# Float32 from every loader (8 bytes per pixel), and their PSFs.  The allowance is the rest: Julia's runtime, compiled
+# code and libraries, the loaders' caches, the extended PSFs of spike_ratio (one per band, ~50 MB each), and memory freed
+# but not yet returned to the system; ~3 GB on the M13 example's core cell (18 images, on the CPU).
+const HELD_BYTES_PER_PIXEL = 8
+const PROCESS_ALLOWANCE = 4e9
+
 const PLAN_KEYS = ("skycells", "area", "frame_scale", "max_memory", "density", "density_factor", "overlap", "psf", "apply_flux_scales", "exclude")
 # [photometry.joint]'s keys: what the plan carries (products, columns, precision, the fitting options), the backends it
 # estimates memory for, and the stage's own (how its cells' outputs are written), which the plan doesn't record
@@ -379,7 +387,9 @@ function plan_run(ctx, u, dir)
     @info "plan: $(length(ims)) images ($(length(s.exclude)) excluded), $(length(target)) cells in $(length(byregion)) projection region" *
           "$(length(byregion) == 1 ? "" : "s"), found in $(round(t_cells; digits = 1)) s; frame $(round(scale; sigdigits = 6))\" ($k pixels per core)"
     psfs = Dict{Any, Any}()                         # by file and loader: images sharing a PSF file share one read
+    psf_bytes = Dict{Any, Int}()                    # their sizes, as each image holds a copy
     budgets = [(kd == "cpu" ? KernelAbstractions.CPU() : :gpu) => s.budgets[kd] for kd in s.kinds]
+    cpu_capped = isfinite(get(s.budgets, "cpu", Inf))
     # the run's bands, every region's plan's: so every cell's catalog has the same columns (a band with no image near a
     # region has them empty), in the image list's order, as plan_tiles orders them
     bands = [b for b in unique(im.fp.band for im in ims) if any(e -> e in kept && ims[e].fp.band == b, eachindex(ims))]
@@ -399,11 +409,15 @@ function plan_run(ctx, u, dir)
             continue
         end
         density = s.density === :catalogs ? catalog_density(frame, [ims[e] for e in near if e in kept], rd, s.factor) : s.density
+        # the cell's reserve on a cpu budget: the allowance and its images as loaded (`is` index `near`)
+        held(e) = HELD_BYTES_PER_PIXEL * prod(ims[e].fp.dims) +
+                  get!(() -> Base.summarysize(get!(() -> plan_psf(ctx, ims[e]), psfs, (ims[e].psf, ims[e].loader))), psf_bytes, (ims[e].psf, ims[e].loader))
+        reserve = cpu_capped ? (is -> PROCESS_ALLOWANCE + sum(i -> held(near[i]), is; init = 0)) : nothing
         pl = try
             plan_tiles([ims[e].fp for e in near], frame; psfs = s.overlap === :auto ? [get!(() -> plan_psf(ctx, ims[e]), psfs, (ims[e].psf, ims[e].loader)) for e in near] : nothing,
                        cores = [CrowdPhot.Roman.skycell_core(r, k, i, j) for (i, j) in cells], cell_names = cnames, max_memory = budgets, density, s.overlap, s.options,
                        products = Tuple(Symbol.(s.products)), columns = Tuple(Symbol.(s.columns)),
-                       exclude = [ims[e].name => "[plan].exclude" for e in near if e ∉ kept], backend = first(first(budgets)), s.T, bands)
+                       exclude = [ims[e].name => "[plan].exclude" for e in near if e ∉ kept], backend = first(first(budgets)), s.T, bands, reserve)
         catch err
             err isa ArgumentError || rethrow()
             cli_error("plan, region $name: $(err.msg)")
@@ -416,6 +430,8 @@ function plan_run(ctx, u, dir)
             push!(rcells, entry(name, c, n, length(ts), c in pl.uncovered))
             crec[n] = Dict{String, Any}("tiles" => length(ts), "uncovered" => c in pl.uncovered,
                                         "mem_est" => Dict{String, Any}(kd => [t.mem_ests[q] for t in ts] for (q, kd) in enumerate(s.kinds)))
+            # the cpu estimates include it: the cell's images and the allowance
+            cpu_capped && !isempty(ts) && (crec[n]["cpu_reserve"] = first(ts).reserve)
         end
         rrec[name] = Dict{String, Any}("plan_hash" => hashes[name], "overlap" => pl.overlap, "images" => length(near), "cells" => crec)
         @info "  region $name: $(length(cells)) cells, $(length(pl.tiles)) tiles, $(length(pl.uncovered)) uncovered; overlap $(pl.overlap) px; " *
