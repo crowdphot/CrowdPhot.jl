@@ -260,7 +260,7 @@ function write_plan(dir::AbstractString, plan; shard_size::Integer = 256, meta::
     shard(k) = cld(k, shard_size)
     entries = map(enumerate(plan.tiles)) do (k, t)
         e = Dict{String, Any}("tile" => k, "core" => _range.(collect(t.core)), "padded" => _range.(collect(t.padded)), "offset" => collect(t.offset),
-                              "cell" => t.cell, "mem_est" => t.mem_est, "mem_ests" => t.mem_ests, "shard" => shard(k),
+                              "cell" => t.cell, "mem_est" => t.mem_est, "mem_ests" => t.mem_ests, "reserve" => t.reserve, "shard" => shard(k),
                               "cutouts" => [Dict{String, Any}("image" => c.image, "rows" => _range(c.rows), "cols" => _range(c.cols)) for c in t.cutouts])
         e["hash"] = _tile_hash(ptable, e, images)
         e
@@ -271,7 +271,7 @@ function write_plan(dir::AbstractString, plan; shard_size::Integer = 256, meta::
                               "pixel_indices" => "1-based",
                               "cells" => [Dict{String, Any}("name" => n, "core" => _range.(collect(c)), "uncovered" => k in plan.uncovered)
                                           for (k, (c, n)) in enumerate(zip(plan.cells, plan.cell_names))],
-                              "tiles" => [Dict{String, Any}(k => e[k] for k in ("tile", "core", "padded", "offset", "cell", "mem_est", "mem_ests", "shard", "hash")) for e in entries])
+                              "tiles" => [Dict{String, Any}(k => e[k] for k in ("tile", "core", "padded", "offset", "cell", "mem_est", "mem_ests", "reserve", "shard", "hash")) for e in entries])
     info === nothing || (index["info"] = Dict{String, Any}(info))
     index["hash"] = _content_hash(index)
     cells = Dict{String, Any}("version" => PLAN_VERSION, "plan_hash" => index["hash"], "plan" => ptable, "pixel_indices" => "1-based",
@@ -328,7 +328,8 @@ function read_plan(dir::AbstractString)
         t["tile"] == k || throw(ArgumentError("$file: tile $(t["tile"]) is in place $k"))
         padded = Tuple(_range_from.(t["padded"])); offset = (Int(t["offset"][1]), Int(t["offset"][2]))
         (; core = Tuple(_range_from.(t["core"])), padded, offset, frame = _tile_frame(p.frame, padded, offset), cell = Int(t["cell"]),
-           mem_est = Float64(t["mem_est"]), mem_ests = Float64.(t["mem_ests"]), shard = Int(t["shard"]), hash = String(t["hash"]))
+           mem_est = Float64(t["mem_est"]), mem_ests = Float64.(t["mem_ests"]), reserve = Float64(get(t, "reserve", 0.0)), shard = Int(t["shard"]),
+           hash = String(t["hash"]))
     end
     return (; N = sentinel(d["N"]), M = sentinel(d["M"]), tile_size = sentinel(d["tile_size"]), p.overlap, p.bands, p.options, p.products,
             meta = get(d["plan"], "meta", nothing), info = get(d, "info", nothing),
@@ -378,7 +379,8 @@ function read_cell(dir::AbstractString, c::Integer)
             cutouts = [(; image = Int(c["image"]), name = String(imtab[Int(c["image"])]["name"]), rows = _range_from(c["rows"]), cols = _range_from(c["cols"]))
                        for c in t["cutouts"]]
             tiles[k] = (; core = Tuple(_range_from.(t["core"])), padded, offset, frame = _tile_frame(p.frame, padded, offset), cell = Int(t["cell"]),
-                          mem_est = Float64(t["mem_est"]), mem_ests = Float64.(t["mem_ests"]), cutouts, hash = String(t["hash"]))
+                          mem_est = Float64(t["mem_est"]), mem_ests = Float64.(t["mem_ests"]), reserve = Float64(get(t, "reserve", 0.0)), cutouts,
+                          hash = String(t["hash"]))
             for c in cutouts; images[c.image] = _image_from(imtab[c.image]); end
         end
     end

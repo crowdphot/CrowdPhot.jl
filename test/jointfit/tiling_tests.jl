@@ -211,6 +211,26 @@ end
         pg = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = [J.KA.CPU() => Inf, :gpu => capg], density = 0)
         @test length(pg.tiles) == 2 && all(t -> t.mem_ests[2] <= capg, pg.tiles)
         @test_throws "max_memory must be positive" plan_tiles(f.imgs, f.frame; cores = [cell], max_memory = [:gpu => 0], density = 0)
+        # a reserve (the bytes held besides the fit, given the images reaching the cell) adds to the CPU's estimates only,
+        # a GPU's budget being its own memory; the split fits the tiles in what it leaves, so a cap raised by it splits alike
+        seen = Vector{Vector{Int}}()
+        both = [J.KA.CPU() => Inf, :gpu => Inf]
+        pres = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = both, density = 0, reserve = es -> (push!(seen, es); 1e6 * length(es)))
+        p0 = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = both, density = 0)
+        rsv = only(pres.tiles).reserve
+        @test rsv == 1e6 * length(only(seen)) && !isempty(only(seen)) && only(p0.tiles).reserve == 0
+        @test only(pres.tiles).mem_ests == only(p0.tiles).mem_ests .+ [rsv, 0]
+        psr = plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = cap + rsv, density = 0, reserve = es -> rsv)
+        @test [t.core for t in psr.tiles] == [t.core for t in ps.tiles] && all(t -> t.mem_est <= cap + rsv && t.reserve == rsv, psr.tiles)
+        # a reserve reaching a CPU budget by itself throws, whatever the split; a GPU budget ignores it
+        @test_throws "what the process holds besides the fit (reserve: 2000 bytes) reaches max_memory = 1000 bytes on the CPU by itself" plan_tiles(f.imgs, f.frame;
+            cores = [cell], overlap = 80, max_memory = 1e3, density = 0, reserve = es -> 2e3)
+        # an uncovered cell has no tiles and nothing loaded, so its reserve is not checked
+        far = (2000:2100, 2000:2100)
+        pu = plan_tiles(f.imgs, f.frame; cores = [cell, far], overlap = 80, max_memory = 1e9, density = 0, reserve = es -> isempty(es) ? 2e9 : 1e6)
+        @test pu.uncovered == [2] && all(t -> t.cell == 1, pu.tiles)
+        @test only(plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = [:gpu => Inf], density = 0, reserve = es -> 2e3).tiles).mem_ests ==
+              only(plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = [:gpu => Inf], density = 0).tiles).mem_ests
         # a density adds the sources' H; a function of frame position is taken at the padded tile's center
         @test plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, density = 0.01).tiles[1].mem_est > only(p1.tiles).mem_est
         at = NTuple{2, Float64}[]

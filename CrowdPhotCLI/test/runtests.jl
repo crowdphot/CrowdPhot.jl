@@ -1682,13 +1682,19 @@ end
     b = CrowdPhotCLI.boundary_points(CrowdPhot.Sky.SkyCone(10.0, -30.0, 1.0), 1.0)
     @test length(b) >= 2π * sind(1) * 206264.8 && all(p -> isapprox(CrowdPhotCLI._separation(p..., 10.0, -30.0), 1.0; atol = 1e-9), b)
     @test length(unique(round.(first.(CrowdPhotCLI.boundary_points(CrowdPhot.Sky.SkyCone(0.0, 90.0, 1.0), 60.0)); digits = 3))) > 100
-    # a memory budget: one tile fits a generous one, a budget no split can meet is an error naming the region; a budget per kind
-    write(joinpath(dir, "mem.toml"), toml * "max_memory = \"2GB\"\n")
+    # a memory budget: one tile fits a generous one, a budget no split can meet is an error naming the region; a budget per kind.
+    # On the CPU the estimate also counts the cell's images, loaded whole (8 bytes per pixel and their PSFs), and an
+    # allowance for the process, so a budget below that is an error however the cell is split
+    write(joinpath(dir, "mem.toml"), toml * "max_memory = \"6GB\"\n")
     code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "mem.toml")); mode = :rerun))
-    @test code == 0 && TOML.parsefile(joinpath(out, "record.toml"))["options"]["plan"]["max_memory"] == Dict("cpu" => 2e9)
-    write(joinpath(dir, "mem.toml"), toml * "max_memory = 1000\n")
+    mrec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test code == 0 && mrec["options"]["plan"]["max_memory"] == Dict("cpu" => 6e9)
+    mc = only(values(mrec["plan"]["regions"][region]["cells"]))
+    held = sum(im -> 8 * prod(im.dims), CrowdPhot.Joint.read_plan(joinpath(out, region)).images)
+    @test mc["cpu_reserve"] > CrowdPhotCLI.PROCESS_ALLOWANCE + held && only(mc["mem_est"]["cpu"]) > mc["cpu_reserve"]
+    write(joinpath(dir, "mem.toml"), toml * "max_memory = \"3GB\"\n")
     code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "mem.toml")); mode = :rerun))
-    @test code == 1 && occursin("plan, region $region: cell 1", text) && occursin("even the finest split's", text)
+    @test code == 1 && occursin("plan, region $region: cell 1", text) && occursin("reaches max_memory = 3000000000 bytes on the CPU by itself", text)
     @test CrowdPhotCLI.parse_bytes("22GiB", "x") == 22 * 2.0^30 && CrowdPhotCLI.parse_bytes("1.5 TB", "x") == 1.5e12
     # errors before any work
     for (extra, msg) in (("max_memory = \"16 gigs\"\n", "[plan].max_memory must be a positive number of bytes"),
