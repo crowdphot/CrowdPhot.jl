@@ -18,7 +18,11 @@
 - `dedup = 1.5`: peak suppression radius (frame px)
 - `gate = 2.0`: wing-gate factor (`0` disables it).  It compares each peak with the brighter
   peaks of the same pass only, so it acts in pass 1, where bright stars are still peaks, and
-  gates almost nothing once they are fitted and subtracted
+  gates almost nothing once they are fitted and subtracted.  With it, a masked core (frame pixels
+  masked in most of the images covering them: a saturated star's core, or a bad pixel the dithers
+  do not move off; `masked_cores`) keeps only the most significant of the peaks both gates
+  kept in pass 1, whatever their offsets, since no data there tell the peaks apart and the model
+  is still empty (`one_per_core`); the history counts those with the wing gate's
 - `blend_threshold = 0.2`, `blend_threshold_initial = blend_threshold === nothing ? nothing : 2.0`,
   `blend_passes = 2`: the single-image fitter's model-based blend gate (see
   [`CrowdPhot.fit_all_stars_simultaneous_multipass`](@ref)), based on crowdsource.  A peak
@@ -26,9 +30,10 @@
   the new source starts with) in its own pixel exceeds `t` times the rendered model's there,
   summed over the images with S/N weights (`blend_terms`); `t = blend_threshold_initial`
   on passes `1:blend_passes`, `blend_threshold` afterwards, and `nothing` does not gate.  It cannot
-  gate in pass 1 (the model is empty), so it complements the wing gate.  Peaks whose pixel is
-  masked in every image (saturated cores) are not gated, and gated peaks are not logged as
-  discarded.  Helps prevent spurious detections in the wings of bright stars.
+  gate in pass 1 (the model is empty), so it complements the wing gate.  A peak whose pixel is
+  masked in every image (a saturated core) is judged with those images weighted equally, against
+  the model rendered there, so that a fitted star's core admits no fragments of it; gated peaks
+  are not logged as discarded.  Helps prevent spurious detections in the wings of bright stars.
 - `band_weights = Dict()`: detection weights per band (missing bands weigh 1)
 - `min_separation = 1.0` (frame px): new peaks within this of a catalog or discarded source are dropped
   (discarded: pruned in a pass after the first, whose background still holds the stars' light);
@@ -276,11 +281,19 @@ function _detect_new(st, θh, disc, o::JointLoopOptions, pass)
         uv = to_device(sc.backend, eltype(sc), permutedims(hcat((pk.y .- 0.5) ./ K .+ 0.5, (pk.x .- 0.5) ./ K .+ 0.5)))
         seed = joint_point(jds, sc, st.det_data, st.det_iv, uv)[4:3 + B, :]
         bt = Array(blend_terms(jd, sc, st.work.model, st.det_iv, uv, seed))
-        # a peak no image has a usable pixel for (a masked saturated core) is not gated
+        # a peak no image covers is not gated (a pixel masked in every image that covers it is: blend_terms)
         keep = [bt[3, i] == 0 || bt[1, i] > thr * bt[2, i] for i in axes(bt, 2)]
         n_blend = count(!, keep)
         pk = map(x -> x[keep], pk)
         gate_flux = Array(seed)[:, keep]
+    end
+    # last, in pass 1, one peak per masked core among those both gates kept (counted with the wing gate's); later passes
+    # the blend gate judges a core's peaks against the model, which then holds its star
+    if pass == 1 && st.cores !== nothing && !isempty(pk.y)
+        keep = one_per_core([core_of(st.cores, (pk.y[i] - 0.5) / K + 0.5, (pk.x[i] - 0.5) / K + 0.5) for i in eachindex(pk.y)])
+        n_gated += count(!, keep)
+        pk = map(x -> x[keep], pk)
+        gate_flux === nothing || (gate_flux = gate_flux[:, keep])
     end
     occ = _sep_index(o.min_separation); dsc = _sep_index(o.min_separation)
     for s in axes(θh, 2); _sep_add!(occ, θh[1, s], θh[2, s]); end
@@ -559,9 +572,10 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         # with the detection buffers (not yet in use) as scratch
         ivs = [median(filter(w -> isfinite(w) && w > 0, vec(im.weight))) for im in images]
         tmpl = o.gate > 0 ? wing_template(jd, sc, ivs; data = det_data, iv = det_iv) : nothing
+        cores = tmpl === nothing ? nothing : masked_cores(sc)              # the wing gate's masked cores
         # the scene's data stay the raw images; the fit subtracts each pass's background (work.bkg)
         bkg = KA.zeros(sc.backend, T, length(sc.data))
-        st = (; sc, images, rt, jd, tmpl, work = LinearizeWork(sc; bkg), bset,
+        st = (; sc, images, rt, jd, tmpl, cores, work = LinearizeWork(sc; bkg), bset,
                 bkg, rms = similar(sc.data), tmp = similar(sc.data), bmask = map!(w -> !(isfinite(w) && w > 0), KA.allocate(sc.backend, Bool, length(sc.weight)), sc.weight),
                 det_data, det_iv, psfs, offs, ivs)
         groups = o.psf_refine === nothing ? nothing : _refine_setup(sc, psfs, o.psf_refine, f.fit_rad)
