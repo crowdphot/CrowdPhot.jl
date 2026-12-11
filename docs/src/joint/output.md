@@ -222,6 +222,44 @@ neighbor cut off the source on one side in some images. For most stars the diffe
 `epoch` is off by default, since it needs every image's epoch (a request with an image that has none throws), and it
 is in whatever time scale the epochs are given in. The fit itself assumes the sources do not move between the images.
 
+### [Diffraction spikes: `spike_ratio`](@id joint_spike_ratio)
+
+The fit renders each source only as far as its PSF's table reaches. The diffraction spikes of bright stars reach much
+farther, and beyond the table the diffractin spikes can be split into spurious chains of faint sources. These stars will
+typically have high `crowding` values (as the spikes are split into many close sources), but trying to exclude these
+spurious sources with a `crowding` cut will invariably remove real sources in high `crowding` regions.
+With an extended model of each image's PSF (the `wings` keyword of
+[`JointImage`](@ref)), `columns = (:spike_ratio,)` adds `spike_ratio`, which compares the significance that this
+unmodeled light could give a source with the significance the source has.
+
+The light is each image's `wings` beyond its PSF's table with the smooth halo subtracted through annular averages.
+What remains is the PSF's non-round structure, chiefly the spikes. We remove the smooth halo
+because the fit's background absorbs it, so it does not make chains of sources. Every source of the final catalog is
+rendered with this structure, as far as it stays above the fit's own render threshold
+([`JointFitOptions`](@ref)' `model_rad_nsigma` times the image's noise) and as far as the `wings` reach.
+
+Let ``W`` be the bands whose images carry `wings`. For a source with flux ``f_b`` and flux error ``\sigma_b`` in band
+``b``, let ``s_b`` be the flux the detection statistic measures from the rendered structure alone at the source's
+position (without the detection's local level, which would take up part of a spike's light). Then
+```math
+\mathrm{spike\_ratio} = \frac{\sum_{b \in W} s_b / \sigma_b}{\sum_{b \in W} f_b / \sigma_b},
+```
+summed over the bands of ``W`` in which the source has data and a finite error. Both sums are the Stouffer
+combination of `significance`, so the ratio compares the significance the spikes would give the source in those bands
+with its own. A source of a spike chain reads about 1, since the spike's light is all there is. A real star reads
+near 0, unless a spike under it is about as significant as the star is. `spike_ratio` is `NaN` when none of the bands
+with an extended wing model has data and a finite flux error for the source, or when the denominator is not positive.
+
+Every image of a band must carry `wings`, or none may; otherwise the request throws, since a band's far light would be
+missing from some of its images. A band without them (another instrument's, for example) is left out of the ratio, so
+the statistic describes the bands that have them. A request for `spike_ratio` without `wings` present on any image throws. In a tiled fit a tile
+whose images carry no `wings` gives `NaN`. Only the sources of a tile (its core and its overlap) are rendered, so a
+bright star outside a tile whose spikes reach into it is not counted there.
+
+`spike_ratio` is off by default. It costs one render of the catalog with the structure, out to the `wings`' reach for
+the brightest stars, and one evaluation of the detection statistic per source. On 18 images of a crowded field with
+540,000 sources, the render took about 20 s on a GPU.
+
 ### Extendedness: `spread_model`
 
 SExtractor's star/galaxy discriminant, in the joint fit's pooled form. With the clean cutout ``c_i``, the PSF
@@ -304,6 +342,7 @@ image, so each group's cost is what it adds to that render.
 | fit | `chisq`, `npix`, `crowding`, `flux_chi2`, `qfit`, `qfit_expected`, `qfit_z`, and the forced fluxes of `:flux_forced` |
 | shift | `shift_chi2`, and the position steps of `:position_steps` |
 | epoch | `epoch` (shares the shift group's position sums) |
+| spike | `spike_ratio` (its own render, of the PSFs' `wings`) |
 | spread | `spread_model`, `:spread_model_b` |
 | sharp | `sharpness`, `:sharpness_b` |
 | core | `curvature_core`, `compactness_core`, `ellipticity1_core`, `ellipticity2_core`, and their `_b` versions |
@@ -350,6 +389,9 @@ shares the largest stamp the request needs.
   (`spread_model`, `sharpness`).
 - **Neighbors' light.** `crowding_<band>` says how much brighter (mag) the source would be in each band if its
   neighbors were not modeled.
+- **Diffraction spikes.** `spike_ratio > 1` removes most of the chains of sources along bright stars' spikes. It also
+  removes real low-significance stars on a spike, so the threshold trades off between completeness (getting all the real stars)
+  and purity (removing all the spurious sources fitted to the diffraction spikes); a lower threshold removes more of both.
 - **Coverage.** `npix_<band>` says how many pixels measured the source in each band: few at an image's edge or on a
   masked area.
 - **Single images** (`photometry image`, one image). With only one image there is nothing to pool, so each statistic

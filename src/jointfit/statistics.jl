@@ -232,7 +232,7 @@ holds an `N x B` matrix per per-band statistic and a vector per pooled one (and 
 `:epoch` needs.
 """
 function _joint_statistics(h, sc, θ, request, o, origins; epochs = nothing)
-    reqs = [k for k in request if _OPTIONAL_STATS[k].group !== :bkgcov]
+    reqs = [k for k in request if _OPTIONAL_STATS[k].group ∉ (:bkgcov, :spike)]
     isempty(reqs) && return (; stats = Dict{Symbol, Any}(), forced = nothing, t = 0.0)
     t = @elapsed begin
     want = Tuple(unique(_OPTIONAL_STATS[k].group for k in reqs))
