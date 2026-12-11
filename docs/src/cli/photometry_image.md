@@ -188,6 +188,27 @@ its partitions, GPU types and limits, which set the values above; `--partition` 
 - The resource lines differ between clusters: some ask for GPUs with `--gres` rather than `--gpus`, and some require a
   `--partition` or an `--account`.
 
+#### Nodes with different CPUs
+
+Julia compiles packages for the CPU it runs on and keeps them in its depot (`~/.julia/compiled`), under file names that
+do not depend on that CPU. On a cluster whose nodes have different CPU architectures, this causes costly recompiling.
+Consider: node *A* has an Intel CPU and compiles CrowdPhot and its dependencies for it. You then send a job to node *B*,
+which has an AMD CPU; it cannot use the code node *A* compiled, so it recompiles, overwriting node *A*'s files in place.
+The next job, on node *C*, an Intel node like *A*, finds node *B*'s files and recompiles in turn. Each switch costs
+several minutes at the start of a task. **Naming the node's CPU keeps a set of files for each CPU side by side in the
+depot, each compiled once.** One line in the script, after the `#SBATCH` lines, does it:
+
+```bash
+export JULIA_CPU_TARGET=$(julia --startup-file=no -e 'print(Sys.CPU_NAME)')
+```
+
+It belongs in each script, so that every task sets it on its own node, and not in a shell startup file such as
+`~/.bashrc`: `sbatch` gives a job the environment of the shell that submitted it, so a value set on a login node would
+reach nodes with other CPUs. The first task on each kind of CPU still compiles; running `crowdphot --version` once on
+each partition before a large job array does that ahead of time. Files compiled for an older CPU of the same family
+still run on a newer one, with warnings from HostCPUFeatures that "Runtime invalidation was disabled, but the CPU info
+is out-of-date": the code is correct there, but does not use the newer CPU's added instructions.
+
 ## Configuration
 
 This stage reads the run-wide settings ([Configuration](@ref cli)): the images and their loader (`[images]`), the
