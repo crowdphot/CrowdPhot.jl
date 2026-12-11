@@ -26,11 +26,13 @@ sky, for users who want single-image photometry only. The same outputs are what 
    error model by REML). Otherwise this step is skipped and positions stay on the file's WCS.
    An image with no matches at all is not fitted: it gets a warning and no `astrometry.toml`, its record says why, and
    `register` can still place it. Any other number is fitted, with the order chosen and few stars handled as in every
-   astrometric fit ([the order](@ref cli_astrometry_order), [few stars](@ref cli_astrometry_few)).
+   astrometric fit ([the order](@ref cli_astrometry_order), [few stars](@ref cli_astrometry_few)). Then the
+   [pixel-phase correction](@ref cli_astrometry_phase): a bias of the positions that depends on each star's sub-pixel
+   phase, measured on the reference's stars and corrected where it is significant.
 5. **Write** the outputs below.
 
-The fitted pixel positions do not depend on the astrometry: it changes only the map from pixels to the sky, so no
-refit follows it. The file's WCS is never rewritten; the correction is written as data (`astrometry.toml`), and
+The fitted pixel positions do not depend on the astrometry, except for the pixel-phase correction, which moves each
+source by its phase's bias without a refit: the astrometry otherwise changes only the map from pixels to the sky. The file's WCS is never rewritten; the correction is written as data (`astrometry.toml`), and
 applied to the catalog's sky positions and their errors ([below](@ref cli_photometry_image_catalog)).
 
 ## What it prints
@@ -66,14 +68,18 @@ crowded fields), or pixel errors that are too small.
 [ Info:         PSF F213: 100000 stars (14948 reserved, 107 rejected), χ²/dof fit 1.77, reserved 1.75
 [ Info:   converged after 9 passes; the final fit follows
 [ Info:   final fit and statistics 3.0 s: 323157 sources
-[ Info:   astrometry in 8.4 s: 8512 matches, 7831 used, order 2 (auto), rms 105.3 x 75.7 mpx, the map's error 1.2 x 1.0 mpx (y x)
+[ Info:   astrometry in 8.4 s: 8505 matches, 7779 used, order 2 (auto), rms 105.3 x 76.2 mpx, the map's error 1.2 x 1.0 mpx (y x)
+[ Info:   pixel-phase correction: applied, 1 harmonic, rms 1.5 x 1.2 mpx (y x), p = 6.8e-5
 [ Info:   wrote 323157 sources in 4.3 s
 [ Info: photometry image: 1 finished
 ```
 
 With a reference catalog, the astrometric fit's line gives its matches to the reference, the stars it used after
 clipping, the polynomial order and how it was chosen, the rms of the used stars' offsets about the fitted map, and the
-map's own error over the image, each in milli-pixels (y, then x); the record holds the rest of its statistics.
+map's own error over the image, each in milli-pixels (y, then x); the record holds the rest of its statistics. The
+next line is the [pixel-phase correction](@ref cli_astrometry_phase): when applied, the harmonics kept, the bias's rms
+over phase (y, then x), and the test's p-value against no bias; otherwise why it was not applied. In F087, where the
+bias is largest, it reads `applied, 3 harmonics, rms 12.5 x 12.7 mpx (y x)`.
 
 `growth` is the pass's new sources that survived pruning as a fraction of the catalog; from the third pass, the
 passes stop once it is at most `min_growth`. A first run on a machine also compiles CrowdPhot's code for the fit, which
@@ -552,6 +558,9 @@ they read STPSF's own:
   another fit as it is. For a loader that calibrates its PSF for total fluxes (e.g., [Roman](@ref cli_roman_loader)),
   multiply each node by the record's `psf_calibration.node_scale`, and after a refined fit by its
   `node_scale_after_refinement` too, to get the PSF the catalog's fluxes are calibrated to.
+- With the [pixel-phase correction](@ref cli_astrometry_phase) applied, each stamp is shifted by it, phase by phase,
+  so that a star fitted with this PSF lands where the catalog puts it, by the harmonics its sampling holds (the
+  record's `astrometry.phase.psf_terms`).
 - Further HDUs may follow the primary one; the readers above read only the primary HDU.
 
 The PSF the fit started from is not repeated here: the record names it. photutils reads the file with
@@ -566,7 +575,7 @@ catalog with one band, so catalogs of different bands stacked together keep each
 | Column | Unit | Meaning |
 |:--|:--|:--|
 | `source_id` | | the source's number in the catalog, from 1 |
-| `x`, `y` | px | position in the file's pixels, in `pixel_origin` |
+| `x`, `y` | px | position in the file's pixels, in `pixel_origin`, with the [pixel-phase correction](@ref cli_astrometry_phase) when it was applied |
 | `x_err`, `y_err`, `xy_cov` | px, px, px² | position errors and their covariance |
 | `ra`, `dec` | deg | position on the sky: through the astrometric correction when there is one, else the file's WCS (`sky_map`, below) |
 | `ra_err`, `dec_err`, `radec_cov` | deg, deg, deg² | the position's errors on the sky and their covariance, with `ra_err` the error of α times cos δ, as Gaia's `ra_error` |
@@ -582,7 +591,8 @@ catalog with one band, so catalogs of different bands stacked together keep each
 | `bkg_flag_<band>` | | with `background_covariance` (Int8): 0 corrected, 1 corrected approximately (the flux error may be slightly too large), 2 no background covariance estimate at the source, 3 not corrected, -1 no data in the band |
 
 The positions come from the fit's frame through the same polynomial map from frame to pixels that the fit used, so
-`x, y` are where the model was evaluated (to 1e-4 px). The position errors are carried through its Jacobian
+`x, y` are where the model was evaluated (to 1e-4 px), less the pixel-phase correction when it was applied (the record's
+`astrometry.phase`). The position errors are carried through its Jacobian
 ``J``: ``C_{xy} = J\, C_{uv}\, J^\mathsf{T}``.
 
 The sky positions are the file's WCS at the corrected pixels (``y + \delta y``, ``x + \delta x``,
@@ -598,7 +608,7 @@ The catalog has no sky position through the file's WCS beside the corrected one:
 `x, y`, which are in that WCS's convention.
 
 **The catalog's metadata.** The file's key-value metadata holds `band`, `flux_unit`, `mag_system`, `zeropoint`,
-`pixel_origin`, `epoch` (the image's, [its loader's](@ref cli_images_epoch)), `sky_map` (the map `ra, dec` came from: the reference table's name, such as `"gaia_dr3"`, or `"wcs"`), the image's name and the format
+`pixel_origin`, `epoch` (the image's, [its loader's](@ref cli_images_epoch)), `phase_correction` (`"applied"` or why not), `sky_map` (the map `ra, dec` came from: the reference table's name, such as `"gaia_dr3"`, or `"wcs"`), the image's name and the format
 version, and the loader's own where it has them (the WFC3/IR loader's `pixel_area_map` and `psf_calibration`, and for
 a subarray its `detector_offset`, `"y x"`), as strings (Parquet's metadata values are strings), so the
 file says what it holds without its record. The same values are also written in the forms astropy and pandas read

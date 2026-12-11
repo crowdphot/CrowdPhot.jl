@@ -102,6 +102,8 @@ override single keys (`[photometry.image.astrometry]`, `[register.astrometry]`).
 | `clip`, `clip_tol` | `3.0`, `0.01` | clipping at `clip` (2-D χ²), until a pass drops at most `clip_tol` of what is left |
 | `reference_scale` | `true` | fit a scale on the reference's covariance by REML |
 | `reference_floor`, `detection_floor` | `true`, `true` | fit isotropic error floors by REML, on the reference side and on the image's detections |
+| `phase_terms` | `3` | the most harmonics of the [pixel-phase correction](@ref cli_astrometry_phase) per axis, chosen by nested tests; `0` turns the correction off (in `register`, the [check](@ref cli_register_phase)'s, at least 1) |
+| `phase_p` | `0.001` | the level of those tests: a harmonic is kept, and the correction applied, when its test rejects at this level |
 
 `max_order` defaults differ because each stage's defaults are its function's: `register`'s increments are
 constrained by every star the images share, not only the reference's, and support higher orders. Setting `max_order`
@@ -138,3 +140,35 @@ higher order clearly predicts better. No fixed number of stars per coefficient i
   it can't be solved for, naming the image, and gets a warning below 10 stars per coefficient. An order ``k`` has
   ``(k + 1)(k + 2) / 2`` coefficients per axis.
 - An order chosen automatically gets no warning about its number of stars per coefficient: the held-out stars chose it.
+
+### [The pixel-phase correction](@id cli_astrometry_phase)
+
+An image's fitted positions can be off by an amount that depends on where each star falls within its pixel, its
+sub-pixel phase. The image's own pixels can't measure this bias, and a PSF refined from one image keeps whatever its
+starting PSF implies. It matters in bands whose PSF is sharp enough to reach 1 cycle per pixel, such as Roman's F087
+and WFC3/IR's F110W, where it reaches up to a few hundredths of a pixel (in the M13 example, F087's astrometric floor
+was 15 mpx with it and 5.5 mpx without, in line with the other bands).
+
+`photometry image` measures it on the reference's stars, whose positions don't depend on the image's pixels, after
+fitting the map, and corrects it only when it is significant. A correction that is applied moves every source of the
+catalog (`x`, `y`, and so `ra`, `dec`), refits the map, and shifts the PSF written to `psf.fits` to match, so that
+`photometry joint` fitting with that PSF places stars where the catalog does. The log's "pixel-phase correction" line
+and the record's `astrometry.phase` say whether it was applied, and why not when it wasn't. `register`
+[checks what is left](@ref cli_register_phase).
+
+- `phase_terms` sets the most harmonics of phase the correction may use (3); the first is nearly all of it. `0` turns
+  the correction off.
+- `phase_p` sets how significant the bias must be (0.001: with no bias, one image in a thousand is corrected).
+
+Limits to know:
+
+- With few or imprecise reference stars, the bias can't be measured, and the image is left as it is. In the M13
+  example, F087's bias needs about 300 Gaia stars; stars three times more precise would need about a tenth as many, though
+  the correction is never tried on fewer than 40.
+- The correction fits bright stars best, because the bias differs somewhat between faint and bright stars and the
+  reference's stars are mostly bright. Where they are much brighter than most of the image's stars, part of the faint
+  stars' bias can remain, which `register`'s check reports.
+- `psf.fits` carries the correction a little less exactly than the catalog does, to within about 10% of the bias
+  between its sampled phases.
+
+For more information on how it is fitted, tested, and applied, see [the pixel-phase correction](@ref astrometry_phase).

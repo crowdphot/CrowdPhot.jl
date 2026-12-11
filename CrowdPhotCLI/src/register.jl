@@ -84,7 +84,7 @@ const REGISTER_IMAGES_UNITS = Dict("floor" => "mpx", "rms_int_x" => "mpx", "rms_
                                    "inc_x" => "pix", "inc_y" => "pix", "inc_err_x" => "pix", "inc_err_y" => "pix", "inc_rms_x" => "mpx", "inc_rms_y" => "mpx",
                                    "err_rel_x" => "mpx", "err_rel_y" => "mpx", "err_common_x" => "mpx", "err_common_y" => "mpx", "band_x" => "mpx",
                                    "band_y" => "mpx", "epoch_x" => "mpx", "epoch_y" => "mpx", "dmag" => "mmag", "dmag_err" => "mmag", "dmag_bf" => "mmag",
-                                   "dmag_rms" => "mmag", "dmag_rms_bright" => "mmag")
+                                   "dmag_rms" => "mmag", "dmag_rms_bright" => "mmag", "phase_rms_y" => "mpx", "phase_rms_x" => "mpx")
 const REGISTER_MATCHES_UNITS = Dict("x" => "pix", "y" => "pix", "mag" => "mag", "dx_int" => "pix", "dy_int" => "pix", "sigma" => "pix", "sigma_total" => "pix")
 const REGISTER_STARS_UNITS = merge(Dict("ra" => "deg", "dec" => "deg"), Dict(k => "mas" for k in ("ra_err", "dec_err", "ra_err_frame", "dec_err_frame")),
                                    Dict(k => "mas / yr" for k in ("pmra", "pmdec", "pmra_err", "pmdec_err", "pmra_err_frame", "pmdec_err_frame", "pmra_data",
@@ -175,6 +175,12 @@ function register_run(ctx, u, dir)
                                                      for c in rp.motions],))...,
         "seconds_solve" => t)
     isempty(rp.check_notes) || (rec["check_notes"] = Dict{String, Any}(k => v for (k, v) in rp.check_notes))
+    # the pixel-phase check, per band: what the dithers see of a bias with sub-pixel phase after photometry image's correction
+    rec["phase"] = Dict{String, Any}(b => Dict{String, Any}(string(k) => (k === :steps ? [Dict{String, Any}(string(a) => c for (a, c) in pairs(t)) for t in v] : v)
+                                                            for (k, v) in pairs(ph)) for (b, ph) in rp.phase)
+    isempty(rp.phase) || @info "register: pixel-phase check, the bias left by band (rms over phase, y x): " *
+                               join(("$b $(round(ph.rms_y; digits = 1)) x $(round(ph.rms_x; digits = 1)) mpx" * (ph.terms == 0 ? " (not significant)" : "")
+                                     for (b, ph) in sort!(collect(rp.phase); by = first)), ", ")
     return Dict{String, Any}("register" => rec)
 end
 

@@ -137,6 +137,8 @@ full_memberships = false
 # reference_scale = true
 # reference_floor = true
 # detection_floor = true
+# phase_terms = 3                # the pixel-phase check's most harmonics (below)
+# phase_p = 0.001                # and its tests' level
 ```
 
 | Key or table | Default | Meaning |
@@ -182,12 +184,30 @@ Every map is made here, so this stage must run.
 | `memberships.parquet` | with motions and `full_memberships`, every star's probability of belonging to each of its group's populations: `star`, `population`, `probability` |
 | `images.parquet` | per image: the fit's statistics and checks (below) |
 | `matches.parquet` | every detection in the solve (below) |
-| `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), plus the resolved `exclude` list (and the file it came from, if any), the orders chosen and their held-out losses, the reference's fitted scale and floor, the plane, the time the reference is propagated to, each epoch's time range and number of images, with motions each group's number of populations and the criterion of each number tried, and the number of solves |
+| `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), plus the resolved `exclude` list (and the file it came from, if any), the orders chosen and their held-out losses, the reference's fitted scale and floor, the plane, the time the reference is propagated to, each epoch's time range and number of images, with motions each group's number of populations and the criterion of each number tried, the number of solves, and the [pixel-phase check](@ref cli_register_phase) per band (`phase`) |
 
 **Photometric offsets.** `images.parquet` always reports each image's offset from its band (`dmag`), as a check on the
 images: a large one flags an image worth looking at. With
 `[plan].apply_flux_scales = true` (the default), the plan gives each image the flux scale ``10^{-0.4\,\mathrm{dmag}}``; an image whose `dmag` is
 `NaN` gets 1, with a warning.
+
+### [The pixel-phase check](@id cli_register_phase)
+
+`photometry image` corrects each image's positions for a bias with their sub-pixel phase, measured on its reference
+stars ([the pixel-phase correction](@ref cli_astrometry_phase)). `register` checks what is left, from its own offsets
+between images, which see stars of every brightness at the phases the dithers give them. It changes nothing.
+
+- `images.parquet` gives each image's remaining bias, `phase_rms_y` and `phase_rms_x` (its rms over phase, mpx), and
+  `phase_p`, how significant it is. The record's `phase.<band>` gives each band's.
+- A band or an image whose bias is significant and above 2 mpx gets a warning. For an image, look at its record's
+  `astrometry.phase`: why it was not corrected (too few reference stars, say), or how much was. For a band whose images
+  were all corrected, part of the bias is likely the faint stars' (see [the correction's limits](@ref cli_astrometry_phase)).
+- The amplitudes depend on how the dithers move each star across the pixel: with dithers that spread each star's phases
+  widely, as in the Roman and WFC3/IR examples, they read about right; with dithers of small fractions of a pixel, or of
+  whole pixels, the check reads low or nothing.
+
+The log's "pixel-phase check" line gives each band's remaining rms. How it is computed: [the pixel-phase
+check](@ref register_phase_check).
 
 ### `astrometry/<image>.toml`
 
@@ -221,6 +241,7 @@ One row per image. Offsets are in image pixels, statistics in mpx, and each pair
 | `dmag`, `dmag_err` | mmag | the image's median magnitude offset from its stars' means over the solve's images, less the band's offset (the median over the solve's images); positive is fainter; `NaN` for an image sharing no stars within its band. An excluded image is measured against those means but enters neither |
 | `dmag_bf` | mmag | that offset over the band's brighter half minus its fainter half |
 | `dmag_rms`, `dmag_rms_bright`, `n_bright` | mmag, mmag, | robust scatter of the detections about `dmag`: all, and at S/N of 200 or more (`n_bright` of them) |
+| `phase_rms_y`, `phase_rms_x`, `phase_p` | mpx, mpx, | the [pixel-phase check](@ref cli_register_phase): the rms over phase of the first harmonic fitted to the image's detections' offsets from their stars' other detections, and the test's p-value against no bias; `NaN` below 40 detections |
 
 ### `matches.parquet`
 

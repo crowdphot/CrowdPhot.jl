@@ -5,6 +5,7 @@ using CrowdPhot.Joint: TanGrid, grid_to_world, read_options, options_table, chec
 using CrowdPhot.Sky: gaia_at_epoch
 using LinearAlgebra: norm
 using StableRNGs: StableRNG
+using SpecialFunctions: erf
 using Test
 
 const SOFA = CrowdPhot.Astrometry.SOFA
@@ -26,7 +27,8 @@ end
 # An image whose file WCS (rotated, non-square) is off by the correction `δtrue(qy, qx) -> (dy, dx)`: the sky position of a star at
 # pixel (x, y) is the WCS at (x + δx, y + δy).  Gaia (at the image's epoch, no motion) lists those sky positions.
 function synthetic(; ny = 300, nx = 500, nstar = 400, seed = 1, σpx = 0.01, σpx_claimed = σpx, σmas = 0.2, uniform = false, rotation = 25.0, aspect = 1.0, line = false, idx = 1:nstar,
-                   δtrue = (qy, qx) -> (-0.2 + 0.04qx + 0.08qy - 0.05qx^2, 0.3 + 0.1qx - 0.05qy + 0.06qx * qy), band = "F158", pixel_origin = 1)
+                   δtrue = (qy, qx) -> (-0.2 + 0.04qx + 0.08qy - 0.05qx^2, 0.3 + 0.1qx - 0.05qy + 0.06qx * qy), band = "F158", pixel_origin = 1,
+                   phase = nothing)
     rng = StableRNG(seed)
     F = TanGrid(150.0, 20.0, 0.11, ny, nx)
     c, s = cosd(rotation), sind(rotation); cy0, cx0 = (ny + 1) / 2, (nx + 1) / 2
@@ -40,6 +42,10 @@ function synthetic(; ny = 300, nx = 500, nstar = 400, seed = 1, σpx = 0.01, σp
     gaia = gaia_table(ra[idx], dec[idx]; σ = σg[idx])                     # Gaia lists the same stars
     o = pixel_origin - 1
     xs = x .+ σpx .* randn(rng, nstar); ys = y .+ σpx .* randn(rng, nstar)
+    if phase !== nothing                                                   # the detections' pixel-phase bias
+        b = [phase_bias(phase, y[i], x[i]) for i in 1:nstar]
+        ys .+= first.(b); xs .+= last.(b)
+    end
     stars = (; x = xs[idx] .+ o, y = ys[idx] .+ o, x_err = fill(σpx_claimed, length(idx)), y_err = fill(σpx_claimed, length(idx)), xy_cov = zeros(length(idx)),
              Symbol(:flux_, band) => fill(1e4, length(idx)), Symbol(:flux_err_, band) => fill(100.0, length(idx)))
     image = (; name = "synthetic", ny, nx, to_sky, band, epoch = 57388.5, observer = [1.0, 0.0, 0.0])
@@ -240,4 +246,102 @@ end
     n1 = fit_image_astrometry(st, s.gaia, s.image; options = AstrometryOptions(mag_min = Dict(:F158 => 18.0))).report.n_stars
     @test 0 < n1 < n0 && n1 <= count(>=(18.0), mags)
     @test fit_image_astrometry(st, s.gaia, s.image; options = AstrometryOptions(mag_min = Dict(:F087 => 18.0))).report.n_stars == n0
+end
+
+@testset "The pixel-phase correction" begin
+    using CrowdPhot.Astrometry: fit_phase_bias, select_phase_bias, pixel_phase, phase_rms
+    using StaticArrays: SVector, SMatrix
+    @test pixel_phase(10.3) ≈ 0.3 && pixel_phase(9.7) ≈ -0.3 && pixel_phase(0.0) == 0.0
+    @test_throws "two per harmonic" PhaseBias([0.01], [0.01])
+    b = PhaseBias([0.017, -0.006], [0.015, 0.001])
+    @test all(phase_bias(b, 100.25, 7.0) .≈ (0.017, 0.001)) && all(phase_bias(b, 3.25, 9.0) .≈ b(0.25, 0.0))
+    @test all(phase_rms(b) .≈ (sqrt((0.017^2 + 0.006^2) / 2), sqrt((0.015^2 + 0.001^2) / 2)))
+    # the image fit finds it, applies it, and keeps the map: the matches' positions are corrected
+    for pixel_origin in (1, 0)
+        s = synthetic(; ny = 2000, nx = 3000, nstar = 3000, phase = b, pixel_origin)
+        R = fit_image_astrometry(s.stars, s.gaia, s.image; pixel_origin)
+        ph = R.report.phase
+        @test ph.applied && ph.terms >= 1 && R.phase isa PhaseBias && ph.p < 1e-10
+        e = sqrt.([ph.cov[i][i] for i in 1:4])
+        @test all(abs.([ph.cy[1:2]; ph.cx[1:2]] .- [b.cy; b.cx]) .< 4 .* e) && maximum(e) < 0.003
+        @test maximum(hypot((R.map(y, x) .- s.truth(y, x))...) for (y, x) in zip(s.stars.y, s.stars.x)) < 0.02
+        # each match's position is its star's (Gaia's index here), less the bias at it
+        mt = R.report.matches
+        @test all(k -> (i = mt.source_id[k]; (by, bx) = phase_bias(R.phase, s.stars.y[i], s.stars.x[i]);
+                        mt.y[k] ≈ s.stars.y[i] - by && mt.x[k] ≈ s.stars.x[i] - bx), eachindex(mt.x))
+    end
+    # without a bias, none is applied; the record says why
+    s = synthetic(; ny = 2000, nx = 3000, nstar = 3000)
+    R = fit_image_astrometry(s.stars, s.gaia, s.image)
+    @test R.phase === nothing && !R.report.phase.applied && R.report.phase.terms == 0 && occursin("not significant", R.report.phase.reason)
+    @test length(R.report.phase.steps) == 3 && haskey(R.report.phase, :cy)
+    # off, too few stars, the error model held
+    s = synthetic(; ny = 2000, nx = 3000, nstar = 3000, phase = b)
+    @test fit_image_astrometry(s.stars, s.gaia, s.image; options = AstrometryOptions(phase_terms = 0)).report.phase.reason == "off (phase_terms = 0)"
+    held = AstrometryOptions(reference_scale = false, reference_floor = false, detection_floor = false)
+    @test occursin("not fitted (held)", fit_image_astrometry(s.stars, s.gaia, s.image; options = held).report.phase.reason)
+    s = synthetic(; idx = 1:30, phase = b)
+    @test occursin("fewer than 40", fit_image_astrometry(s.stars, s.gaia, s.image).report.phase.reason)
+    # every detection at an integer position: the phases can't determine a bias, which is no error
+    s = synthetic(; ny = 2000, nx = 3000, nstar = 3000)
+    R = fit_image_astrometry(merge(s.stars, (; y = round.(s.stars.y), x = round.(s.stars.x))), s.gaia, s.image)
+    @test R.map !== nothing && R.phase === nothing && occursin("can't determine a bias", R.report.phase.reason)
+    @test fit_phase_bias(fill(3.0, 100), fill(7.0, 100), fill(SVector(0.01, 0.0), 100), fill(SMatrix{2, 2}(1e-4, 0, 0, 1e-4), 100)) === nothing
+    @test_throws "phase_p must be between 0 and 1" check_options(AstrometryOptions(phase_p = 0.0))
+    @test_throws "phase_terms must not be negative" check_options(AstrometryOptions(phase_terms = -1))
+    # nested tests: a strong third harmonic is kept though the second is not significant; no bias, no harmonic
+    rng = StableRNG(5)
+    function residuals(bias, n; σ = 0.05)
+        y = 1 .+ 4000 .* rand(rng, n); x = 1 .+ 4000 .* rand(rng, n)
+        r = [SVector(bias === nothing ? (0.0, 0.0) : phase_bias(bias, y[j], x[j])) .+ σ .* SVector(randn(rng), randn(rng)) for j in 1:n]
+        return y, x, r, [SMatrix{2, 2}(σ^2, 0, 0, σ^2) for _ in 1:n]
+    end
+    b3 = PhaseBias([0.017, -0.006, 0, 0, 0.01, 0], [0.015, 0.001, 0, 0, -0.01, 0])
+    sel = select_phase_bias(residuals(b3, 8000)...)
+    @test sel.terms == 3 && sel.steps[2].p > 1e-3 && all(abs.(sel.fit.bias.cy .- b3.cy) .< 0.003)
+    @test select_phase_bias(residuals(nothing, 8000)...).terms == 0
+    # the first harmonic's test gates the rest: a third harmonic alone is not a correction
+    b3only = PhaseBias([0, 0, 0, 0, 0.01, 0], [0, 0, 0, 0, -0.01, 0])
+    sel = select_phase_bias(residuals(b3only, 8000)...)
+    @test sel.terms == 0 && sel.steps[3].p < 1e-10
+    # what a PSF's sampling holds: harmonics below half its oversampling
+    using CrowdPhot.Astrometry: phase_harmonics, psf_harmonics
+    @test [psf_harmonics(s) for s in (2, 3, 4, 5, 6, 8)] == [0, 1, 1, 2, 2, 3] && psf_harmonics((4, 6)) == 1
+    @test phase_harmonics(b3, 1).cy == b3.cy[1:2] && phase_harmonics(b3, 0) === nothing && phase_harmonics(b, 3).cy == b.cy
+    @test length(select_phase_bias(residuals(b, 50)...; max_terms = 3).steps) == 1      # 50 stars: one harmonic's 40 at most
+    f = fit_phase_bias(residuals(b, 8000)...)
+    @test f.dof == 4 && all(abs.([f.bias.cy; f.bias.cx] .- [b.cy; b.cx]) .< 4 .* sqrt.([f.cov[i, i] for i in 1:4]))
+end
+
+@testset "shift_phases" begin
+    using CrowdPhot.PSF: ImagePSF, GriddedPSFModel, evaluate, evaluate_fg, shift_phases
+    import ConstructionBase
+    # an undersampled ePSF: a Gaussian of 0.6 px sigma integrated over the pixel, sampled at oversampling 4
+    os = 4; h = 40; c = h + 1
+    g1(t) = (erf((t + 0.5) / (sqrt(2) * 0.6)) - erf((t - 0.5) / (sqrt(2) * 0.6))) / 2
+    P = ImagePSF([g1((i - c) / os) * g1((j - c) / os) for i in 1:(2h + 1), j in 1:(2h + 1)]; oversampling = os)
+    @test shift_phases(P, (φy, φx) -> (0.0, 0.0)).data ≈ P.data
+    b = PhaseBias([0.017, -0.006], [0.015, 0.001])
+    Pp = shift_phases(P, b)
+    function gn(M, img)
+        y, x, f = 4.0, 4.0, 1.0
+        for _ in 1:20
+            m = ConstructionBase.setproperties(M, (; y, x, flux = f, bkg = 0.0))
+            A = zeros(3, 3); r = zeros(3)
+            for j in axes(img, 2), i in axes(img, 1)
+                v, gr = evaluate_fg(m, i, j); J = collect(gr[1:3]); A .+= J * J'; r .+= J .* (img[i, j] - v)
+            end
+            d = A \ r; y += d[1]; x += d[2]; f += d[3]
+        end
+        return y, x
+    end
+    # a star rendered with P lands b(φ) less far with Pp: exactly at the PSF's sampled phases, within a fifth of b between
+    for (φy, φx, tol) in ((0.25, -0.25, 1e-3), (0.0, 0.25, 1e-3), (0.125, -0.375, 0.2 * 0.018))
+        m = ConstructionBase.setproperties(P, (; y = 4 + φy, x = 4 + φx, flux = 1.0, bkg = 0.0))
+        img = [evaluate(m, i, j) for i in 1:7, j in 1:7]
+        y, x = gn(Pp, img); by, bx = b(φy, φx)
+        @test abs(y - (4 + φy - by)) < tol && abs(x - (4 + φx - bx)) < tol
+    end
+    G = GriddedPSFModel([P, P, P, P], [1.0, 1.0, 100.0, 100.0], [1.0, 100.0, 1.0, 100.0])
+    @test all(n.data ≈ Pp.data for n in shift_phases(G, b).psfs)
 end

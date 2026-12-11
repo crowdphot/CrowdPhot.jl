@@ -16,7 +16,8 @@ const FOLDS = 5; const BLOCKS = 8
 The options of the astrometric fits, the keys of the configuration's `[astrometry]` table
 (docs/src/cli/astrometry.md), with its defaults; `max_order` is the per-image fit's default, 3.  `mag_min` is a
 `Dict` from band (a `Symbol`) to the brightest magnitude used; a band it lacks is not cut.  `order` is `:auto` or a
-fixed order from 0 to $MAX_ORDER.
+fixed order from 0 to $MAX_ORDER.  `phase_terms` and `phase_p` are the per-image fit's pixel-phase correction: the most
+harmonics per axis (0 turns it off) and the level of the tests that choose them ([`fit_image_astrometry`](@ref)).
 """
 Base.@kwdef struct AstrometryOptions
     snr_min::Float64 = 50.0
@@ -32,6 +33,8 @@ Base.@kwdef struct AstrometryOptions
     reference_scale::Bool = true
     reference_floor::Bool = true
     detection_floor::Bool = true
+    phase_terms::Int = 3
+    phase_p::Float64 = 0.001
 end
 
 """
@@ -61,6 +64,8 @@ function Joint.check_options(o::AstrometryOptions)
     for k in (:coarse_rad, :clip_tol, :isolation_px)
         getfield(o, k) >= 0 || throw(ArgumentError("$k must not be negative, not $(getfield(o, k))"))
     end
+    o.phase_terms >= 0 || throw(ArgumentError("phase_terms must not be negative, not $(o.phase_terms)"))
+    0 < o.phase_p < 1 || throw(ArgumentError("phase_p must be between 0 and 1, not $(o.phase_p)"))
     return nothing
 end
 
@@ -448,15 +453,24 @@ and photometry_image.md, step 4).  `image` is a loader's image (or its metadata)
 4. The error model, a scale on Gaia's covariance and one isotropic floor (`reference_scale`, `reference_floor` or
    `detection_floor`), is fitted once on all matches by REML; with it held, the order is chosen by held-out stars;
    then the chosen order is fitted with its own error model, with clipping at `clip`.
+5. The pixel-phase correction (`phase_terms` > 0): [`fit_phase_bias`](@ref) on the kept matches' residuals from the
+   map, weighted by their covariances under the error model, its harmonics chosen by nested tests at `phase_p`
+   ([`select_phase_bias`](@ref)), from none to `phase_terms`. When at least one is kept,
+   the matches are moved by `-b(φ)` and step 4 is done again. It is not tested when the error model was not fitted
+   (its terms held by the options or by few stars) or the map rests on fewer than 10 stars per coefficient.
 
-Returns the [`AstrometricMap`](@ref), in `pixel_origin`, or `nothing` with no matches, and
+Returns the [`AstrometricMap`](@ref), in `pixel_origin`, or `nothing` with no matches, `phase`, the
+[`PhaseBias`](@ref) when it was applied (else `nothing`), which the image's positions and PSF should take, and
 `report`, the statistics `record.toml` holds: the matches, stars used, the coarse offset (`(dy, dx)` px, as a correction), the
 order and how it was chosen (`:auto`, `:fixed`, or `:fallback` when no order could be solved with every fold left
 out), the held-out table (`cv`: each order's mean loss, its standard error, and held-out rms in y and x), the scale and
 floor and how they were found (`error_model`: `:fitted`, `:held` by the options, `:few` stars, `:dof`,
 `:degenerate`, or `:not_converged`), the clipped rms in y and x, whether clipping stopped short (`clip_stopped`: its
 next round would have left fewer stars than coefficients, with a warning), the map's error over the image
-([`map_error`](@ref)), the per-match table (`matches`), and the warnings given.
+([`map_error`](@ref)), the per-match table (`matches`, its positions and offsets corrected for the phase bias when it
+was applied), the phase correction (`phase`: `applied`, the harmonics kept, `terms`, and why none, `reason`; when tested, the
+coefficients `cy`, `cx` (with one harmonic when none was kept), their covariance `cov`, `chi2`, `dof`, `p`, the rms over
+phase `rms_y`, `rms_x`, px, and each nested test, `steps`), and the warnings given.
 """
 function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = AstrometryOptions(), reference::GaiaDR3Reference = GaiaDR3Reference(),
                               pixel_origin::Integer = 1, observer = image.observer,
@@ -465,7 +479,7 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
     name = String(image.name); ny, nx = Int(image.ny), Int(image.nx); band = String(image.band); to_sky = image.to_sky
     isfinite(image.epoch) || throw(ArgumentError("image $name: the astrometric fit needs the image's epoch, which its file does not give"))
     warnings = String[]
-    warn!(msg) = (push!(warnings, msg); @warn "image $name: $msg")
+    warn!(msg) = msg in warnings || (push!(warnings, msg); @warn "image $name: $msg")      # once each: step 4 can run twice
 
     # 1. Gaia on the image's pixels (1-based, as `to_sky`), with its covariance in (y, x) px², and on the frame, a
     # tangent plane at the image's scale, where distances are angles whatever the pixels' shape
@@ -509,7 +523,7 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
     report = (; image = name, n_reference = length(G), n_stars = length(sel), n_matched = length(pairs), coarse_offset = Tuple(Jc * -s0))
     if isempty(pairs)
         warn!("no star matches the reference: no astrometric correction")
-        return (; map = nothing, report = merge(report, (; reason = "no matches", warnings)))
+        return (; map = nothing, phase = nothing, report = merge(report, (; reason = "no matches", warnings)))
     end
     st = [sel[i] for (i, _) in pairs]
     d = [G[j] - V2(ys[k], xs[k]) for ((_, j), k) in zip(pairs, st)]
@@ -526,14 +540,48 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
     (; k, how, w, cv, status) = fit_offsets(X, d, Cgm, Cr, block, K, o; warn!, name)
     used = length(w.keep)
 
+    # 5. the pixel-phase correction: fitted to the kept matches' residuals (each detection minus where the map puts its
+    # reference star: the bias's sign) after the map, which it is orthogonal to, its harmonics chosen by nested tests;
+    # when significant, the matches are moved by -b and step 4 is done again
+    yd = ys[st] .- s; xd = xs[st] .- s                     # the detections, in pixel_origin (a phase is the same in any)
+    phase = (; applied = false, terms = 0, reason = "")
+    pb = nothing; sel = nothing
+    if o.phase_terms == 0
+        phase = (; applied = false, terms = 0, reason = "off (phase_terms = 0)")
+    elseif !(status in (:fitted, :degenerate))            # :degenerate holds the scale and fits the floor
+        phase = (; applied = false, terms = 0, reason = "the error model was not fitted ($status)")
+    elseif used < FEW_STARS * 4
+        phase = (; applied = false, terms = 0, reason = "$used stars, fewer than $(FEW_STARS * 4) ($FEW_STARS per coefficient)")
+    else
+        kk = w.keep; Xk0 = view(X, 1:nterms(k), :)
+        sel = select_phase_bias(yd[kk], xd[kk], [-(d[j] - predict(Xk0, w.β, j)) for j in kk], [w.a * Cgm[j] + Cr[j] + w.v * I2 for j in kk];
+                                max_terms = o.phase_terms, p = o.phase_p, min_per_coefficient = FEW_STARS)
+        sel.fit === nothing && (phase = (; applied = false, terms = 0, reason = "the stars' phases can't determine a bias (too few distinct phases)"))
+    end
+    if sel !== nothing && sel.fit !== nothing
+        f = sel.fit; applied = sel.terms > 0
+        ry, rx = phase_rms(f.bias)
+        phase = (; applied, terms = sel.terms,
+                 reason = applied ? "" : "not significant (the first harmonic's p = $(round(first(sel.steps).p; sigdigits = 3)), phase_p = $(o.phase_p))",
+                 cy = f.bias.cy, cx = f.bias.cx, cov = [f.cov[i, :] for i in axes(f.cov, 1)], chi2 = f.chi2, dof = f.dof, p = f.p,
+                 rms_y = ry, rms_x = rx, steps = sel.steps)
+        if applied
+            pb = f.bias
+            d = [d[j] + V2(phase_bias(pb, yd[j], xd[j])...) for j in 1:n]
+            (; k, how, w, cv, status) = fit_offsets(X, d, Cgm, Cr, block, K, o; warn!, name)
+            used = length(w.keep)
+        end
+    end
+
     p = nterms(k); Xk = view(X, 1:p, :)
     m = AstrometricMap(pixel_origin, k, mf.y0, mf.x0, mf.h, w.β[1:p], w.β[(p + 1):(2p)], inv(w.F))   # β is cy, then cx
     res = [d[j] - predict(Xk, w.β, j) for j in 1:n]
     kept = falses(n); kept[w.keep] .= true
     rms = [sqrt(mean(res[j][c]^2 for j in w.keep)) for c in 1:2]
-    matches = (; y = ys[st] .- s, x = xs[st] .- s, dy = first.(d), dx = last.(d), used = kept,
+    corr = pb === nothing ? fill((0.0, 0.0), n) : [phase_bias(pb, yd[j], xd[j]) for j in 1:n]
+    matches = (; y = yd .- first.(corr), x = xd .- last.(corr), dy = first.(d), dx = last.(d), used = kept,
                chi2 = [chi2(res[j], w.a * Cgm[j] + Cr[j] + w.v * I2) for j in 1:n], source_id = gaia.source_id[gi[[j for (_, j) in pairs]]])
     report = merge(report, (; n_used = used, order = k, order_choice = how, cv = cv.table, scale = w.a, floor = sqrt(w.v), error_model = status,
-                            rms_y = rms[1], rms_x = rms[2], clip_stopped = w.stopped, map_error = map_error(m, ny, nx), matches, warnings))
-    return (; map = m, report)
+                            rms_y = rms[1], rms_x = rms[2], clip_stopped = w.stopped, map_error = map_error(m, ny, nx), matches, phase, warnings))
+    return (; map = m, phase = pb, report)
 end

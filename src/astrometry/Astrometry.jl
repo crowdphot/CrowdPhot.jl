@@ -16,18 +16,20 @@ import LinearAlgebra
 using LinearAlgebra: BLAS, LAPACK, cholesky, cholesky!, diag, dot, det, eigen, inv, logdet, mul!, norm, tr, Symmetric, UpperTriangular, issuccess
 import SparseArrays
 import SOFA
+import SpecialFunctions
 using StaticArrays: MMatrix, SMatrix, SVector
 using Statistics: mean, median, quantile
 import TOML
 
-export AstrometricMap, AstrometryOptions, GaiaDR3Reference, RegisterOptions, register_images, fit_image_astrometry, corrected_to_sky, offset_covariance, write_astrometry, read_astrometry
+export AstrometricMap, AstrometryOptions, PhaseBias, phase_bias, GaiaDR3Reference, RegisterOptions, register_images, fit_image_astrometry, corrected_to_sky, offset_covariance, write_astrometry, read_astrometry
 
 include("map.jl")
+include("phase.jl")
 include("fit.jl")
 include("register.jl")
 
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :poly_terms, :map_error, :observer_position, :gaia_years))
+    eval(Expr(:public, :poly_terms, :map_error, :observer_position, :gaia_years, :fit_phase_bias, :select_phase_bias, :phase_harmonics, :psf_harmonics, :pixel_phase, :phase_rms))
 end
 
 end

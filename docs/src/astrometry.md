@@ -78,6 +78,74 @@ observer_position
 gaia_years
 ```
 
+### [The pixel-phase correction](@id astrometry_phase)
+
+The per-image fit's step 5 ([the CLI's description](@ref cli_astrometry_phase)).
+
+An image's fitted positions can be off by ``b(φ_y, φ_x)``, a function of each star's sub-pixel phase
+``φ = p - \mathrm{round}(p)`` along each axis ([`pixel_phase`](@ref CrowdPhot.Astrometry.pixel_phase), the same in any
+integer pixel origin). The effective PSF fixes where a star sits at each phase, and one image's pixels can't tell that
+convention from a shifted one: moving every star by ``b(φ)`` and the PSF to match leaves the pixels nearly unchanged.
+A PSF refined from one image keeps its starting PSF's convention (the refinement's `:moment` gauge holds each phase
+sub-lattice's first moments at the reference's). It differs from the data's only through the PSF's transfer at 1 cycle
+per pixel and above, where the pixel's response vanishes: in bands whose optics reach less than that, every PSF places
+stars alike. The reference's positions don't depend on the image's pixels, so its residuals measure ``b``.
+
+The bias is modeled as ``b_y = \sum_{k=1}^{K} a_k \sin 2πkφ_y + c_k \cos 2πkφ_y``, and likewise ``b_x`` in ``φ_x``
+([`PhaseBias`](@ref)), with no constant term: a constant offset is the map's. It is fitted to the kept matches'
+residuals from the map (each detection minus where the map puts its reference star), weighted by each match's
+covariance under the fitted error model ([`fit_phase_bias`](@ref CrowdPhot.Astrometry.fit_phase_bias)), after the map:
+the phases are effectively random over the detector, so ``b`` is orthogonal to the map's polynomial (on the M13
+example, fitting the two together changed ``b`` by under 0.2 mpx).
+
+The number of harmonics is chosen by nested tests. With ``K`` harmonics, ``T_K = \hat c^\mathsf{T} F \hat c`` (``F`` the coefficients' information) is how
+much the fit's ``χ^2`` drops from no bias. Each harmonic, up to `phase_terms` and while there are 10 stars per
+coefficient, is tested given those below it: the drop it brings, ``T_K - T_{K-1}``, is ``χ^2``-distributed with 4
+degrees of freedom when it is zero ([`select_phase_bias`](@ref CrowdPhot.Astrometry.select_phase_bias)). The first
+harmonic's test decides whether there is a correction at all, at `phase_p`, so that with no bias a correction comes in
+a fraction `phase_p` of images (0.1% of 3,000 simulated, at 0.001). Only then are higher harmonics kept, up to the
+highest one significant at `phase_p` with any below it, since a higher harmonic can matter where a lower one doesn't.
+The first harmonic dominates: in Roman's F087 the second and third are under a sixth of it. The tests are not made,
+and the report says why, when the map's error model was not fitted (its terms held by the options or by few stars,
+whose stated errors can't support a test), when the map rests on fewer than 40 stars, or when the stars' phases can't
+determine a harmonic (all at nearly one phase).
+
+When a correction is applied, the matches are moved by ``-b(φ)`` and the map is fitted again (its order chosen again); the result's
+`phase` is the [`PhaseBias`](@ref) for the image's positions, which [`phase_bias`](@ref) evaluates at a position. The
+CLI moves every catalog source by it (its position errors unchanged: a fixed offset per source, not part of the
+measurement) and writes the PSF shifted with [`shift_phases`](@ref CrowdPhot.PSF.shift_phases):
+``P'(Δ) = P(Δ - b(φ(Δ)))``, each sample standing for the phase of a star seen at that offset from a pixel's center.
+The PSF holds the correction at its sampled phases (4 per axis at oversampling 4) and its interpolant carries it between
+them, rendering a first harmonic about 12% low midway: a star fitted with it lands within about a tenth of the bias of
+the corrected catalog position. Harmonic ``k`` needs more than ``2k`` samples per pixel (at oversampling 4,
+``\sin 4πφ`` is zero at every sampled phase and ``\sin 6πφ`` takes ``-\sin 2πφ``'s values), so the PSF takes only the
+harmonics below half its oversampling ([`psf_harmonics`](@ref CrowdPhot.Astrometry.psf_harmonics),
+[`phase_harmonics`](@ref CrowdPhot.Astrometry.phase_harmonics)).
+
+How many reference stars the test needs depends on their precision, which it takes from each match's covariance. With Gaia
+DR3 about 10 years from its epoch in a crowded field (M13, residuals near 0.1 px per star), an F087 bias of 0.017 px
+is found with about 300 stars or more. The number needed grows as the square of each star's residual: with residuals
+three times smaller (0.03 px), about 30 stars would suffice, though the test is never made on fewer than 40.
+
+The bias also depends on a star's brightness, by a few mpx between S/N 100 and S/N 1000 (in WFC3/IR's
+F110W, −14 mpx faint and −9 bright before the correction; in Roman's F087 the other way). A faint star's fit weighs its
+pixels about evenly, a bright star's by its own Poisson noise, and a PSF whose per-phase structure is wrong biases the
+two differently; effects that grow with flux, such as the brighter-fatter effect, may add to it. The correction is one
+function of phase per image, fitted to the reference's stars, which are mostly bright: where they are much brighter than
+most of the image's stars, it leaves part of the faint stars' bias, or adds a little where the faint stars had none
+(about 2 to 3 mpx in WFC3/IR's F160W). [`register`'s check](@ref register_phase_check) sees every brightness.
+
+```@docs
+PhaseBias
+phase_bias
+CrowdPhot.Astrometry.fit_phase_bias
+CrowdPhot.Astrometry.select_phase_bias
+CrowdPhot.Astrometry.phase_harmonics
+CrowdPhot.Astrometry.psf_harmonics
+CrowdPhot.Astrometry.pixel_phase
+CrowdPhot.Astrometry.phase_rms
+```
+
 ## [Registering many images](@id register)
 
 [`register_images`](@ref) takes each image's catalog, its metadata (a loader's `load_metadata`), and its map from the
@@ -222,6 +290,35 @@ and the populations' means adds. The solve estimates the maps and the means with
 covariance: the inverse of its normal equations after the stars are eliminated, under its gauge. Each star's frame part
 is that covariance carried to the star through how its estimate depends on them. It is nearly the same for neighboring
 stars, so it does not average down over a set of stars.
+
+### [The pixel-phase check](@id register_phase_check)
+
+The per-image fit corrects each image's positions for a [pixel-phase bias](@ref astrometry_phase) measured on its
+reference stars. `register_images` checks what is left, from data that correction did not use: each detection's offset
+from the mean of its star's other detections, which the dithers put at other phases (the report's `phase` per band, and
+`phase_rms_y`, `phase_rms_x`, `phase_p` per image in `images`).
+
+- Each offset is weighted by its detection's covariance with its band's median floor, not its image's (a
+  bias inflates its own image's floor, which would weigh that image down and hide it), plus the covariance of the other
+  detections' mean it is taken from.
+- Per image, it fits the first harmonic and gives its rms over phase per axis and its test's p-value against no bias.
+  Per band (its images in the solve), it gives the harmonics chosen by the same nested tests as the correction's (`phase_terms`,
+  `phase_p`), with the coefficients, ``T`` and its p-value, the rms over phase per axis (mpx), each test, the detections
+  used, and the floor they were weighted with.
+- A band or an image whose bias is significant at `phase_p` and above 2 mpx rms over phase on either axis gets a warning
+  (2 mpx is about half the astrometric floor of the best bands in the Roman and WFC3/IR examples). With ``10^4`` or more precise
+  detections the test finds a fraction of a mpx, so the threshold decides. The p-values treat the offsets as independent,
+  though those of one star share its other detections: with noisy detections or few distinct phases they can let
+  through a spurious warning now and then. A band's fit averages its images, so an image the correction missed shows
+  in its own columns more clearly than in its band's.
+- The check sees only what the dithers can. An offset is a detection's bias less its star's other detections', and the fit models
+  only the first, so the amplitudes depend on how the dithers place each star's phases and are not calibrated measures
+  of the bias left. A bias a star has alike in every image cancels: with dithers of small fractions of a pixel, or of
+  whole pixels, the check reads low or nothing. With two images half a pixel apart, the first harmonic reads double.
+  With dithers that spread each star's phases widely (the mean resultant length of a star's phases 0.2 to 0.5 in the
+  Roman and WFC3/IR examples), it reads about right.
+
+The check changes nothing: no catalog, PSF, or map.
 
 ### The API
 
