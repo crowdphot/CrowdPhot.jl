@@ -57,18 +57,24 @@ end
 # `wings`' non-round structure beyond the PSF table's box `box` (`_psf_box`): less its median in each half-pixel radius
 # bin, clipped at 0, and zero within the box.
 function _spike_table(wings::ImagePSF, box)
-    A = Float64.(wings.data)
-    bin = [round(Int, 2hypot(_native(wings, i, j)...)) + 1 for i in axes(A, 1), j in axes(A, 2)]
-    p = sortperm(vec(bin)); vals = vec(A)[p]; bins = vec(bin)[p]
-    med = zeros(maximum(bins)); k = 1
-    while k <= length(bins)
-        k1 = k
-        while k1 < length(bins) && bins[k1 + 1] == bins[k]; k1 += 1; end
-        med[bins[k]] = median!(view(vals, k:k1)); k = k1 + 1
+    W = wings.data
+    bin(i, j) = round(Int, 2hypot(_native(wings, i, j)...)) + 1
+    # the values grouped by bin in one counting pass, not a sort of the whole table (~13M samples for a Roman extended
+    # PSF, whose sort's index arrays were ~0.5 GB per table); a bin's median depends only on its values.  The farthest
+    # bin is a corner's
+    nb = maximum(bin(i, j) for i in (firstindex(W, 1), lastindex(W, 1)), j in (firstindex(W, 2), lastindex(W, 2)))
+    cnt = zeros(Int, nb + 1)
+    for j in axes(W, 2), i in axes(W, 1); cnt[bin(i, j) + 1] += 1; end
+    start = cumsum(cnt)                                   # bin b's values: start[b] + 1 : start[b + 1]
+    vals = Vector{Float64}(undef, length(W)); next = copy(start)
+    for j in axes(W, 2), i in axes(W, 1)
+        b = bin(i, j); next[b] += 1; vals[next[b]] = W[i, j]
     end
-    for j in axes(A, 2), i in axes(A, 1)
+    med = [start[b] < start[b + 1] ? median!(view(vals, (start[b] + 1):start[b + 1])) : 0.0 for b in 1:nb]
+    A = similar(W, Float64)
+    for j in axes(W, 2), i in axes(W, 1)
         dy, dx = _native(wings, i, j)
-        A[i, j] = box[1] <= dy <= box[2] && box[3] <= dx <= box[4] ? 0.0 : max(A[i, j] - med[bin[i, j]], 0.0)
+        A[i, j] = box[1] <= dy <= box[2] && box[3] <= dx <= box[4] ? 0.0 : max(Float64(W[i, j]) - med[bin(i, j)], 0.0)
     end
     return A
 end
