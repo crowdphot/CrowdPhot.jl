@@ -261,6 +261,24 @@ spike_chain(c) = findall(i -> abs(c.u[i] - 100) < 1.5 && 15 < abs(c.v[i] - 100) 
     @test !isempty(fc) && all(>(0.5), c2.spike_ratio[fc])
     # a table's offsets in native px, its axes' oversampling (x, y) apart
     @test J._native(ImagePSF(ones(21, 41); oversampling = (2, 1)), 21, 41) == (10.0, 10.0)
+    # the sparse render's lists: per phase, the samples above the floor at their native offsets, largest first
+    A1 = zeros(5, 5); A1[3, 3] = 1.0; A1[4, 4] = 2.0
+    dys, dxs, vs = J._phase_lists(A1, ImagePSF(ones(5, 5)), 0.5)
+    @test vs == [[2.0, 1.0]] && dys == [Int32[1, 0]] && dxs == [Int32[1, 0]]
+    dys, dxs, vs = J._phase_lists(ones(5, 5), ImagePSF(ones(5, 5); oversampling = 2), 0.5)
+    # along each axis phase 0 reads samples 1, 3, 5 and phases ±1 (half a pixel either way) both read 2, 4
+    @test length(vs) == 9 && sum(length, vs) == (3 + 2 + 2)^2
+    @test all(p -> all(abs.(dys[p]) .<= 1) && all(abs.(dxs[p]) .<= 1), 1:9)
+    # a source's phase and anchor pick, for each pixel near it, the table's sample nearest that pixel: integer and
+    # fractional origins (an even-sized table's), odd and even oversampling
+    for os in (1, 2, 3, 4), oy in (31.0, 30.5, 30.8)
+        φ = oy - round(oy); h = os ÷ 2
+        @test all(range(10.0, 11.0; length = 97) .+ 1e-3) do y
+            p, py, _ = J._spike_phase(y, 5.0, Int32(os), Int32(1), φ, 0.0)
+            q = Int(p) - 1 - h
+            all(dy -> round(Int, oy) - q + os * dy == round(Int, oy + os * (py + dy - y)), -3:3)
+        end
+    end
     # the structure is left out wherever the PSF's table reaches, a rectangle too: a feature 15 px along the rows of a
     # 21 x 41 table is the fit's, not unmodeled
     Wf = zeros(61, 61); Wf[31, 46] = 1.0; wf = ImagePSF(Wf)
