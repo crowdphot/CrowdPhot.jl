@@ -1022,6 +1022,13 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
             @test_throws msg CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "msys.toml")))
         end
         CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => epsf)
+        # spike_ratio: the image carries its CRDS ePSF's extended PSF, and the catalog the column; the synthetic PSF has no
+        # light beyond its table, so no source has any from the spikes
+        write(joinpath(dir, "spike.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"run_spike\"") * "[loop]\nmax_iter = 2\n[photometry.image]\ncolumns = [\"spike_ratio\"]\n")
+        code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "spike.toml"))))
+        @test code == 0 || (println(text); false)
+        scat, _ = read_catalog(joinpath(dir, "run_spike", "photometry", "image", "r01_wfi02_f146_cal", "catalog.parquet"))
+        @test !isempty(scat.spike_ratio) && all(==(0), scat.spike_ratio)
         # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
         # is asked (resolving a date or "latest" is CRDSClient's)
         ctx(c) = (write(joinpath(dir, "ctx.toml"), BASE * "[images.roman]\ncrds_context = \"$c\"\n"); CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "ctx.toml"))))
@@ -1220,6 +1227,9 @@ end
             @test_throws "[photometry.image].columns: \"$c\" is not available for one image: $why" run_stage(stage, withcols("[\"$c\"]"; run = "run_bad"))
         end
         @test_throws "[photometry.image].columns: column bkg_shift needs options.background_covariance = true" run_stage(stage, withcols("[\"bkg_shift\"]"; run = "run_bad"))
+        # spike_ratio needs an extended PSF, which only the Roman loader has
+        @test_throws "image f01_flt: [photometry.image].columns asks for spike_ratio, which needs an extended PSF model; only the Roman loader has one" run_stage(stage,
+            withcols("[\"spike_ratio\"]"; run = "run_bad"))
         # epoch: allowed with a warning, the image's on every row; an image without one is an error before any fit
         code, text = capture(() -> run_stage(stage, withcols("[\"epoch\"]"; run = "run_epoch")))
         @test code == 0 && occursin("\"epoch\" writes the image's epoch on every row", text)
@@ -1710,6 +1720,10 @@ end
     @test gm["bad_pixels"] == mask && gm["bad_pixels_hash"] == file_hash(mask) && !haskey(gm, "error_map")
     write(mask, "mask v2")
     @test_throws "stale" run_stage(stage, load_config(joinpath(gdir, "g.toml")))
+    # spike_ratio needs an extended PSF, which only Roman images have: a run without one stops at plan
+    write(joinpath(gdir, "spike.toml"), read(joinpath(gdir, "g.toml"), String) * "[photometry.joint]\ncolumns = [\"spike_ratio\"]\n")
+    @test_throws "[photometry.joint].columns asks for spike_ratio, which needs an extended PSF model; only the Roman loader has one" run_stage(stage,
+        load_config(joinpath(gdir, "spike.toml")); mode = :rerun)
     # with an astrometric reference, an image without a map (no register, none from photometry image) is an error naming it
     write(joinpath(dir, "ref.toml"), toml * "[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
     @test_throws "image $(names[1]) has no astrometric map" run_stage(stage, load_config(joinpath(dir, "ref.toml")); mode = :rerun)
@@ -1781,6 +1795,26 @@ end
         @test code == 0 && occursin("0 of its units", text)
         @test_throws "--cell 2: no cell 2 in this run" run_stage(joint, cfg(); unit = (:cell, "2"))
         @test_throws "--cell \"first\": no cell of that name" run_stage(joint, cfg(); unit = (:cell, "first"))
+        # spike_ratio: each Roman image carries its CRDS ePSF's extended PSF (asked of CRDS as its "epsf"), and the catalog the
+        # column; the synthetic PSF has no light beyond its table, so no source has any from the spikes
+        write(joinpath(dir, "spike.toml"), replace(toml, "run_dir = \"run\"" => "run_dir = \"run_spike\"", "columns = [\"flux_forced\"]" => "columns = [\"spike_ratio\"]"))
+        sp = load_config(joinpath(dir, "spike.toml"))
+        asked = []
+        with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> (push!(asked, reftypes); Dict("apcorr" => APCORR, "epsf" => epsf))) do
+            for st in (plan, joint)
+                code, text = capture(() -> run_stage(st, sp))
+                @test code == 0 || (println(text); false)
+            end
+        end
+        sc_, _ = read_catalog(joinpath(dir, "run_spike", "photometry", "joint", "cells", only(p.cell_names), "catalog.parquet"))
+        @test length(sc_.u) == 18 && all(==(0), sc_.spike_ratio) && any(r -> "epsf" in r, asked)
+        # which of the CRDS file's PSFs are the wings: the plan's record of [photometry.image.psf]'s choice, an input of it
+        ps = CrowdPhot.Joint.read_plan(joinpath(dir, "run_spike", "plan", region))
+        @test all(im -> sort(collect(keys(im.meta["wings_choice"]))) == ["ipc", "pixel_integration"], ps.images)
+        @test haskey(TOML.parsefile(joinpath(dir, "run_spike", "plan", "record.toml"))["inputs"], "wings choice $(names[1])")
+        # a change to that choice makes the plan stale
+        write(joinpath(dir, "spike_noipc.toml"), read(joinpath(dir, "spike.toml"), String) * "[photometry.image.psf]\nipc = false\n")
+        @test_throws r"the plan is stale.*input wings choice r01_wfi02_f146_cal: changed"s run_stage(joint, load_config(joinpath(dir, "spike_noipc.toml")))
         # the format is the stage's option: changed, the cell is stale; redone in ASDF, keeping its tile's working files
         write(joinpath(dir, "asdf.toml"), toml * "format = \"asdf\"\nkeep_tiles = true\n")
         @test_throws r"1 finished unit is stale.*format: \"fits\" → \"asdf\""s run_stage(joint, load_config(joinpath(dir, "asdf.toml")))

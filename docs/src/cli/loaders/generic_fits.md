@@ -107,6 +107,11 @@ from the chosen bits first, written as a file `bad_pixels` names. A loader for t
 A mask or error map from a file, not an HDU of the image's file, is one of the image's inputs: its content hash is in
 the record of each stage that loads the image, so changing the file makes those images' results stale.
 
+## `spike_ratio`
+
+Not supported. The loader has no extended model of the PSF, so asking for the catalog's
+`spike_ratio` ([Diffraction spikes](@ref joint_spike_ratio)) for its images is an error.
+
 ## In Julia
 
 The loader is the `CrowdPhot.GenericFITS` submodule; its keyword arguments are the keys above.

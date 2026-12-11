@@ -123,6 +123,8 @@ end
 # its extended PSF is grafted on and how far, as the plan records it and `photometry joint` reads the file again
 psf_choice(p) = Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
                                   "pixel_integration" => string(p.pixel_integration), "extended" => p.extended, "extent" => p.extent)
+# Which of a CRDS ePSF file's extended PSFs are spike_ratio's wings, from the same settings
+wings_choice(p) = Dict{String, Any}("ipc" => p.ipc, "pixel_integration" => string(p.pixel_integration))
 
 function plan_psf_path(ctx, im, md)
     p = replace(ctx.settings.psf, "{name}" => im.name)
@@ -162,6 +164,12 @@ function plan_resolve!(ctx)
         end
     end
     gopts = s.generic === nothing ? (;) : generic_metadata_options(s.generic)
+    # spike_ratio needs an extended PSF, which only the Roman loader has (its CRDS ePSF's): a run with no Roman image
+    # can never give it (a run with some gives it for the Roman bands)
+    if "spike_ratio" in s.columns && !any(im -> (s.loader == "auto" ? CrowdPhot.image_loader(im.path) : Symbol(s.loader)) === :roman, s.images)
+        cli_error("[photometry.joint].columns asks for spike_ratio, which needs an extended PSF model; only the Roman loader has one (its CRDS " *
+                  "ePSF's extended PSF), and the run has no Roman image")
+    end
     fhash = Dict{String, String}()                       # images may share a PSF file: each hashed once
     out["images"] = map(s.images) do im
         loader = s.loader == "auto" ? CrowdPhot.image_loader(im.path) : Symbol(s.loader)
@@ -187,6 +195,11 @@ function plan_resolve!(ctx)
         if cal["psf_format"] == "roman"
             cal["psf_choice"] = psf_choice(first(psf_start_settings(ctx.cfg)))
             inputs["psf choice $(im.name)"] = toml_hash(cal["psf_choice"])
+        end
+        # spike_ratio's wings, a Roman image's CRDS ePSF's extended PSF, whatever PSF file the fit reads: which of its PSFs
+        if "spike_ratio" in s.columns && loader === :roman
+            cal["wings_choice"] = wings_choice(first(psf_start_settings(ctx.cfg)))
+            inputs["wings choice $(im.name)"] = toml_hash(cal["wings_choice"])
         end
         if mfile !== nothing
             isfile(mfile) || cli_error("image $(im.name): register's map $(repr(mfile)) is not found; rerun register")

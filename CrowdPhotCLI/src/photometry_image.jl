@@ -344,6 +344,10 @@ function resolve_images!(s)
         "epoch" in s.columns && md !== nothing && isnan(md.epoch) &&
             cli_error("image $(im.name): [photometry.image].columns asks for \"epoch\", and its file gives no time for it" *
                       (generic ? " (the time keys of [images.generic_fits])" : ""))
+        # spike_ratio needs an extended PSF, which only a Roman image has (its CRDS ePSF's)
+        "spike_ratio" in s.columns && loader != "roman" &&
+            cli_error("image $(im.name): [photometry.image].columns asks for spike_ratio, which needs an extended PSF model; only the Roman " *
+                      "loader has one (its CRDS ePSF's extended PSF), and this image's loader is $loader")
         md === nothing || md.band === nothing || push!(bands, md.band)
         q = f isa AbstractDict ? get(f, md.band, nothing) : f
         generic && q === nothing && p.model === nothing &&
@@ -556,8 +560,9 @@ function image_stage_run(ctx, u, dir)
         if roman
             md = get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name)
             model === nothing && p.file !== nothing && pf === nothing && @info "  band $(md.band) is not in [photometry.image.psf].file: starting from its CRDS ePSF"
-            # the CRDS ePSF: the start, or the bootstrap's wings (its extended PSF)
-            context, refs = roman_references(r, md.meta, (model === nothing && pf === nothing) || (p.bootstrap !== nothing && p.extended) ? ["epsf"] : String[])
+            # the CRDS ePSF: the start, the bootstrap's wings, or spike_ratio's (its extended PSF)
+            context, refs = roman_references(r, md.meta, (model === nothing && pf === nothing) || (p.bootstrap !== nothing && p.extended) ||
+                                                         "spike_ratio" in s.columns ? ["epsf"] : String[])
             img = load_roman_image(r, im.path, refs)
         elseif wfc3
             context, refs = nothing, Dict{String, String}()
@@ -590,7 +595,10 @@ function image_stage_run(ctx, u, dir)
         σ == (0.0, 0.0) || (psf = CrowdPhot.PSF.broaden(psf, σ))
     end
     detector = get(img, :detector, nothing)
-    ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
+    # spike_ratio's wings: the CRDS ePSF's extended PSF (resolve_images! has checked the image is Roman's)
+    ext = "spike_ratio" in s.columns ?
+          CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = p.ipc ? "psf" : "psf_noipc", pixel_integration = Symbol(p.pixel_integration)) : nothing
+    ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch, wings = ext)
     frame = CrowdPhot.Joint.TanGrid([ji])
     dev = device!(ctx)
     o = s.options
@@ -618,7 +626,7 @@ function image_stage_run(ctx, u, dir)
               "at oversampling $(B.report.oversampling)$(bl === nothing ? "" : ", band limit $(round(bl; sigdigits = 3)) cycles/px")" *
               (haskey(boot, "heldout") ? "; held-out χ²/dof: " * join(("$k $(round(v; sigdigits = 3))" for (k, v) in sort!(collect(boot["heldout"]))), ", ") : "")
         psf = B.psf
-        ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
+        ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch, wings = ext)
     end
     # the loader's calibration of the PSF the fit starts from, for total fluxes (Roman's, WFC3/IR's; none for a generic
     # image), unless its table turns it off ([images.<loader>].total_fluxes = false: the PSF's own normalization)
@@ -628,7 +636,7 @@ function image_stage_run(ctx, u, dir)
     pc = cal.calibration
     if pc !== nothing
         psf = cal.psf
-        ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch)
+        ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch, wings = ext)
         lo, hi = round.(extrema(pc.node_scale); digits = 4)
         @info "  PSF calibrated for total fluxes: each node scaled to $(round(pc.encircled_energy; digits = 4)) within $(round(pc.radius; digits = 4))\" on the sky, $(pc.table)'s " *
               "encircled energy there (by $lo to $hi)"
