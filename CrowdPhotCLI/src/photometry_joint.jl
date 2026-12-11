@@ -43,8 +43,9 @@ function plan_input_changes(ctx, rec, plans)
     end
     hashes = Dict{String, String}()
     fh(f) = isfile(f) ? get!(() -> file_hash(f), hashes, f) : "(missing)"
-    # a CRDS ePSF's choice of its PSFs, as [photometry.image.psf] gives it now
-    choice = toml_hash(psf_choice(first(psf_start_settings(ctx.cfg))))
+    # a CRDS ePSF's choice of its PSFs, and of spike_ratio's wings, as [photometry.image.psf] gives them now
+    p0 = first(psf_start_settings(ctx.cfg))
+    choice = toml_hash(psf_choice(p0)); wchoice = toml_hash(wings_choice(p0))
     now = Dict{String, Any}()
     for k in keys(old)
         if startswith(k, "image ")
@@ -52,6 +53,8 @@ function plan_input_changes(ctx, rec, plans)
             now[k] = haskey(s.images, n) ? image_hash(rd, s.images[n]) : "(not in [images].list)"
         elseif startswith(k, "psf choice ")
             now[k] = choice
+        elseif startswith(k, "wings choice ")
+            now[k] = wchoice
         elseif k == "register images"
             now[k] = fh(joinpath(rd, "register", "images.parquet"))
         else
@@ -142,15 +145,25 @@ joint_inputs(ctx, u) = Dict{String, Any}("tiles" => sort(ctx.settings.cache[:whe
 # Image `name` of cell `J` (`read_cell`'s), as the fit takes it: loaded with the run's loader options (equal to the
 # plan's, as the plan is current), its PSF file from the plan read and calibrated for total fluxes as photometry image
 # does, its map applied before the file's WCS, and its flux scale the loader's times the plan's.  Also its catalog facts.
-function joint_image(ctx, entry, cal)
+# `wings`: a Roman image carries its CRDS ePSF's extended PSF as `wings` (for the spike_ratio column), shared by the images
+# of one file and choice of it.
+function joint_image(ctx, entry, cal; wings::Bool = false)
     s = ctx.settings; rd = ctx.run_dir
     path = entry.path
     isfile(path) || cli_error("image $(entry.name): the file $(repr(path)) is not found")
     loader = s.loader == "auto" ? string(CrowdPhot.image_loader(path)) : s.loader
     refs = Dict{String, String}()
+    ext = nothing
     img = if loader == "roman"
         md = CrowdPhot.load_metadata(path; loader = :roman)
-        _, refs = roman_references(s.roman, md.meta, String[])
+        _, refs = roman_references(s.roman, md.meta, wings ? ["epsf"] : String[])
+        if wings                                         # which of the file's PSFs: the plan's choice (plan_resolve!)
+            c = cal["wings_choice"]
+            k = (refs["epsf"], c["ipc"], c["pixel_integration"])
+            ext = get!(get!(() -> Dict{Any, Any}(), s.cache, :wings), k) do
+                CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = c["ipc"] ? "psf" : "psf_noipc", pixel_integration = Symbol(c["pixel_integration"]))
+            end
+        end
         load_roman_image(s.roman, path, refs)
     elseif loader == "wfc3ir"
         load_wfc3ir_image(s.wfc3ir, path)
@@ -171,7 +184,8 @@ function joint_image(ctx, entry, cal)
     calibrate = loader == "roman" ? s.roman.total_fluxes : loader == "wfc3ir" ? s.wfc3ir.total_fluxes : true
     calibrate && (psf = CrowdPhot.calibrate_psf(psf, img; loader = Symbol(loader)).psf)
     to_sky = haskey(cal, "map") ? corrected_to_sky(read_astrometry(joinpath(rd, cal["map"])).map, img.to_sky) : img.to_sky
-    ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, to_sky; band = img.band, flux_scale = img.flux_scale * cal["flux_scale"], img.epoch)
+    ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, to_sky; band = img.band, flux_scale = img.flux_scale * cal["flux_scale"], img.epoch,
+                                    wings = ext)
     zs = get(img, :zeropoint_source, nothing)
     haskey(refs, "abvegaoffset") && (zs = "the AB-Vega offset of $(basename(refs["abvegaoffset"]))")
     return ji, (; band = img.band, flux_unit = img.flux_unit, mag_system = img.mag_system, zeropoint = img.zeropoint, zeropoint_source = zs)
@@ -199,7 +213,7 @@ function joint_cell!(ctx, w)
         haskey(loaded, im.name) && continue
         entry = get(ctx.settings.images, im.name, nothing)
         entry === nothing && cli_error("image $(im.name) is in the plan and not in [images].list: run plan again")
-        ji, f = joint_image(ctx, entry, im.meta)
+        ji, f = joint_image(ctx, entry, im.meta; wings = :spike_ratio in J.columns)
         loaded[im.name] = (; cal = want[im.name], image = ji, facts = f)
     end
     images = Dict{String, CrowdPhot.Joint.JointImage}(n => x.image for (n, x) in loaded)

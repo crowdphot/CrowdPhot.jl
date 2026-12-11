@@ -657,6 +657,10 @@ out, and naming them is an error. So is naming `flux_forced` (each image's own f
 `position_steps` (each image's own position step). `epoch` gives the image's epoch on every row, which the catalog's
 metadata already holds once: it is allowed, with a warning, and an image without an epoch is then an error.
 
+`spike_ratio` flags the chains of faint sources that bright stars' diffraction spikes leave beyond the PSF's extent
+([Diffraction spikes](@ref joint_spike_ratio)). It needs an extended model of the PSF, which the image's loader provides;
+each loader's page says whether it supports `spike_ratio`. Asking for it for an image whose loader does not is an error.
+
 ### [The PSF refinement's files](@id cli_photometry_image_refine)
 
 `psf_stars.parquet` holds one row per star of the last refinement step: its `source_id` in the catalog, its PSF

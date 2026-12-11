@@ -75,6 +75,9 @@ The image's starting PSF is chosen by the stage that fits it, `[photometry.image
 Anderson's STDPSF. Its cutoff for the band prior is the filter's, from HST's 2.4 m aperture, the larger pixel axis
 (0.1354″), and the filter's short-wavelength edge.
 
+**`spike_ratio`: not yet supported.** The loader has no extended model of the PSF yet, so asking for the catalog's
+`spike_ratio` ([Diffraction spikes](@ref joint_spike_ratio)) for its images is an error.
+
 ## [Validation](@id cli_wfc3ir_validation)
 
 The tests behind the loader's choices, on real data; nothing here is needed to use the loader. The data are ten

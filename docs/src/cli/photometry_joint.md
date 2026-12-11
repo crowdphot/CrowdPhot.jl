@@ -189,6 +189,11 @@ A cell no image reaches, which happens only when the target names cells or an ar
 holding only its record, with status `uncovered`. A cell whose images have no usable pixel in it has the same, with
 status `empty`.
 
+With `spike_ratio` in `[photometry.joint].columns`, each image whose loader supports it (each loader's page says) carries
+an extended model of its PSF, and the catalog has `spike_ratio`, which flags the chains of faint sources along bright
+stars' diffraction spikes ([Diffraction spikes](@ref joint_spike_ratio)). `plan` stops if no image of the run has one. In a
+run that mixes loaders, the ratio describes the bands whose images have one, and it is `NaN` where none of those reaches.
+
 ### `forced.parquet`
 
 With `:flux_forced` in `[photometry.joint].columns`: one row per source and image, with the source's flux measured in

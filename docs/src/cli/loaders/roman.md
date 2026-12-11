@@ -44,6 +44,11 @@ The image's starting PSF is chosen by the stage that fits it, `[photometry.image
 on to 45 px (`extended`, `extent`). Its cutoff for the band prior is
 its filter's, from Roman's aperture, its pixel scale, and the filter's short-wavelength edge ([Roman tools](@ref roman)).
 
+**`spike_ratio`: supported.** With `spike_ratio` among a stage's `columns`, the image also carries its CRDS ePSF's whole
+extended PSF, for the IPC and pixel integration that `[photometry.image.psf]` chooses. The catalog's `spike_ratio` uses
+it to flag the chains of faint sources along bright stars' diffraction spikes beyond the grafted extent
+([Diffraction spikes](@ref joint_spike_ratio)).
+
 **Total fluxes.** A PSF fit measures the light the PSF holds. Most library PSFs are *not* normalized such that a PSF fit
 with that model will give a true, total flux. Our implementation uses reference data to calibrate the fluxes so that
 they are returned as totals when `total_fluxes = true` (the default). In this mode, the PSF a fit starts from is scaled,
