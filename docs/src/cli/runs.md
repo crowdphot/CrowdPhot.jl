@@ -127,6 +127,15 @@ total size; removing them is a separate command, run on request (planned). Until
 all its units (no unit flag) gives the number of its orphaned outputs and their size in its summary line, when it
 has any.
 
+## [Memory](@id cli_memory)
+
+`photometry joint` also holds Julia's own memory to `[plan].max_memory` when that budget is the host's memory. That is
+the CPU budget on the CPU, and the GPU budget on a Metal GPU, which shares the host's memory. A CUDA or AMD GPU has
+memory of its own, so there no such limit is set. The limit makes Julia's garbage collector reclaim unused memory
+sooner as Julia's memory nears the budget, and GPU buffers are not counted in it. A limit given with Julia's
+`--heap-size-hint` option or `JULIA_HEAP_SIZE_HINT` is kept instead. Each tile's record states the limit it ran with as
+`heap_limit`.
+
 ## Plan files
 
 The plan's pixel positions are 1-based indices, unlike the [output convention](@ref cli) of the catalogs: the `rows`
