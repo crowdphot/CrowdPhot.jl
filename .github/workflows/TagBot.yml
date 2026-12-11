@@ -4,6 +4,11 @@ on:
     types:
       - created
   workflow_dispatch:
+# the repository's default token is read-only: TagBot needs to write to create releases
+permissions:
+  contents: write
+  issues: read
+  pull-requests: read
 jobs:
   TagBot:
     if: github.event_name == 'workflow_dispatch' || github.actor == 'JuliaTagBot'
