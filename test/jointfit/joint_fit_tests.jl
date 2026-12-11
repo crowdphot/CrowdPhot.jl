@@ -483,9 +483,14 @@ end
     @test bt[1, 1] ≈ bt[2, 1] rtol = 0.02
     @test J.blend_terms(jd, s.sc, 2 .* data, s.sc.weight, θ1[1:2, :], θ1[3:4, :])[1:2, 1] ≈ [bt[1, 1], 2 * bt[2, 1]]
     @test J.blend_terms(jd, s.sc, -data, s.sc.weight, θ1[1:2, :], θ1[3:4, :])[2, 1] == 0
-    # both images count; with the star's pixel masked in every image none does (the loop then does not gate)
+    # both images count; with the star's pixel masked in every image both still do, weighted equally (by their band
+    # weights alone): the model is rendered in masked pixels too, so a fitted star's core still gates its fragments
     @test bt[3, 1] == 2
-    @test J.blend_terms(jd, s.sc, data, zero(s.sc.weight), θ1[1:2, :], θ1[3:4, :])[:, 1] == [0, 0, 0]
+    bt0 = J.blend_terms(jd, s.sc, data, zero(s.sc.weight), θ1[1:2, :], θ1[3:4, :])
+    @test bt0[3, 1] == 2 && bt0[2, 1] > 0
+    @test bt0[1, 1] ≈ bt0[2, 1] rtol = 0.02
+    # where no image covers the position, nothing counts (the loop then does not gate)
+    @test J.blend_terms(jd, s.sc, data, s.sc.weight, [-50.0; -50.0;;], θ1[3:4, :])[:, 1] == [0, 0, 0]
     # the peak of the map sits on the star
     pk = J.find_peaks((; ν = Array(m.ν), snm = Array(m.snm)); floor = 5.0, dedup = 3.0)
     @test length(pk.y) >= 1
@@ -521,6 +526,34 @@ end
     two(y2, x2) = J.wing_gate((; y = [10.0, y2], x = [10.0, x2], ν = [100.0, 15.0]), (; W, h = 2, K = 1); rcore = 0.5)
     @test two(12.0, 10.0) == [true, true]           # offset (2, 0): NaN, kept
     @test two(10.0, 12.0) == [true, false]          # offset (0, 2): 15 < 2 * 100 * 0.1, gated
+    # in a masked core only the first peak in pk's order (find_peaks': the most significant) is kept, not the largest ν,
+    # which a saturated star's own peak need not have; peaks in no core, or in different cores, are kept
+    @test J.one_per_core(Int32[0, 0, 1, 2]) == [true, true, true, true]
+    @test J.one_per_core(Int32[1, 0, 1, 2, 1, 2]) == [true, true, false, true, false, false]
+end
+
+@testset "masked cores" begin
+    # three images of one band on one frame: a disc masked in all of them (a saturated core), a pixel masked in one only
+    # (a defect a dither moves off), and a disc masked in two of the three (a core that saturates in two)
+    frame = TanGrid(80.0, -69.0, 0.11, 60, 60)
+    w = [ones(50, 50) for _ in 1:3]
+    for (k, wk) in enumerate(w), i in 1:50, j in 1:50
+        hypot(i - 15, j - 15) <= 3 && (wk[i, j] = 0)                     # disc A, every image
+        k <= 2 && hypot(i - 35, j - 30) <= 2 && (wk[i, j] = 0)            # disc B, two of three
+        k == 1 && (i, j) == (40, 10) && (wk[i, j] = 0)                    # one pixel, one image
+    end
+    psf = CircularGaussianPRF(y = 0, x = 0, fwhm = 2.0, flux = 1, bkg = 0)
+    imgs = [JointImage(zeros(50, 50), w[k], psf, affine_sky(frame, 0.0, [5.0, 5.0]); band = :A) for k in 1:3]
+    sc = JointScene(imgs, frame)
+    cores = J.masked_cores(sc)
+    # frame (u, v) = image (y, x) + (5, 5): disc A about (20, 20), disc B about (40, 35)
+    a = J.core_of(cores, 20.0, 20.0); b = J.core_of(cores, 40.0, 35.0)
+    @test a != 0 && b != 0 && a != b && length(unique(values(cores))) == 2
+    @test count(==(a), values(cores)) == count(p -> hypot(p[1] - 15, p[2] - 15) <= 3, Iterators.product(1:50, 1:50))
+    @test J.core_of(cores, 45.0, 15.0) == 0                                # the one-image defect is no core
+    @test J.core_of(cores, 24.0, 20.0) == a && J.core_of(cores, 25.0, 20.0) == 0   # a core's edge: its neighbors, no farther
+    # an image with no masked pixel has no core
+    @test isempty(J.masked_cores(JointScene([JointImage(zeros(50, 50), ones(50, 50), psf, affine_sky(frame, 0.0, [5.0, 5.0]); band = :A)], frame)))
 end
 
 @testset "detection banks are shared between images with identical inputs" begin
