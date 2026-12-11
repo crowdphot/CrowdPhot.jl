@@ -11,7 +11,7 @@ using ASDF
 using Dates: DateTime
 import GWCS
 import Logging
-using Statistics: median
+using Statistics: median, median!
 using StaticArrays: SVector
 using StructArrays: StructArray
 
