@@ -10,7 +10,8 @@ Run it after `crowdphot register config.toml`. Writes figures/register.pdf, five
 2. Relative astrometry against S/N: each detection minus the mean of its star's other detections, by band, with the
    scatter in S/N bins and the error the solve gives the detections.
 3. The same residuals in detail, per band: their 2-D distributions in three S/N ranges, each image's offset per S/N
-   bin, and the offset against the sub-pixel phase.
+   bin, and the offset against the sub-pixel phase, with the pixel-phase correction photometry image removed (dashed)
+   and register's check of what is left.
 4. The same residuals across the detector: the median per cell, as arrows. Structure that remains is distortion the
    maps don't model.
 5. Against Gaia DR3, before and after register: the Gaia-matched detections through photometry image's maps (each
@@ -150,6 +151,35 @@ def clipped_stats(d, clip=3.0):
     return dk.mean(axis=0), dk.std(axis=0), len(dk)
 
 
+def harmonics(c, phi):
+    """A pixel-phase bias's value at phases `phi` along one axis: sum over k of c[2k-2] sin 2 pi k phi + c[2k-1] cos 2 pi k phi."""
+    c = np.asarray(c)
+    return sum(c[2 * k] * np.sin(2 * np.pi * (k + 1) * phi) + c[2 * k + 1] * np.cos(2 * np.pi * (k + 1) * phi) for k in range(len(c) // 2))
+
+
+def phase_corrections(imgs):
+    """Per band: the pixel-phase correction photometry image applied, as functions of phase along y and x (px), the mean
+    over the band's images (an image without a correction counts as none); how many images had one and with how many
+    harmonics; and register's check of what is left (its record's `phase.<band>`, or None)."""
+    reg = {}
+    f = os.path.join(REG, "record.toml")
+    if os.path.isfile(f):
+        with open(f, "rb") as fh:
+            reg = tomllib.load(fh).get("register", {}).get("phase", {})
+    out = {}
+    for b, g in imgs.groupby("band"):
+        cys, cxs, terms = [], [], []
+        for name in g.image:
+            with open(os.path.join(RUN, "photometry", "image", name, "record.toml"), "rb") as fh:
+                ph = tomllib.load(fh).get("astrometry", {}).get("phase", {})
+            if ph.get("applied"):
+                cys.append(ph["cy"]); cxs.append(ph["cx"]); terms.append(ph["terms"])
+        n = len(g)
+        mean = lambda cs, n=n: (lambda phi: sum(harmonics(c, phi) for c in cs) / n)    # n bound now: the band's own count
+        out[b] = dict(y=mean(cys), x=mean(cxs), applied=len(terms), n=n, terms=terms, check=reg.get(b))
+    return out
+
+
 def page_distributions(pdf, m, imgs, order):
     """The WFC3/IR examples' layout: per band, the (δx, δy) distributions in three S/N ranges, each image's offset per
     S/N bin, and the offset against the sub-pixel phase."""
@@ -157,6 +187,7 @@ def page_distributions(pdf, m, imgs, order):
     edges = np.array([SNR_MIN, 100, 200, 400, 800, np.inf])
     xc = np.array([1.4 * edges[i] if np.isinf(edges[i + 1]) else np.sqrt(edges[i] * edges[i + 1]) for i in range(len(edges) - 1)])
     floor = dict(zip(imgs.image, imgs.floor))
+    corr = phase_corrections(imgs)
     sn = lambda lo, hi: f"S/N ≥ {lo:g}" if np.isinf(hi) else f"S/N {lo:g}-{hi:g}"
     fig, axs = plt.subplots(6, len(order), figsize=(4.4 * len(order), 24), constrained_layout=True, squeeze=False)
     for k, b in enumerate(order):
@@ -198,14 +229,23 @@ def page_distributions(pdf, m, imgs, order):
             ax.set_title(f"{lab}: rms over images per S/N bin " + " / ".join(f"{x:.1f}" for x in spread), fontsize=9)
         ax = axs[5, k]
         pe = np.linspace(-0.5, 0.5, 9); pc = (pe[:-1] + pe[1:]) / 2
-        for v, pos, lab, col in ((dy, d.y.values, "δy vs y phase", "royalblue"), (dx, d.x.values, "δx vs x phase", "darkorange")):
+        cb = corr[b]; fine = np.linspace(-0.5, 0.5, 101)
+        for v, pos, lab, col, a in ((dy, d.y.values, "δy vs y phase", "royalblue", "y"), (dx, d.x.values, "δx vs x phase", "darkorange", "x")):
             ph = pos - np.round(pos)
             med = [np.median(v[(ph >= pe[q]) & (ph < pe[q + 1])]) if ((ph >= pe[q]) & (ph < pe[q + 1])).sum() >= 20 else np.nan for q in range(8)]
             ax.plot(pc, med, "o-", color=col, label=lab, ms=4)
+            if cb["applied"]:
+                ax.plot(fine, 1e3 * cb[a](fine), "--", color=col, lw=1, label=f"removed by photometry image ({a})")
         ax.axhline(0, color="gray", ls=":")
         ax.set_xlabel("sub-pixel phase (px)"); k == 0 and ax.set_ylabel("median offset (mpx)")
-        ax.set_title(f"{b}: by phase along the same axis", fontsize=9)
-        k == 0 and ax.legend(fontsize=8, loc="lower left")
+        ks = sorted(set(cb["terms"]))           # the harmonics each corrected image kept: one count, or how many images kept each
+        hk = ("" if not ks else f", {ks[0]} harmonic{'s' if ks[0] > 1 else ''}" if len(ks) == 1 else
+              " (" + ", ".join(f"{cb['terms'].count(t)} with {t}" + (f" harmonic{'s' if t > 1 else ''}" if i == 0 else "")
+                               for i, t in enumerate(sorted(ks, key=lambda t: -cb["terms"].count(t)))) + ")")
+        chk = cb["check"]
+        chk = "" if chk is None else f"\nleft (register's check): rms {chk['rms_y']:.1f}, {chk['rms_x']:.1f} mpx (y, x)" + ("" if chk["terms"] else ", not significant")
+        ax.set_title(f"{b}: by phase along the same axis\ncorrected in {cb['applied']} of {cb['n']} images{hk}{chk}", fontsize=9)
+        ax.legend(fontsize=7, loc="best")
     fig.suptitle("register: relative astrometry, each detection minus the mean of its star's other detections (used detections, image px)", fontsize=13)
     fig.text(0.5, -0.01, f"Rows 1-3: each used detection (S/N ≥ {SNR_MIN:.0f}) minus the weighted mean of its star's other used detections, in its "
              "image's pixels, by S/N (2-D histogram, log counts; red cross: the 3σ-clipped mean). The quoted σ is the catalog's\nposition error for "
@@ -213,7 +253,9 @@ def page_distributions(pdf, m, imgs, order):
              "follows which images fill the range); the total\nadds the two in quadrature, the error model's per-detection error. For a correct "
              "error model the clipped rms is a little above it. Rows 4-5: each image's median offset per S/N bin (at least 20 detections) "
              "minus the band's mean, one line per image.\nRow 6: the median offset in 8 bins of the detection's sub-pixel phase along the same "
-             "axis. 1 mpx = 0.11 mas.", ha="center", va="top", fontsize=10)
+             "axis (solid), after photometry image's pixel-phase correction; dashed, the correction it removed, the mean over the band's images "
+             "(an image without one counts as zero).\nThe titles give how many images it corrected and register's check of the bias left "
+             "(its rms over phase). 1 mpx = 0.11 mas.", ha="center", va="top", fontsize=10)
     pdf.savefig(fig, bbox_inches="tight"); plt.close(fig)
 
 
