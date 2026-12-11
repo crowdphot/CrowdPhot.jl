@@ -267,7 +267,8 @@ SExtractor's star/galaxy discriminant, in the joint fit's pooled form. With the 
 ```math
 \mathrm{spread\_model} = \frac{\sum f_e w_i G_i c_i}{\sum f_e w_i P_i c_i} - \frac{\sum f_e^2 w_i P_i G_i}{\sum f_e^2 w_i P_i^2},
 ```
-over the fit boxes of every image (pooled) or of a band's images (`:spread_model_b`). It is near 0 for a point
+over the fit boxes of every image (pooled) or of a band's images (`:spread_model_b`). The disk's kernel extends
+`fit_rad` pixels or the FWHM rounded up, whichever is smaller, from its center. It is near 0 for a point
 source, positive for an extended one, and negative for a source sharper than the PSF. Its error comes from the pixel
 noise, ``\sigma_i^2 = 1/w_i``, propagated through the ratio.
 
