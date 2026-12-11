@@ -26,7 +26,7 @@ function joint_settings(cfg::Config)
     roman = s.loader in ("auto", "roman") ? first(roman_loader_settings(cfg)) : nothing
     wfc3ir = s.loader in ("auto", "wfc3ir") ? first(wfc3ir_loader_settings(cfg)) : nothing
     return (; images = Dict(im.name => im for im in s.images), loader = s.loader, roman, wfc3ir, generic = s.generic, plan_record = plan_rec,
-            reference = s.reference, apply = s.apply, format, keep_tiles, cache = Dict{Symbol, Any}()),
+            reference = s.reference, apply = s.apply, format, keep_tiles, budgets = s.budgets, cache = Dict{Symbol, Any}()),
            Dict{String, Any}("photometry.joint" => Dict{String, Any}("format" => format))
 end
 
@@ -234,6 +234,33 @@ function joint_cell!(ctx, w)
     return c[:cell]
 end
 
+# [plan].max_memory's budget as a soft limit on Julia's heap, which the GC otherwise lets grow without bound (Julia 1.12's
+# default limit is 2 PiB): garbage from a fit's large host arrays could take the process past a job's memory before the
+# GC runs.  The budget of the kind the process runs on, where it is the host's memory: the CPU's, and a Metal GPU's,
+# which shares it.  A CUDA or AMD GPU's budget is its own memory, which says nothing of the host's: no limit.  A limit
+# the user set (--heap-size-hint, JULIA_HEAP_SIZE_HINT) is kept.  Returns the limit set, or nothing.
+function heap_limit!(kind::Symbol, budgets; user_set::Bool = Base.JLOptions().heap_size_hint != 0 || haskey(ENV, "JULIA_HEAP_SIZE_HINT"))
+    k = kind === :cpu ? "cpu" : kind === :metal ? "gpu" : nothing
+    b = k === nothing ? Inf : Float64(get(budgets, k, Inf))
+    (user_set || !isfinite(b)) && return nothing
+    lim = set_heap_limit!(round(UInt64, b))
+    lim === nothing || @info "  Julia's heap limited to $(Base.format_bytes(lim)) ([plan].max_memory's $k budget)"
+    return lim
+end
+
+# The limit --heap-size-hint sets, through the runtime's exported jl_gc_set_max_memory (gc-interface.h: "Sets a soft
+# limit to Julia's heap"), which both of Julia's collectors implement.  It is not a documented Julia API: if a later
+# Julia drops it, a warning, and the run goes on without a limit.  Returns the limit read back, or nothing.
+function set_heap_limit!(bytes::UInt64)
+    try
+        ccall(:jl_gc_set_max_memory, Cvoid, (UInt64,), bytes)
+        return ccall(:jl_gc_get_max_memory, UInt64, ())
+    catch err
+        @warn "could not limit Julia's heap to [plan].max_memory (the runtime's jl_gc_set_max_memory): $(sprint(showerror, err)); running without a limit"
+        return nothing
+    end
+end
+
 # Tile `k` of the cell `w` fitted and saved in its working folder `wdir` (`write_tile`), with what the cell's outputs and
 # record need beside the fit: its place, the pixels it read, the device, and the flux unit, magnitude system and
 # zeropoint of each band it fitted.  A tile no image has a usable pixel in is saved as `empty.toml` alone.
@@ -255,7 +282,8 @@ function joint_fit_tile(ctx, w, k, wdir)
     q = findfirst(==(dev.kind === :cpu ? "cpu" : "gpu"), ctx.settings.cache[:kinds])
     meta = Dict{String, Any}("core" => [[first(r), last(r)] for r in t.core], "padded" => [[first(r), last(r)] for r in t.padded],
                              "cutouts" => [Dict{String, Any}("name" => c.name, "rows" => [first(c.rows), last(c.rows)], "cols" => [first(c.cols), last(c.cols)]) for c in t.cutouts],
-                             "device" => dev.name, "device_memory" => dev.total_memory, (q === nothing ? () : ("memory_estimate" => t.mem_ests[q],))...)
+                             "device" => dev.name, "device_memory" => dev.total_memory, (q === nothing ? () : ("memory_estimate" => t.mem_ests[q],))...,
+                             (lim -> lim === nothing ? () : ("heap_limit" => Int(lim),))(get(ctx.settings.cache, :heap_limit, nothing))...)
     if R === nothing
         @info "  empty: no image has a usable pixel in it"
         tmp = joinpath(dirname(wdir), "." * basename(wdir) * ".tmp-" * randstring(8))     # as write_tile names its own
@@ -347,6 +375,9 @@ function joint_run(ctx, u, dir)
         @info "photometry joint $(w.cell): uncovered, no image reaches it"
         return Dict{String, Any}("status" => "uncovered", "cell" => cell)
     end
+    # once per process, before any tile is read or fitted (run_unit has resolved the device); a reused tile's record keeps
+    # the limit it was fitted with
+    get!(() -> heap_limit!(device!(ctx).kind, s.budgets), s.cache, :heap_limit)
     plan = s.cache[:plans][w.region]
     cell["plan_hash"] = plan.hash
     @info "photometry joint $(w.cell) (cell $(w.number)): $(length(w.tiles)) tile$(length(w.tiles) == 1 ? "" : "s")"

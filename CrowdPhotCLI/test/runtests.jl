@@ -1784,6 +1784,7 @@ end
         tr = only(rec["tiles"])
         @test rec["cell"]["number"] == 1 && rec["cell"]["region"] == region && rec["cell"]["plan_hash"] == p.hash && rec["status"] == "finished"
         @test tr["hash"] == t.hash && tr["status"] == "fitted" && !tr["reused"] && sort([c["name"] for c in tr["cutouts"]]) == names && haskey(tr, "memory_estimate")
+        @test !haskey(tr, "heap_limit")                                  # no [plan].max_memory: Julia's heap is left unlimited
         @test rec["sources"]["kept"] == 18 && rec["inputs"]["tiles"] == [t.hash] && rec["options"]["photometry.joint"]["format"] == "fits"
         # finished: skipped, whichever flag selects it (the cell's number or name); --task over the cells
         for flags in ((;), (; unit = (:cell, "1")), (; unit = (:cell, cell)), (; unit = (:task, "1/1")))
@@ -1898,6 +1899,25 @@ end
 end
 
 # The examples' configurations are what users copy: they must stay valid as the stages are built (no data needed).
+@testset "photometry joint: Julia's heap limited to [plan].max_memory" begin
+    getmax() = ccall(:jl_gc_get_max_memory, UInt64, ())
+    old = getmax()
+    try
+        # the budget of the kind the process runs on, where it is the host's memory: the CPU's, a Metal GPU's
+        @test (@test_logs (:info, r"Julia's heap limited to 8.000 GiB \(\[plan\].max_memory's cpu budget\)") CrowdPhotCLI.heap_limit!(:cpu, Dict("cpu" => 8.0 * 2^30); user_set = false)) == UInt64(8) << 30
+        @test getmax() == UInt64(8) << 30
+        @test CrowdPhotCLI.heap_limit!(:metal, Dict("gpu" => 4.0 * 2^30); user_set = false) == UInt64(4) << 30 && getmax() == UInt64(4) << 30
+        # not a CUDA or AMD GPU's (its own memory), nor without a budget, nor over the user's own limit: unchanged
+        ccall(:jl_gc_set_max_memory, Cvoid, (UInt64,), old)
+        for (kind, budgets, user) in ((:cuda, Dict("gpu" => 4.0 * 2^30), false), (:amdgpu, Dict("gpu" => 4.0 * 2^30), false),
+                                      (:cpu, Dict("cpu" => Inf), false), (:cpu, Dict("cpu" => 8.0 * 2^30), true))
+            @test CrowdPhotCLI.heap_limit!(kind, budgets; user_set = user) === nothing && getmax() == old
+        end
+    finally
+        ccall(:jl_gc_set_max_memory, Cvoid, (UInt64,), old)
+    end
+end
+
 @testset "examples' configurations" begin
     for cfg in (joinpath(@__DIR__, "..", "..", "examples", "roman", "cli", "m13", "config.toml"),)
         code, text = capture(() -> check(cfg))
