@@ -556,7 +556,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         throw(ArgumentError("psf_refine star_selection = :flagged needs an initial_catalog with a psf_star column"))
     products = _check_run_args(o, products, coadd_options)
     request = catalog_request(columns, o)
-    _check_epochs(images, request)
+    _check_epochs(images, request); _check_wings(images, request)
     t_setup = @elapsed begin
         sc = JointScene(images, frame; backend, T)
         _check_bands(sc.bands, request)
@@ -867,10 +867,11 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         rendered = true
         σ = Float64.(marginal_errors(Σ)); uv_cov = Float64.(Σ[1, 2, :])
         nimg = Array(lin.nimg)
-        if any(k -> _OPTIONAL_STATS[k].group !== :bkgcov, request)
+        if any(k -> _OPTIONAL_STATS[k].group ∉ (:bkgcov, :spike), request)
             q = _joint_statistics(_statistics_host(st, fp, request), sc, θh, request, o, st.offs; epochs = [im.epoch for im in st.images])
             merge!(stats, q.stats); forced = q.forced; t_statistics = q.t
         end
+        :spike_ratio in request && (t_statistics += @elapsed (stats[:spike_ratio] = _spike_ratio(st, θh, σ, o)))
         fp === lin.fp || foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
         free!(lin)
     end

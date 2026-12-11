@@ -384,7 +384,7 @@ function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; t
         plan, lats = _plan_tiles(_footprints(images), frame, [im.psf for im in images]; tile_size, overlap, options, products, coadd_options,
                                  product_eltype, backend, T, columns)
         bands = plan.bands
-        _check_bands(bands, plan.columns); _check_epochs(images, plan.columns)
+        _check_bands(bands, plan.columns); _check_epochs(images, plan.columns); _check_wings(images, plan.columns)
         K = o.detection.detection_oversampling; grid = oversample(frame, K)
         prods = _assembly(plan.products, images, bands, grid, plan.product_eltype)
         results = []; tiles = []
@@ -441,7 +441,8 @@ they may run in any order and in separate processes.
 Returns `fit_joint_multipass`'s result with `tile` (`k`), `images` (the indices of the parents
 fitted), `t_cutout` (the reads' time) and `catalog` replaced by the tile's whole catalog on the
 plan's frame: every source the fit kept, over the padded tile, in `fit_joint_multipass`'s columns for
-the plan's `bands` (`NaN` for a band the tile lacks), `u, v` on the frame, plus `tile` and `depth`,
+the plan's `bands` (`NaN` for a band the tile lacks, and `spike_ratio` `NaN` in a tile none of whose images carries
+`wings`), `u, v` on the frame, plus `tile` and `depth`,
 the signed distance (frame px) of the source inside the tile's core, negative in the ring.  `forced`
 numbers its images as the plan does, and `image_names` names them.  The
 products are the tile's own, on its padded tile.  `hash` is the tile's identity hash when the plan
@@ -470,10 +471,14 @@ function fit_tile(plan, k::Integer, images::Union{AbstractVector{<:JointImage}, 
         (size(im.data) == pim.dims && im.band == pim.band) ||
             throw(ArgumentError("tile $k's image $(c.image) ($(repr(c.name))) is $(size(im.data)), band $(im.band); the plan has $(pim.dims), band $(pim.band)"))
     end
+    _check_wings(images isa AbstractDict ? collect(values(images)) : images, plan.columns; require = false)
     t_cutout = @elapsed (cuts, idx) = _cutouts(images, t)
     isempty(cuts) && return nothing
+    # a tile none of whose images carries wings (in a run with other instruments' bands) leaves :spike_ratio out of
+    # its fit, and its rows NaN there (_tile_rows); whether the run has wings at all is its caller's check
+    columns = any(c -> c.wings !== nothing, cuts) ? plan.columns : filter(!=(:spike_ratio), plan.columns)
     R = fit_joint_multipass(cuts, t.frame; backend, T, plan.product_eltype, options = plan.options, show_trace, plan.products, plan.coadd_options,
-                            plan.columns)
+                            columns)
     forced = R.forced === nothing ? nothing : _remap_forced(R.forced, Int32.(1:length(R.catalog)), idx)   # the plan's image numbers
     return merge(R, (; catalog = _tile_rows(R.catalog, t, plan.bands, k, plan.columns), tile = k, hash = hasproperty(t, :hash) ? t.hash : nothing,
                      images = idx, image_names = [plan.images[i].name for i in idx], t_cutout, forced))

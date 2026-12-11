@@ -44,6 +44,8 @@ const _OPTIONAL_STATS = (
     ellipticity2_aperture_b = _stat(perband = true, group = :aperture, err = true, stem = :ellipticity2_aperture),
     ellipticity_sq_resid = _stat(perband = false, group = :aperture, err = true),
     ellipticity_sq_resid_b = _stat(perband = true, group = :aperture, err = true, stem = :ellipticity_sq_resid),
+    # the bright stars' wing structure beyond the PSF's table (spikes.jl), from JointImage's `wings`
+    spike_ratio = _stat(perband = false, group = :spike),
     # the background covariance (bkgcov.jl)
     bkg_struct = _stat(perband = true, needs = :background_covariance, default = true, group = :bkgcov),
     bkg_flag = _stat(perband = true, T = Int8, empty = Int8(-1), needs = :background_covariance, default = true, group = :bkgcov),
