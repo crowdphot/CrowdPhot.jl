@@ -309,7 +309,8 @@ load_generic_image(g, path, r) =
 load_roman_image(r, path, refs) =
     CrowdPhot.load_image(path; loader = :roman, roman = (; dq_flags = Tuple(Symbol.(r.dq_flags)), r.bad_pixels, ramp_weights = Symbol(r.ramp_weights),
                                                          area = r.area == "crds" ? refs["area"] : :wcs, r.scale_err, mag_system = Symbol(r.mag_system),
-                                                         abvegaoffset = get(refs, "abvegaoffset", nothing), apcorr = get(refs, "apcorr", nothing)))
+                                                         abvegaoffset = get(refs, "abvegaoffset", nothing), apcorr = get(refs, "apcorr", nothing),
+                                                         var_poisson = false))      # no stage uses it
 
 "The WFC3/IR image at `path`, loaded with the options `w` (`wfc3ir_loader_settings`)."
 load_wfc3ir_image(w, path) =

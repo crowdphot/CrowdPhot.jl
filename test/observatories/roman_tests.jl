@@ -608,6 +608,10 @@ end
         @test l2a.var_poisson ≈ permutedims(var_poisson) .* pam_m .^ 2 && l2a.weight ≈ masked(1 ./ (permutedims(err) .* pam_m) .^ 2)
         l2s = load_image(path; area = pam_m, scale_err = false)
         @test l2s.data == l2a.data && l2s.err == permutedims(err) && l2s.var_poisson == permutedims(var_poisson)
+        # var_poisson = false: the plane is not read; everything else is the same
+        l2v = load_image(path; area = pam_m, var_poisson = false)
+        @test l2v.var_poisson === nothing && propertynames(l2v) == propertynames(l2a) &&
+              all(k -> isequal(getproperty(l2v, k), getproperty(l2a, k)), (:data, :dq, :err, :weight, :jy_per_unit, :zeropoint, :flux_scale, :flux_unit))
         @test l2a.jy_per_unit === nothing                    # this file has no photometric calibration
         @test_throws DimensionMismatch load_image(path; area = ones(Float32, 2, 2))
         # the metadata: band, detector, start time, the GWCS, and Jy per unit with the area map (from a file here)
