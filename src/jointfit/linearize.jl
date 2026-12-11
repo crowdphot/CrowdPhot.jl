@@ -399,6 +399,9 @@ end
 # The pair arrays for `np` pairs (read from `c.ptr[N + 1] - 1`), written, row-sorted and transposed.
 function pair_fill(be, θ::AbstractMatrix, c, np::Integer)
     N = size(θ, 2)
+    # the Int32 scan wraps silently past typemax: the total again from the counts, in Int64 (c.cnt[1] is the scan's 1)
+    total = sum(Int64, c.cnt) - 1
+    total < typemax(Int32) || throw(ArgumentError("$total source pairs exceed the Int32 pair index; tile the frame"))
     ccol = KA.zeros(be, Int32, N + 1); cfillc = KA.zeros(be, Int32, N)
     nbr = KA.allocate(be, Int32, np); row = KA.allocate(be, Int32, np); cslot = KA.allocate(be, Int32, np)
     launch!(pair_scan_kernel!, be, N, c.cnt, nbr, row, ccol, c.ptr, θ, c.cell, c.cstart, c.order, c.cg, c.h, true)
@@ -579,6 +582,6 @@ function linearize(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, wo
     launch!(nimg_kernel!, be, N, nimg, si.pidx)
     # the stamps (up to stamp_budget) and indices are scratch: a GPU array's memory is otherwise held until the GC finalizes it
     KA.synchronize(be)
-    foreach(KA.unsafe_free!, (V, cn, stage, stc.el, stc.counts, si.pidx, si.src, si.img))
+    foreach(KA.unsafe_free!, (V, cn, stage, stc.el, stc.counts, si.pidx, si.src, si.img, pc.cnt, pc.cell, pc.cstart, pc.order))
     return Linearization(g, D, hdiag, Hd, Ho, pat, cost, fp, nimg)
 end

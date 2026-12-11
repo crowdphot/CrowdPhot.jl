@@ -353,8 +353,10 @@ function tile_bins(sc::JointScene, fp::Footprint)
     tptr = KA.zeros(be, Int32, NT + 1)
     launch!(tile_bin_kernel!, be, N * E, tptr, tptr, tptr, tptr, fp.ay, fp.ax, fp.mR, sc.dev, ntyd, toffd, false)
     fill!(view(tptr, 1:1), one(Int32)); scan!(tptr)
-    ph = Array(tptr); nl = Int(ph[end]) - 1
-    cnt = diff(ph); nb = nl == 0 ? 0 : cld(maximum(cnt), TILE_G)
+    # the Int32 scan wraps silently past typemax; the differences of wrapped values are still the counts
+    ph = Array(tptr); cnt = diff(ph); nl = sum(Int, cnt)
+    nl < typemax(Int32) || throw(ArgumentError("$nl (source, image, render tile) entries exceed the Int32 tile lists; tile the frame"))
+    nb = nl == 0 ? 0 : cld(maximum(cnt), TILE_G)
     tidh = Int32.(findall(>(0), cnt)); tid = to_device(be, tidh)
     tlist = KA.allocate(be, Int32, max(nl, 1)); tfill = KA.zeros(be, Int32, NT)
     launch!(tile_bin_kernel!, be, N * E, tptr, tlist, tfill, tptr, fp.ay, fp.ax, fp.mR, sc.dev, ntyd, toffd, true)

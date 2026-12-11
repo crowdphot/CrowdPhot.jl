@@ -537,6 +537,7 @@ function find_peaks(m; floor::Real, dedup::Real = 0.0, border::Integer = 2, acce
     out = KA.allocate(be, T, 4, max(n, 1))
     n > 0 && launch!(peak_collect_kernel!, be, length(flag), out, idx, flag, S, m.ν)
     cand = Float64.(Array(out))
+    foreach(KA.unsafe_free!, (flag, idx, out))
     y = Float64[]; x = Float64[]; νs = Float64[]; ss = Float64[]
     cell = Dict{NTuple{2, Int}, Vector{Int}}(); cs = max(dedup, 1.0)
     # candidates are in column-major order, as a serial scan; the sort keeps ties in that order
