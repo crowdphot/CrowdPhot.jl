@@ -340,5 +340,7 @@ function fit_pass(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, o::
         accepted || break
     end
     stats = (; n_trials, n_accepted, n_capped, cost_start, cost_end = cost, gain_first, gain_last, t_lin, t_solve, t_trial)
+    # the CG work and the spare θ: the last trial's cost read has synchronized
+    foreach(f -> KA.unsafe_free!(getfield(cgw, f)), fieldnames(CGWork)); KA.unsafe_free!(θc)
     return (; θ, damping = λ, lin, stats)
 end

@@ -207,7 +207,9 @@ function _backgrounds!(st, θ, pass, o::JointLoopOptions)
     sc = st.sc; T = eltype(sc); b = st.bset; E = nimages(sc)
     model = st.work.model
     if size(θ, 2) > 0
-        render!(model, sc, θ, footprint(sc, θ, st.rt))
+        fp = footprint(sc, θ, st.rt)
+        render!(model, sc, θ, fp)
+        KA.synchronize(sc.backend); foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
     else
         fill!(model, zero(T))
     end
@@ -264,6 +266,7 @@ function _detect_new(st, θh, disc, o::JointLoopOptions, pass)
     sc = st.sc; jd = st.jd; K = jd.det.detection_oversampling
     maps = joint_maps(jd, sc, st.det_data, st.det_iv)
     pk = find_peaks(maps; floor = o.detect_sigma, dedup = o.dedup * K, accept = o.accept)
+    foreach(KA.unsafe_free!, maps)                 # find_peaks' host reads have synchronized
     n_peaks = length(pk.y)
     n_gated = 0
     if st.tmpl !== nothing
@@ -279,13 +282,14 @@ function _detect_new(st, θh, disc, o::JointLoopOptions, pass)
     if thr !== nothing && !isempty(pk.y)
         B = nbands(sc)
         uv = to_device(sc.backend, eltype(sc), permutedims(hcat((pk.y .- 0.5) ./ K .+ 0.5, (pk.x .- 0.5) ./ K .+ 0.5)))
-        seed = joint_point(jds, sc, st.det_data, st.det_iv, uv)[4:3 + B, :]
-        bt = Array(blend_terms(jd, sc, st.work.model, st.det_iv, uv, seed))
+        jpd = joint_point(jds, sc, st.det_data, st.det_iv, uv); seed = jpd[4:3 + B, :]
+        btd = blend_terms(jd, sc, st.work.model, st.det_iv, uv, seed); bt = Array(btd)
         # a peak no image covers is not gated (a pixel masked in every image that covers it is: blend_terms)
         keep = [bt[3, i] == 0 || bt[1, i] > thr * bt[2, i] for i in axes(bt, 2)]
         n_blend = count(!, keep)
         pk = map(x -> x[keep], pk)
         gate_flux = Array(seed)[:, keep]
+        foreach(KA.unsafe_free!, (uv, jpd, seed, btd))
     end
     # last, in pass 1, one peak per masked core among those both gates kept (counted with the wing gate's); later passes
     # the blend gate judges a core's peaks against the model, which then holds its star
@@ -311,7 +315,9 @@ function _detect_new(st, θh, disc, o::JointLoopOptions, pass)
     if gate_flux !== nothing
         flux .= map(x -> isfinite(x) ? Float64(x) : 0.0, gate_flux[:, kept])
     elseif !isempty(us)
-        jp = Array(joint_point(jds, sc, st.det_data, st.det_iv, to_device(sc.backend, eltype(sc), permutedims(hcat(us, vs)))))
+        uv = to_device(sc.backend, eltype(sc), permutedims(hcat(us, vs)))
+        jpd = joint_point(jds, sc, st.det_data, st.det_iv, uv); jp = Array(jpd)
+        foreach(KA.unsafe_free!, (uv, jpd))
         flux .= map(x -> isfinite(x) ? Float64(x) : 0.0, jp[4:3 + B, :])
     end
     return (; u = us, v = vs, flux, n_peaks, n_gated, n_blend, nd_cat, nd_disc)
@@ -447,9 +453,11 @@ function _seed_fluxes!(θh, known, st, o::JointLoopOptions)
     sc = st.sc; T = eltype(sc); B = nbands(sc)
     todo = findall(s -> !all(view(known, :, s)), axes(θh, 2))
     isempty(todo) && return θh
-    _backgrounds!(st, to_device(sc.backend, T, θh), 1, o)        # the unknown fluxes are 0, so they model nothing
+    θd = to_device(sc.backend, T, θh)
+    _backgrounds!(st, θd, 1, o)                                    # the unknown fluxes are 0, so they model nothing
     uv = to_device(sc.backend, T, θh[1:2, todo])
-    jp = Array(joint_point(_without_level(st.jd), sc, st.det_data, st.det_iv, uv))
+    jpd = joint_point(_without_level(st.jd), sc, st.det_data, st.det_iv, uv); jp = Array(jpd)
+    foreach(KA.unsafe_free!, (θd, uv, jpd))
     for (k, s) in enumerate(todo), b in 1:B
         known[b, s] && continue
         x = jp[3 + b, k]
@@ -615,7 +623,9 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
                    @info _TRACE_HEADER)
     for pass in 1:o.max_iter
         pass_run = pass
-        t_bkg = @elapsed _backgrounds!(st, to_device(backend, T, θh), pass, o)
+        θd = to_device(backend, T, θh)
+        t_bkg = @elapsed _backgrounds!(st, θd, pass, o)
+        KA.unsafe_free!(θd)                        # _backgrounds! has synchronized
         o.discard_passes === nothing || filter!(d -> pass - d[3] <= o.discard_passes, disc)
         t_det = @elapsed dn = o.detect ? _detect_new(st, θh, disc, o, pass) : no_det
         θh = hcat(θh, vcat(dn.u', dn.v', dn.flux)); append!(born, fill(pass, length(dn.u)))
@@ -632,13 +642,14 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         end
         # the given sources are new to the first fit's damping floor, as a cold run's first detections are
         fx = fixpos ? to_device(backend, UInt8, irow .> 0) : nothing
-        t_fit = @elapsed r = fit_pass(sc, to_device(backend, T, θh), rt, f, λ; n_new = n_new + (pass == 1 ? n_given : 0), work = st.work, fixed = fx)
+        θd = to_device(backend, T, θh)
+        t_fit = @elapsed r = fit_pass(sc, θd, rt, f, λ; n_new = n_new + (pass == 1 ? n_given : 0), work = st.work, fixed = fx)
         mem_est = _memory_estimate(sc, size(r.θ, 2), size(r.lin.Ho, 3))
         θh = restore!(Float64.(Array(r.θ))); λ = r.damping
         hd = Array(r.lin.hdiag)
         js = _flux_significance(θh, hd)
         js[Array(r.lin.nimg) .== 0] .= NaN
-        free!(r.lin); fx === nothing || KA.unsafe_free!(fx)   # the host reads above have synchronized
+        free!(r.lin); foreach(KA.unsafe_free!, (θd, r.θ)); fx === nothing || KA.unsafe_free!(fx)   # the host reads above have synchronized
         keep, n_snr, n_close = _prune_keep(θh, js, o.prune_snr_min, o.prune_separation, o.initial_prune ? nothing : irow .> 0)
         # pass 1 fits against a background that still holds every star's light, so its prunes include
         # real faint stars; logging them would block their re-detection for the rest of the run (on
@@ -815,16 +826,17 @@ off).  `request`: the optional catalog statistics (`catalog_request`).
 function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, products, coadd_options, product_eltype, request; irow = nothing,
         fixuv = nothing)
     sc = st.sc; be = sc.backend; T = eltype(sc); f = o.fit
-    _backgrounds!(st, to_device(be, T, θh), pass, o)
+    θd = to_device(be, T, θh); _backgrounds!(st, θd, pass, o); KA.unsafe_free!(θd)   # _backgrounds! has synchronized
     ok = trues(size(θh, 2)); why = fill(:ok, size(θh, 2))
     if size(θh, 2) > 0
         # fixuv: each fixed source's given position (NaN for the free ones)
         fx = fixuv === nothing ? nothing : to_device(be, UInt8, isfinite.(view(fixuv, 1, :)))
-        r = fit_pass(sc, to_device(be, T, θh), st.rt, f, λ; work = st.work, fixed = fx)
+        θd = to_device(be, T, θh)
+        r = fit_pass(sc, θd, st.rt, f, λ; work = st.work, fixed = fx)
         θh = Float64.(Array(r.θ))
         fixuv === nothing || for s in axes(θh, 2); isfinite(fixuv[1, s]) && (θh[1:2, s] .= view(fixuv, :, s)); end
         js = _flux_significance(θh, Array(r.lin.hdiag))
-        free!(r.lin); fx === nothing || KA.unsafe_free!(fx)
+        free!(r.lin); foreach(KA.unsafe_free!, (θd, r.θ)); fx === nothing || KA.unsafe_free!(fx)
         given(s) = irow !== nothing && irow[s] > 0
         # r.lin is from before the fit's last accepted step, so a given source that step moved off its last pixels
         # still shows information there; nothing after this step would catch it.  A usable pixel has information, since
@@ -858,6 +870,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
             (; stats, summary) = _bkgcov!(θh, Σ, st, lin, θd, o)
             bkgcov = summary
             fixed === nothing || for s in axes(θh, 2); fixed[s] && (θh[1:2, s] .= view(fixuv, :, s)); end
+            KA.unsafe_free!(θd)                    # _bkgcov! returned host results: synchronized
             θd = to_device(be, T, θh); fp = footprint(sc, θd, st.rt); render!(st.work.model, sc, θd, fp)
         end
         # fixed sources' position covariance is 0 (marginal_covariances leaves coordinates it omits NaN)
@@ -873,7 +886,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         end
         :spike_ratio in request && (t_statistics += @elapsed (stats[:spike_ratio] = _spike_ratio(st, θh, σ, o)))
         fp === lin.fp || foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
-        free!(lin)
+        free!(lin); KA.unsafe_free!(θd)
     end
     sb, joint = final_significance(θh, σ)
     radec = [grid_to_world(sc.frame, θh[1, s], θh[2, s]) for s in 1:N]
