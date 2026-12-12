@@ -467,13 +467,14 @@ function _seed_fluxes!(θh, known, st, o::JointLoopOptions)
 end
 
 # Rough peak memory (bytes) of a pass over `npix` image pixels of `E` images in `B` bands with N sources and
-# np pairs: the per-pixel arrays at a constant per image pixel (the measured Roman-field peak at 2000 px
-# images less its source rows, so live arrays plus uncollected garbage: 87 B on the CPU in Float64, 56 B on
-# Metal; Float32 on the CPU is overestimated), plus H (own and pair blocks) and its finalize host copy
-# exactly, plus on GPUs the render's stamp buffer and pair buckets, live during the fit's trial renders
-# (the run's peak).  `plan_tiles` uses it before any scene exists.
+# np pairs: the per-pixel arrays at a constant per image pixel (live arrays plus uncollected garbage, the input images'
+# pixels included): on the CPU 87 B in Float64 (the measured Roman-field peak at 2000 px images less its source rows)
+# and 56 B in Float32 (the M13 core cell's fit, 4 to 18 images: 48 B for the fit's rise and 8 B for the cutouts); 56 B on
+# Metal; plus H (own and pair blocks) and its finalize host copy exactly, plus on GPUs the render's stamp buffer and pair
+# buckets, live during the fit's trial renders (the run's peak).  `plan_tiles` uses it before any scene exists.
 _memory_estimate(npix, E, B, N, np, backend, ::Type{T}) where {T} =
-    (is_cpu(backend) ? 87 : 56) * npix + 2 * (2 + B)^2 * sizeof(T) * (N + np) + (is_cpu(backend) ? 0 : sizeof(T) * RENDER_WORDS + 4 * N * (E + 1))
+    (is_cpu(backend) ? (sizeof(T) <= 4 ? 56 : 87) : 56) * npix + 2 * (2 + B)^2 * sizeof(T) * (N + np) +
+    (is_cpu(backend) ? 0 : sizeof(T) * RENDER_WORDS + 4 * N * (E + 1))
 _memory_estimate(sc::JointScene, N, np) = _memory_estimate(length(sc.data), nimages(sc), nbands(sc), N, np, sc.backend, eltype(sc))
 
 """

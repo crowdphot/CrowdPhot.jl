@@ -85,6 +85,15 @@ end
 
 _box_dims(o::JointLoopOptions) = (b = _background_settings(o.background).box; b isa Integer ? (b, b) : Tuple(b))
 
+# What a tile's final stage holds besides the fit, on the CPU: the products (`product_eltype`; per image on the
+# cutouts' `npix` pixels, maps on the detection grid of `gy x gx` nodes, coadds per band of the `nb` there) times 1.9,
+# for their host copies and the coadds' accumulators, and spike_ratio's tables, 0.17 GB per band (its wings, its table
+# and lists).  Both measured on the M13 core cell on the CPU (the products: 2.5 GB for 1.31 GB of coadds).
+function _after_fit(products, request, ::Type{P}, npix, nb, gy, gx) where {P}
+    nimg = count(in(_IMAGE_PRODUCTS), products); nmap = count(in(_MAP_PRODUCTS), products); ncoadd = count(in(_COADD_PRODUCTS), products)
+    return 1.9 * sizeof(P) * (nimg * npix + (nmap + nb * ncoadd) * gy * gx) + (:spike_ratio in request ? 0.17e9 * nb : 0.0)
+end
+
 """
     plan_tiles(images, frame; cores = nothing, cell_names = nothing, tile_size = $TILE_SIZE, max_memory = Inf, density = nothing,
                overlap = :auto, options = JointLoopOptions(), products = (), coadd_options = (;),
@@ -118,7 +127,8 @@ whose sources it reports, padded by `overlap` frame px.
   `N`, `M` and `tile_size` are then `nothing`.
 
 `mem_est` is the tile's estimated peak memory on `backend` in `T` (as a pass's `history.mem_est`
-counts it): its cutouts' pixels, plus `H` for the sources and pairs of `density` (sources per frame
+counts it; on the CPU, whose budget is the process's, also its products and `spike_ratio`'s tables, and its cell's
+`reserve`): its cutouts' pixels, plus `H` for the sources and pairs of `density` (sources per frame
 px², a number or a function of frame `(u, v)` taken at the tile's center, e.g. from pre-pass
 catalogs, or a function of the padded tile's frame ranges `(rows, cols)` giving its mean density, used when it has no
 method for two numbers; such a function may return `(mean, weighted)`, where `weighted` is the density-weighted mean
@@ -165,6 +175,7 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
     isempty(fps) && throw(ArgumentError("no images"))
     prods = _check_run_args(options, products, coadd_options)
     request = catalog_request(columns, options)
+    K = options.detection.detection_oversampling
     # the background and coadd options in their schemas' order and types, by the reader a plan file is read with,
     # so the two can't differ
     copts = _options_from(_COADD_OPTIONS, coadd_options, "coadd_options."; strict = true)
@@ -246,8 +257,10 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
         # a mean density, or (mean, the density-weighted mean density) so that crowded patches' pairs count fully
         ρ, ρp = d isa Tuple ? d : (d, d)
         ns = ρ * length(pr) * length(pc)
-        est(b) = _memory_estimate(sum(c -> length(c.rows) * length(c.cols), cutouts), length(cutouts), length(unique(fps[c.image].band for c in cutouts)),
-                                  ns, ns * ρp * (2reach)^2 / 2, b, T) + (is_cpu(b) ? r : 0.0)
+        npix = sum(c -> length(c.rows) * length(c.cols), cutouts); nb = length(unique(fps[c.image].band for c in cutouts))
+        # on the CPU (the host's memory, the whole process) also the products and spike_ratio's tables (_after_fit)
+        est(b) = _memory_estimate(npix, length(cutouts), nb, ns, ns * ρp * (2reach)^2 / 2, b, T) +
+                 (is_cpu(b) ? r + _after_fit(prods, request, product_eltype, npix, nb, K * length(pr), K * length(pc)) : 0.0)
         mem_ests = [est(first(b)) for b in budgets]
         return (; core = (cr, cc), padded = (pr, pc), offset, frame = tf, cell = ic, mem_est = est(backend), mem_ests, reserve = r, cutouts = [c for c in cutouts])
     end

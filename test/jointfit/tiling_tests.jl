@@ -225,6 +225,14 @@ end
         # a reserve reaching a CPU budget by itself throws, whatever the split; a GPU budget ignores it
         @test_throws "what the process holds besides the fit (reserve: 2000 bytes) reaches max_memory = 1000 bytes on the CPU by itself" plan_tiles(f.imgs, f.frame;
             cores = [cell], overlap = 80, max_memory = 1e3, density = 0, reserve = es -> 2e3)
+        # on the CPU the estimate also counts the products (1.9 x their bytes: per image on the cutouts, maps on the
+        # detection grid, coadds per band) and spike_ratio's tables (0.17 GB per band); a GPU's does not
+        pp = (:background, :nu, :coadd_data)
+        tp = only(plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = both, density = 0, products = pp).tiles)
+        t0 = only(p0.tiles); K2 = 2 .* length.(t0.padded); np0 = sum(c -> length(c.rows) * length(c.cols), t0.cutouts); nb = length(unique(im.band for im in f.imgs))
+        @test tp.mem_ests[1] ≈ t0.mem_ests[1] + 1.9 * 4 * (np0 + (1 + nb) * prod(K2)) && tp.mem_ests[2] == t0.mem_ests[2]
+        ts = only(plan_tiles(f.imgs, f.frame; cores = [cell], overlap = 80, max_memory = both, density = 0, columns = (:spike_ratio,)).tiles)
+        @test ts.mem_ests[1] ≈ t0.mem_ests[1] + 0.17e9 * nb && ts.mem_ests[2] == t0.mem_ests[2]
         # an uncovered cell has no tiles and nothing loaded, so its reserve is not checked
         far = (2000:2100, 2000:2100)
         pu = plan_tiles(f.imgs, f.frame; cores = [cell, far], overlap = 80, max_memory = 1e9, density = 0, reserve = es -> isempty(es) ? 2e9 : 1e6)
@@ -316,7 +324,9 @@ end
         @test length(p1.tiles) == 2 && p1.products == pr2 && p1.coadd_options == (;)
         # split in two (the cap as in the plan tests)
         h = length(cell[1])
-        m2 = maximum(t -> t.mem_est, plan_tiles(f.imgs, f.frame; cores = [((first(cell[1]) - 1) .+ J._part(h, 2, k), cell[2]) for k in 1:2], overlap = 80).tiles)
+        # (the halves with the same products: on the CPU the estimate counts them)
+        m2 = maximum(t -> t.mem_est, plan_tiles(f.imgs, f.frame; cores = [((first(cell[1]) - 1) .+ J._part(h, 2, k), cell[2]) for k in 1:2], overlap = 80,
+                                                options = o3, products = pr2).tiles)
         ps = plan_tiles(f.imgs, f.frame; cores = [cell, other], overlap = 80, options = o3, products = pr2, max_memory = (m2 + p1.tiles[1].mem_est) / 2,
                         density = 0)
         ks = findall(t -> t.cell == 1, ps.tiles)
