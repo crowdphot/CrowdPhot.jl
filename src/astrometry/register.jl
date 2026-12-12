@@ -81,11 +81,10 @@ mutable struct Registration{D, L}
     K::Int
     nt::Int
     # detections
-    img::Vector{Int}
-    row::Vector{Int}           # the row in its image's catalog
+    img::Vector{Int32}
     p::Vector{V2}              # (y, x), 1-based
     C::Vector{M2}              # its position covariance, image px²
-    X::Matrix{Float64}         # the basis at order K at its position, nt x n
+    q::Vector{V2}              # its position on its image's basis, (p - the map's center) / its scale (`_basis`)
     P::Vector{V2}              # the image's map from `photometry image` there
     corr::Vector{V2}           # frame px: its star's parallax, and without motions its motion, from the image's epoch to the reference's (Gaia-matched only)
     tau::Vector{Float64}       # years from the reference's time to its image's epoch
@@ -93,8 +92,8 @@ mutable struct Registration{D, L}
     J::Vector{M2}              # ∂(frame)/∂(pixel) at the linearization point
     mag::Vector{Float64}
     snr::Vector{Float64}
-    block::Vector{Int}         # its 8 x 8 block on its image
-    star::Vector{Int}          # 0: in no star
+    block::Vector{Int32}       # its 8 x 8 block on its image
+    star::Vector{Int32}        # 0: in no star
     # stars
     members::Vector{Vector{Int}}
     ref::Vector{Int}           # the matched reference star, 0 without
@@ -118,6 +117,17 @@ end
 # its motion times the time from the reference's.
 _H(R::Registration{2}, i) = I2
 _H(R::Registration{4}, i) = (τ = R.tau[i]; SMatrix{2, 4, Float64, 8}(1, 0, 0, 1, τ, 0, 0, τ))
+# Detection i's basis at order K (the first `R.nt` of MAX_ORDER's terms; the rest unused), computed where it is needed
+# rather than stored (nt x 8 bytes per detection).  The powers by repeated products, not `^` (several times slower), so
+# the values can differ from `basis!`'s in the last bit.
+const _EXPS = Tuple(poly_terms(MAX_ORDER))
+MAX_ORDER == 5 || error("_basis writes out the powers to order 5, and MAX_ORDER is $MAX_ORDER")
+@inline function _basis(R, i)
+    qy, qx = R.q[i]
+    py = (1.0, qy, qy * qy, qy * qy * qy, (qy * qy) * (qy * qy), (qy * qy) * (qy * qy) * qy)
+    px = (1.0, qx, qx * qx, qx * qx * qx, (qx * qx) * (qx * qx), (qx * qx) * (qx * qx) * qx)
+    return SVector{length(_EXPS), Float64}(ntuple(t -> py[_EXPS[t][1] + 1] * px[_EXPS[t][2] + 1], Val(length(_EXPS))))
+end
 # The position block of a star's unknowns, where the reference's floor goes.
 _posblock(::Registration{2}) = I2
 _posblock(::Registration{4}) = SMatrix{4, 4, Float64, 16}(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -142,9 +152,9 @@ _by_image(R) = (d = [Int[] for _ in R.names]; for i in eachindex(R.img); push!(d
 
 # The increment of image e at detection i, from the increments Θ (2nt x images: each column cy then cx at order K).
 @inline function _inc(R, Θ, i)
-    e = R.img[i]; nt = R.nt; y = x = 0.0
+    e = R.img[i]; nt = R.nt; y = x = 0.0; X = _basis(R, i)
     @inbounds for j in 1:nt
-        y += R.X[j, i] * Θ[j, e]; x += R.X[j, i] * Θ[nt + j, e]
+        y += X[j] * Θ[j, e]; x += X[j] * Θ[nt + j, e]
     end
     return V2(y, x)
 end
@@ -243,16 +253,16 @@ function normal_equations(R, E, W, Wg, active, gactive, stars, grp; out = nothin
     Threads.@threads for k in eachindex(E)
         o = (k - 1) * 2nt
         for i in byimg[k]
-            JW = R.J[i]' * W[i]; M = JW * R.J[i]; w = JW * R.v[i]
+            JW = R.J[i]' * W[i]; M = JW * R.J[i]; w = JW * R.v[i]; X = _basis(R, i)
             @inbounds for c in 1:nt
-                xc = R.X[c, i]
+                xc = X[c]
                 b[o + c] -= w[1] * xc; b[o + nt + c] -= w[2] * xc
                 for r in 1:c
-                    t = R.X[r, i] * xc
+                    t = X[r] * xc
                     N[o + r, o + c] += M[1, 1] * t; N[o + nt + r, o + nt + c] += M[2, 2] * t
                 end
                 for r in 1:nt
-                    N[o + r, o + nt + c] += M[1, 2] * R.X[r, i] * xc
+                    N[o + r, o + nt + c] += M[1, 2] * X[r] * xc
                 end
             end
         end
@@ -375,9 +385,9 @@ function _schur_star!(Kc, zb, col, R::Registration{D}, s, W, Wg, incl, gactive, 
     @inbounds for d in 1:D; zb[c0 + d] = y[d]; end
     for i in R.members[s]
         incl[i] || continue
-        G = (R.J[i]' * W[i] * _H(R, i)) * L; o = off[loc[R.img[i]]]        # 2 x D
+        G = (R.J[i]' * W[i] * _H(R, i)) * L; o = off[loc[R.img[i]]]; X = _basis(R, i)        # 2 x D
         @inbounds for ax in 1:2, j in 1:nt
-            q = o + (ax - 1) * nt + j; x = R.X[j, i]
+            q = o + (ax - 1) * nt + j; x = X[j]
             for d in 1:D; Kc[q, c0 + d] += x * G[ax, d]; end
         end
     end
@@ -477,12 +487,14 @@ end
 Per detection, its residual against its star's other active detections (and the star's prior) (`r_int`, `V_int` the
 covariance of that prediction; NaN when they don't determine it) and against them and the reference (`r_all`,
 `V_all`); per star, its reference's unknowns minus those of its active detections and prior (`r_g`, `V_g`), and the
-star's unknowns from all its members (`x`, `Vx`: position, and with motions motion).
+star's unknowns from all its members (`x`, `Vx`: position, and with motions motion).  Without `int` (`all`) the
+per-detection residuals against the other members (and the reference) are not computed and are empty: each is 48 bytes
+per detection, and each caller needs at most one kind.
 """
-function member_stats(R::Registration{D}, u, W, Wg, active, gactive) where {D}
+function member_stats(R::Registration{D}, u, W, Wg, active, gactive; int::Bool = true, all::Bool = true) where {D}
     n = length(u); ns = length(R.members); nanv = V2(NaN, NaN); nanm = M2(NaN, NaN, NaN, NaN)
     nanvD = SVector{D, Float64}(ntuple(_ -> NaN, Val(D))); nanmD = SMatrix{D, D, Float64, D * D}(ntuple(_ -> NaN, Val(D * D)))
-    r_int = fill(nanv, n); V_int = fill(nanm, n); r_all = fill(nanv, n); V_all = fill(nanm, n)
+    r_int = fill(nanv, int ? n : 0); V_int = fill(nanm, int ? n : 0); r_all = fill(nanv, all ? n : 0); V_all = fill(nanm, all ? n : 0)
     r_g = fill(nanvD, ns); V_g = fill(nanmD, ns); x = fill(nanvD, ns); Vx = fill(nanmD, ns)
     Threads.@threads for s in 1:ns
         local S, t, hasg, Sg, tg, Si, ti, V, Hi, HW
@@ -493,14 +505,14 @@ function member_stats(R::Registration{D}, u, W, Wg, active, gactive) where {D}
         end
         hasg = R.ref[s] > 0 && gactive[s]
         Sg = hasg ? Wg[s] : zero(S); tg = hasg ? Wg[s] * R.g[R.ref[s]] : zero(t)
-        for i in R.members[s]
+        (int || all) && for i in R.members[s]
             Hi = _H(R, i); HW = Hi' * W[i]
             Si = active[i] ? S - HW * Hi : S; ti = active[i] ? t - HW * u[i] : t
-            V = _spd_inv(Si)
+            V = int ? _spd_inv(Si) : nothing
             if V !== nothing
                 V_int[i] = Hi * V * Hi'; r_int[i] = u[i] - Hi * (V * ti)
             end
-            V = _spd_inv(Si + Sg)
+            V = all ? _spd_inv(Si + Sg) : nothing
             if V !== nothing
                 V_all[i] = Hi * V * Hi'; r_all[i] = u[i] - Hi * (V * (ti + tg))
             end
@@ -657,7 +669,7 @@ end
 # the mean of its star's detections does; what is out stays out.
 function clip_pass(R, u, active, gactive, floors, kg, vg, clip)
     W, Wg = _weights(R, floors, kg, vg)
-    st = member_stats(R, u, W, Wg, active, gactive)
+    st = member_stats(R, u, W, Wg, active, gactive; int = false)
     cg = chi2_threshold(clip, size(eltype(R.Cg), 1))
     na = Vector{Bool}(undef, length(active)); ng = Vector{Bool}(undef, length(gactive))
     Threads.@threads for i in eachindex(active)
@@ -701,7 +713,9 @@ end
 function solvable_order(R, dets, K)
     for k in K:-1:0
         p = nterms(k); length(dets) >= p || continue
-        Xk = view(R.X, 1:p, dets); G = Xk * Xk'
+        Xk = Matrix{Float64}(undef, p, length(dets))
+        for (c, i) in enumerate(dets); X = _basis(R, i); for j in 1:p; Xk[j, c] = X[j]; end; end
+        G = Xk * Xk'
         F = cholesky(Symmetric(G); check = false)
         issuccess(F) && _relpivot(F.U, diag(G)) > SOLVABLE_TOL && return k
     end
@@ -1225,7 +1239,7 @@ function choose_orders(R, sets, base, o, kcmax; fixed_order = nothing, normals =
             mf = [_with_means(R, prior, ξf[f + 1]).m for f in 0:(FOLDS - 1)]
             R.m = [mf[R.sfold[s] + 1][s] for s in eachindex(R.members)]
         end
-        st = member_stats(R, u, W, Wg, base.active, base.gactive)
+        st = member_stats(R, u, W, Wg, base.active, base.gactive; all = false)
         R.m = m0
         return st
     end
@@ -1304,7 +1318,7 @@ end
 function _detections!(d, st, e, m, ny, nx, origin)
     for r in st.sel
         y, x = st.ys[r], st.xs[r]
-        push!(d.img, e); push!(d.row, r); push!(d.p, V2(y, x)); push!(d.C, M2(st.ye[r]^2, st.xyc[r], st.xyc[r], st.xe[r]^2))
+        push!(d.img, e); push!(d.p, V2(y, x)); push!(d.C, M2(st.ye[r]^2, st.xyc[r], st.xyc[r], st.xe[r]^2))
         push!(d.P, m === nothing ? zero(V2) : V2(m(y + origin - 1, x + origin - 1)...))
         push!(d.mag, st.mag === nothing ? NaN : st.mag[r]); push!(d.snr, st.f[r] / st.fe[r])
         push!(d.block, clamp(floor(Int, (y - 0.5) / ny * BLOCKS), 0, BLOCKS - 1) * BLOCKS + clamp(floor(Int, (x - 0.5) / nx * BLOCKS), 0, BLOCKS - 1))
@@ -1397,21 +1411,17 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
         (isapprox(m.y0, mfs[e].y0) && isapprox(m.x0, mfs[e].x0) && isapprox(m.h, mfs[e].h) && m.pixel_origin == images[e].pixel_origin) ||
             throw(ArgumentError("image $(names[e]): its map's center and scale are not those of the image's size, as the per-image fit makes them"))
     end
-    dets = (; img = Int[], row = Int[], p = V2[], C = M2[], P = V2[], mag = Float64[], snr = Float64[], block = Int[])
+    dets = (; img = Int32[], p = V2[], C = M2[], P = V2[], mag = Float64[], snr = Float64[], block = Int32[])
     for e in 1:ne
         st = select_stars(catalogs[e], String(images[e].band), o, origins[e]; cut = !preselected)
         _detections!(dets, st, e, maps[e], nys[e], nxs[e], origins[e])          # a function barrier: the catalog's own types
     end
-    (; img, row, p, C, P, mag, snr, block) = dets
+    (; img, p, C, P, mag, snr, block) = dets
     n = length(img)
-    X = Matrix{Float64}(undef, nt, n)
-    for i in 1:n
-        e = img[i]; mf = mfs[e]; o_ = origins[e] - 1
-        basis!(view(X, :, i), K, (p[i][1] + o_ - mf.y0) / mf.h, (p[i][2] + o_ - mf.x0) / mf.h)
-    end
+    q = [(mf = mfs[img[i]]; o_ = origins[img[i]] - 1; V2((p[i][1] + o_ - mf.y0) / mf.h, (p[i][2] + o_ - mf.x0) / mf.h)) for i in 1:n]
     R = Registration{D, D * D}(names, [String(im.band) for im in images], nys, nxs, origins, Any[im.to_sky for im in images], epochs, epoch_id, Vector{Union{Nothing, AstrometricMap}}(maps),
-                     excluded, frame, K, nt, img, row, p, C, X, P, fill(zero(V2), n), D == 4 ? [(epochs[img[i]] - t_mid) / 365.25 for i in 1:n] : zeros(n),
-                     Vector{V2}(undef, n), Vector{M2}(undef, n), mag, snr, block, zeros(Int, n), Vector{Int}[], Int[], Int[], Int[],
+                     excluded, frame, K, nt, img, p, C, q, P, fill(zero(V2), n), D == 4 ? [(epochs[img[i]] - t_mid) / 365.25 for i in 1:n] : zeros(n),
+                     Vector{V2}(undef, n), Vector{M2}(undef, n), mag, snr, block, zeros(Int32, n), Vector{Int}[], Int[], Int[], Int[],
                      SVector{D, Float64}[], SMatrix{D, D, Float64, D * D}[], SMatrix{D, D, Float64, D * D}[], SVector{D, Float64}[], Int64[],
                      zeros(2nt, ne), 0, nothing, nothing, Int[])
     Θ0 = zeros(2nt, ne)
@@ -1448,54 +1458,58 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     # 3. images without a map: shifted onto those aligned (with a map, or shifted already), else onto the reference
     coarse = fill(V2(NaN, NaN), ne)
     rc = o.coarse_rad / frame.scale; rm = o.reference_match_rad / frame.scale
-    u0 = [R.v[i] for i in 1:n]                                         # the positions at Θ0 (no corrections yet)
-    dimg = _by_image(R)
-    cols(idx) = isempty(idx) ? zeros(2, 0) : reduce(hcat, u0[idx]); pts(e) = cols(dimg[e])
-    todo = [e for e in 1:ne if maps[e] === nothing]
-    # the aligned images' positions, grown as images are aligned (the coarse offset doesn't depend on their order)
-    ia = [dimg[e] for e in 1:ne if maps[e] !== nothing]
-    A = isempty(todo) || isempty(ia) ? zeros(2, 0) : cols(reduce(vcat, ia))
-    while !isempty(todo)
-        progress = false
-        for e in copy(todo)
-            S = pts(e); s0, npairs = _coarse_offset(S, A, rc, rm)
-            npairs == 0 && continue
-            Jc = _plane_jac(R, e, (R.ny[e] + 1) / 2, (R.nx[e] + 1) / 2)
-            coarse[e] = Jc \ (-s0); Θ0[1, e] = coarse[e][1]; Θ0[nt + 1, e] = coarse[e][2]
-            for i in dimg[e]; u0[i] = R.v[i] + R.J[i] * coarse[e]; end      # where it now puts its stars
-            A = hcat(A, pts(e)); filter!(!=(e), todo); progress = true
+    let                                                            # its per-detection arrays die with the block
+        u0 = [R.v[i] for i in 1:n]                                         # the positions at Θ0 (no corrections yet)
+        dimg = _by_image(R)
+        cols(idx) = isempty(idx) ? zeros(2, 0) : reduce(hcat, u0[idx]); pts(e) = cols(dimg[e])
+        todo = [e for e in 1:ne if maps[e] === nothing]
+        # the aligned images' positions, grown as images are aligned (the coarse offset doesn't depend on their order)
+        ia = [dimg[e] for e in 1:ne if maps[e] !== nothing]
+        A = isempty(todo) || isempty(ia) ? zeros(2, 0) : cols(reduce(vcat, ia))
+        while !isempty(todo)
+            progress = false
+            for e in copy(todo)
+                S = pts(e); s0, npairs = _coarse_offset(S, A, rc, rm)
+                npairs == 0 && continue
+                Jc = _plane_jac(R, e, (R.ny[e] + 1) / 2, (R.nx[e] + 1) / 2)
+                coarse[e] = Jc \ (-s0); Θ0[1, e] = coarse[e][1]; Θ0[nt + 1, e] = coarse[e][2]
+                for i in dimg[e]; u0[i] = R.v[i] + R.J[i] * coarse[e]; end      # where it now puts its stars
+                A = hcat(A, pts(e)); filter!(!=(e), todo); progress = true
+            end
+            progress && continue
+            for e in todo                                                   # no overlap with any aligned image: the reference
+                S = pts(e); s0 = isempty(G) ? zero(V2) : coarse_offset(S, reduce(hcat, G), rc, rm)
+                Jc = _plane_jac(R, e, (R.ny[e] + 1) / 2, (R.nx[e] + 1) / 2)
+                coarse[e] = Jc \ (-s0); Θ0[1, e] = coarse[e][1]; Θ0[nt + 1, e] = coarse[e][2]
+            end
+            break
         end
-        progress && continue
-        for e in todo                                                   # no overlap with any aligned image: the reference
-            S = pts(e); s0 = isempty(G) ? zero(V2) : coarse_offset(S, reduce(hcat, G), rc, rm)
-            Jc = _plane_jac(R, e, (R.ny[e] + 1) / 2, (R.nx[e] + 1) / 2)
-            coarse[e] = Jc \ (-s0); Θ0[1, e] = coarse[e][1]; Θ0[nt + 1, e] = coarse[e][2]
-        end
-        break
     end
     any(e -> maps[e] === nothing, 1:ne) && _linearize!(R, Θ0)
 
     # 4. cross-identification on the frame, then the reference matched to each star's mean
-    pos = [R.v[i] + R.J[i] * _inc(R, Θ0, i) for i in 1:n]
-    grp = friends_of_friends(pos, ro.crossmatch_rad / frame.scale)
-    byroot = Dict{Int, Vector{Int}}()
-    for i in 1:n; push!(get!(() -> Int[], byroot, grp[i]), i); end
-    cands = [m for m in (byroot[r] for r in sort!(collect(keys(byroot)))) if allunique(img[m])]
-    means = [sum(pos[m]) / length(m) for m in cands]
-    sref = zeros(Int, length(cands))
-    if !isempty(G) && !isempty(cands)
-        M = reduce(hcat, means); Gm = reduce(hcat, G)
-        a = nearest_within(KA.CPU(), M, Gm, rm); b = nearest_within(KA.CPU(), Gm, M, rm)
-        for s in eachindex(cands); j = Int(a[s]); j > 0 && b[j] == s && (sref[s] = j); end
+    let                                                            # its per-detection arrays die with the block
+        pos = [R.v[i] + R.J[i] * _inc(R, Θ0, i) for i in 1:n]
+        grp = friends_of_friends(pos, ro.crossmatch_rad / frame.scale)
+        byroot = Dict{Int, Vector{Int}}()
+        for i in 1:n; push!(get!(() -> Int[], byroot, grp[i]), i); end
+        cands = [m for m in (byroot[r] for r in sort!(collect(keys(byroot)))) if allunique(img[m])]
+        means = [sum(pos[m]) / length(m) for m in cands]
+        sref = zeros(Int, length(cands))
+        if !isempty(G) && !isempty(cands)
+            M = reduce(hcat, means); Gm = reduce(hcat, G)
+            a = nearest_within(KA.CPU(), M, Gm, rm); b = nearest_within(KA.CPU(), Gm, M, rm)
+            for s in eachindex(cands); j = Int(a[s]); j > 0 && b[j] == s && (sref[s] = j); end
+        end
+        keep = findall(s -> length(cands[s]) + (sref[s] > 0) >= 2, eachindex(cands))
+        R.members = cands[keep]; R.ref = sref[keep]
+        for (s, m) in enumerate(R.members), i in m; R.star[i] = s; end
+        # the stars' folds and blocks on the frame, in blocks about an eighth of an image across
+        bs = median([max(R.ny[e], R.nx[e]) * sqrt(abs(det(_plane_jac(R, e, (R.ny[e] + 1) / 2, (R.nx[e] + 1) / 2)))) for e in 1:ne]) / BLOCKS
+        sb = [floor.(Int, (sum(pos[m]) / length(m)) ./ bs) for m in R.members]
+        R.sfold = [mod(b[1] + 2b[2], FOLDS) for b in sb]
+        R.sblock = [hash(Tuple(b)) % Int for b in sb]
     end
-    keep = findall(s -> length(cands[s]) + (sref[s] > 0) >= 2, eachindex(cands))
-    R.members = cands[keep]; R.ref = sref[keep]
-    for (s, m) in enumerate(R.members), i in m; R.star[i] = s; end
-    # the stars' folds and blocks on the frame, in blocks about an eighth of an image across
-    bs = median([max(R.ny[e], R.nx[e]) * sqrt(abs(det(_plane_jac(R, e, (R.ny[e] + 1) / 2, (R.nx[e] + 1) / 2)))) for e in 1:ne]) / BLOCKS
-    sb = [floor.(Int, (sum(pos[m]) / length(m)) ./ bs) for m in R.members]
-    R.sfold = [mod(b[1] + 2b[2], FOLDS) for b in sb]
-    R.sblock = [hash(Tuple(b)) % Int for b in sb]
 
     # each matched detection carried to the reference's place (its star's parallax), and without motions to its time
     byimg = _by_image(R)
@@ -1560,7 +1574,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     # the final fit: its first solve from the base fit's normal equations (the same weights; they hold every order)
     fit = (ch.ks == ks0 && ch.kc == kcmax) ? registration_fit(R, sets, ch.ks, ch.kc, o, ro, held; fixed = base, cov = true, normals = base.normals) :
           registration_fit(R, sets, ch.ks, ch.kc, o, ro, held; start = base, cov = true, normals = base.normals, warn!)
-    base = merge(base, (; normals = nothing))
+    nsolves_base = base.solves; base = nothing           # its per-detection state isn't needed any more
     fit === nothing && throw(ArgumentError("the registration is singular at the chosen orders"))
     # images whose stars clipping left unable to fix their order: each solve took them lower (`fixable_orders`)
     for e in findall(<(0), fit.ks)
@@ -1576,12 +1590,13 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
 
     # 7. the excluded images, each against its stars' positions from the solve and the reference
     W, Wg = _weights(R, fit.floors, fit.kg, fit.vg)
-    st = member_stats(R, fit.u, W, Wg, fit.active, fit.gactive)
+    st = any(excluded) ? member_stats(R, fit.u, W, Wg, fit.active, fit.gactive; int = false, all = false) : nothing
     Θ = copy(fit.Θ); kfin = [excluded[e] ? 0 : max(fit.ks[e], fit.kc) for e in 1:ne]; Σex = Dict{Int, Matrix{Float64}}(); exfit = Dict{Int, Any}()
     for e in findall(excluded)
         r = fit_excluded(R, e, st, o; warn!)
         Θ[:, e] = r.Θ; kfin[e] = r.k; Σex[e] = r.Σ; exfit[e] = r
     end
+    st = nothing; fit = merge(fit, (; u = nothing))     # their per-detection arrays aren't needed by the diagnostics
     # 8. the diagnostics and the maps
     out = diagnostics(R, sets, fit, Θ, kfin, Σex, exfit, ro, o, W, Wg, epoch_id)
     for (b, ph) in sort!(collect(out.phase); by = first)
@@ -1608,7 +1623,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
               cv = [ch.picks[e].loss for e in 1:ne], cv_se = [ch.picks[e].se for e in 1:ne], common_order = ch.kc, common_cv = ch.common,
               coarse = [isnan(c[1]) ? nothing : (c[1], c[2]) for c in coarse],
               epochs = [(; epoch = k, first = minimum(epochs[epoch_id .== k]), last = maximum(epochs[epoch_id .== k]), images = count(==(k), epoch_id)) for k in 1:maximum(epoch_id)],
-              solves = (; base = base.solves, final = fit.solves), relinearizations = R.relinearizations, linearization_error = fit.lin_error,
+              solves = (; base = nsolves_base, final = fit.solves), relinearizations = R.relinearizations, linearization_error = fit.lin_error,
               n_stars = length(R.members), n_reference = length(G), n_reference_matched = count(>(0), R.ref), check_notes = out.notes, phase = out.phase, warnings)
     return (; maps = final, report)
 end
@@ -1673,7 +1688,7 @@ function fit_excluded(R, e, st, o; warn!)
         d = [R.J[i] \ (_H(R, i) * st.x[R.star[i]] - (R.v[i] + R.J[i] * _inc(R, Θb, i))) for i in ds]
         Cgm = [(Ji = inv(R.J[i]); Ji * (_H(R, i) * st.Vx[R.star[i]] * _H(R, i)') * Ji') for i in ds]
         Cr = [R.C[i] for i in ds]
-        Xd = R.X[:, ds]
+        Xd = [_basis(R, i)[j] for j in 1:nt, i in ds]
         name = R.names[e]
         fo = fit_offsets(Xd, d, Cgm, Cr, [(R.block[i] ÷ BLOCKS, R.block[i] % BLOCKS) for i in ds], K, o;
                          warn! = msg -> warn!("excluded image $name: $msg"), name, what = "stars with a position from the solve")
@@ -1779,7 +1794,7 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
     used = [R.star[i] > 0 && fit.active[i] && counts[R.star[i]] for i in 1:n]
     for e in findall(R.excluded), i in exfit[e].kept; used[i] = true; end
     u, _ = _exact(R, Θ)                      # the final maps' positions: the solve's, and each excluded image's own fit
-    st = member_stats(R, u, W, Wg, fit.active, fit.gactive)
+    st = member_stats(R, u, W, Wg, fit.active, fit.gactive; all = false)
     dint = [isnan(st.r_int[i][1]) ? V2(NaN, NaN) : R.J[i] \ st.r_int[i] for i in 1:n]
     dref = [R.star[i] > 0 && R.ref[R.star[i]] > 0 ? R.J[i] \ (u[i] - _H(R, i) * R.g[R.ref[R.star[i]]]) : V2(NaN, NaN) for i in 1:n]
     byimg = [Int[] for _ in 1:ne]; for i in 1:n; R.star[i] > 0 && push!(byimg[R.img[i]], i); end
@@ -1871,7 +1886,7 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
               excluded = copy(R.excluded), epoch = copy(epoch_id), epoch_x = last.(epoch), epoch_y = first.(epoch),
               dmag, dmag_err, dmag_bf, dmag_rms, dmag_rms_bright, n_bright, phase_rms_y = first.(phase_img), phase_rms_x = last.(phase_img), phase_p = phase_img_p)
     det = findall(i -> R.star[i] > 0, 1:n)
-    matches = (; image = R.names[R.img[det]], band = R.bands[R.img[det]], star = R.star[det],
+    matches = (; image = R.names[R.img[det]], band = R.bands[R.img[det]], star = Int.(R.star[det]),
                ref_id = [R.ref[R.star[i]] > 0 ? R.source_id[R.ref[R.star[i]]] : Int64(0) for i in det],
                used = used[det], ref_used = [R.ref[R.star[i]] > 0 && fit.gactive[R.star[i]] for i in det],
                x = [R.p[i][2] + R.origin[R.img[i]] - 1 for i in det], y = [R.p[i][1] + R.origin[R.img[i]] - 1 for i in det],
@@ -1917,9 +1932,9 @@ function star_covariances(R::Registration{D}, sets, fit, st, W) where {D}
                 s = stars[order[c[col]]]
                 for i in R.members[s]
                     (fit.active[i] && loc[R.img[i]] > 0) || continue
-                    G = R.J[i]' * W[i] * _H(R, i); o = off[loc[R.img[i]]]       # 2 x D: Aᵢᵀ Wᵢ Hᵢ = Xᵢ ⊗ (Jᵢᵀ Wᵢ Hᵢ)
+                    G = R.J[i]' * W[i] * _H(R, i); o = off[loc[R.img[i]]]; X = _basis(R, i)    # 2 x D: Aᵢᵀ Wᵢ Hᵢ = Xᵢ ⊗ (Jᵢᵀ Wᵢ Hᵢ)
                     @inbounds for ax in 1:2, j in 1:nt, d in 1:D
-                        Y[o + (ax - 1) * nt + j, (col - 1) * D + d] += R.X[j, i] * G[ax, d]
+                        Y[o + (ax - 1) * nt + j, (col - 1) * D + d] += X[j] * G[ax, d]
                     end
                 end
                 if nx > 0                                     # the star's prior on the populations' means: C's rows
