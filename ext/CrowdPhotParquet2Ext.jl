@@ -93,15 +93,21 @@ function CrowdPhot.write_catalog(path::AbstractString, columns; units::AbstractD
     return path
 end
 
-function CrowdPhot.read_catalog(path::AbstractString; ranges::Union{Nothing, Pair{<:AbstractString}} = nothing)
+function CrowdPhot.read_catalog(path::AbstractString; ranges::Union{Nothing, Pair{<:AbstractString}} = nothing, columns = nothing)
     ds = Parquet2.Dataset(path)
     meta = Dict{String, String}(String(k) => String(v) for (k, v) in Parquet2.metadata(ds))
-    ranges === nothing && return map(collect, Tables.columntable(ds)), meta
+    have = Set(Symbol.(names(ds)))
+    keep = columns === nothing ? nothing : Tuple(Symbol(c) for c in columns if Symbol(c) in have)
+    pick(t) = keep === nothing ? t : NamedTuple{keep}(Tuple(getproperty(t, k) for k in keep))
+    if ranges === nothing
+        keep === nothing && return map(collect, Tables.columntable(ds)), meta
+        return NamedTuple{keep}(Tuple(collect(Tables.getcolumn(ds, k)) for k in keep)), meta    # only these columns are read
+    end
     column, rs = ranges
     # the columns, empty, from the file's schema, without reading its data
     none() = (s = Tables.schema(ds); NamedTuple{s.names}(Tuple(Vector{T}(undef, 0) for T in s.types)))
     rs = [(a, b) for (a, b) in rs if a < b]            # [a, a) holds nothing
-    isempty(rs) && return none(), meta
+    isempty(rs) && return pick(none()), meta
     # a group can hold a row in [a, b) unless its statistics say otherwise; a group without them (or with NaN bounds,
     # which compare false with everything) is read
     unknown(v) = v === nothing || (v isa AbstractFloat && isnan(v))
@@ -111,9 +117,9 @@ function CrowdPhot.read_catalog(path::AbstractString; ranges::Union{Nothing, Pai
         return any(((a, b),) -> s.min < b && s.max >= a, rs)
     end
     groups = filter(wanted, Parquet2.rowgroups(ds))
-    isempty(groups) && return none(), meta
+    isempty(groups) && return pick(none()), meta
     parts = [map(collect, Tables.columntable(g)) for g in groups]
-    return map((cs...) -> reduce(vcat, collect(cs)), parts...), meta
+    return pick(map((cs...) -> reduce(vcat, collect(cs)), parts...)), meta
 end
 
 end # module

@@ -9,6 +9,7 @@ const LINEARIZATION_TOL = 1e-4   # px: a solve whose linear positions are farthe
 const SCHUR_CHUNK = 512          # stars per Schur update
 const SCHUR_MINSET = 256         # an image set with this many stars gets chunks of its own
 const STAR_CHUNK = 256           # stars per part of a threaded sum: fixed, so that the sums do not depend on the threads
+const REML_PARTS = 64            # the most parts of REML's sums, each holding an images x images Fisher matrix
 const GRID = 17                  # points per side of the detector grid the maps are compared on
 # Each coefficient's relative pivot, the share of its information that the coefficients before it don't explain
 # (`_relpivot`): an order is solvable for an image when each term keeps at least SOLVABLE_TOL beyond the lower terms
@@ -262,18 +263,8 @@ function normal_equations(R, E, W, Wg, active, gactive, stars, grp; out = nothin
         for a in 1:nx, c in a:nx; N[P + a, P + c] += Q[a, c]; end
     end
     isempty(use) && (LinearAlgebra.copytri!(N, 'U'); return N, b)
-    # the stars ordered by their image sets: a set with SCHUR_MINSET stars in chunks of its own, the rest together
     sets = [sort!(unique!([loc[R.img[i]] for i in R.members[s] if incl[i]])) for s in use]
-    perm = sortperm(sets); own = UnitRange{Int}[]; rest = Int[]; a = 1
-    while a <= length(perm)
-        z = a; while z < length(perm) && sets[perm[z + 1]] == sets[perm[a]]; z += 1; end
-        z - a + 1 >= SCHUR_MINSET ? append!(own, Iterators.partition(a:z, SCHUR_CHUNK)) : append!(rest, a:z)
-        a = z + 1
-    end
-    order = vcat(reduce(vcat, (perm[c] for c in own); init = Int[]), perm[rest])
-    bounds = UnitRange{Int}[]; k0 = 0
-    for c in own; push!(bounds, k0 .+ (1:length(c))); k0 += length(c); end
-    append!(bounds, Iterators.partition((k0 + 1):length(order), SCHUR_CHUNK))
+    order, bounds = _set_chunks(sets)
     Dn = size(eltype(R.Λ), 1)
     cmax = maximum(length, bounds); Kb = zeros(Pt, Dn * cmax); zb = zeros(Dn * cmax); off = zeros(Int, length(E)); mark = falses(length(E))
     # the scratch of a chunk that touches only some of the images: the size of the largest such chunk's system
@@ -313,6 +304,23 @@ function normal_equations(R, E, W, Wg, active, gactive, stars, grp; out = nothin
     end
     LinearAlgebra.copytri!(N, 'U')
     return N, b
+end
+
+# The stars ordered by their image sets `sets` (each the sorted places of a star's images in its group), in chunks: a
+# set with SCHUR_MINSET stars in chunks of its own, the rest together in chunks of SCHUR_CHUNK.  Returns the stars'
+# order (indices into `sets`) and each chunk's range of it.
+function _set_chunks(sets)
+    perm = sortperm(sets); own = UnitRange{Int}[]; rest = Int[]; a = 1
+    while a <= length(perm)
+        z = a; while z < length(perm) && sets[perm[z + 1]] == sets[perm[a]]; z += 1; end
+        z - a + 1 >= SCHUR_MINSET ? append!(own, Iterators.partition(a:z, SCHUR_CHUNK)) : append!(rest, a:z)
+        a = z + 1
+    end
+    order = vcat(reduce(vcat, (perm[c] for c in own); init = Int[]), perm[rest])
+    bounds = UnitRange{Int}[]; k0 = 0
+    for c in own; push!(bounds, k0 .+ (1:length(c))); k0 += length(c); end
+    append!(bounds, Iterators.partition((k0 + 1):length(order), SCHUR_CHUNK))
+    return order, bounds
 end
 
 # The number of the group's population means among its unknowns: 2 per population with stars' motions, else none.
@@ -525,7 +533,8 @@ function fit_error_terms(R, u, active, gactive, floors, kg, vg, held; terms, κ 
     free = [k for k in 1:np if (k <= ne && terms.detection_floor && !held[k]) || k == ig || k == iv]
     isempty(free) && return floors, kg, vg, :held
     kidx = [terms.detection_floor && !held[e] ? e : 0 for e in 1:ne]
-    chunks = collect(Iterators.partition(eachindex(R.members), STAR_CHUNK))
+    # parts of at least STAR_CHUNK stars, at most REML_PARTS of them: each holds a Fisher matrix over all the images
+    ns = length(R.members); chunks = collect(Iterators.partition(1:ns, max(STAR_CHUNK, cld(ns, REML_PARTS))))
     function evaluate(θ, derivs)
         parts = Vector{Tuple{Float64, Vector{Float64}, Matrix{Float64}}}(undef, length(chunks))
         Threads.@threads for c in eachindex(chunks)
@@ -1306,7 +1315,7 @@ end
 """
     register_images(catalogs, images, gaia; maps = fill(nothing, length(images)),
                     options = AstrometryOptions(max_order = 5), register = RegisterOptions(),
-                    reference = GaiaDR3Reference(), observer_fallback = :earth) -> (; maps, report)
+                    reference = GaiaDR3Reference(), observer_fallback = :earth, preselected = false) -> (; maps, report)
 
 The registration of many images' catalogs in one solve (docs/src/cli/register.md): each image's final astrometric map,
 its map from the single-image fit (`maps[e]`, an [`AstrometricMap`](@ref) or `nothing`) plus an increment fitted here
@@ -1314,8 +1323,10 @@ with every star the images share and the reference `gaia` (Gaia DR3's columns, a
 them).  `images[e]` is a loader's metadata (`name`, `band`, `ny`, `nx`, `pixel_origin`, `to_sky`, `epoch`, `observer`)
 and `catalogs[e]` its catalog (the columns `fit_image_astrometry` takes, and `mag_<band>`), in `pixel_origin`.
 
-1. Each image's stars are cut by `options` (as the per-image fit cuts them), carried through its map and its file WCS
-   onto a tangent plane over all the images, and linearized there, each detection with its own Jacobian.
+1. Each image's stars are cut by `options` (as the per-image fit cuts them; with `preselected`, each catalog holds only
+   the rows [`select_stars`](@ref CrowdPhot.Astrometry.select_stars) keeps with these options, and they are not cut
+   again), carried through its map and its file WCS onto a tangent plane over all the images, and linearized there,
+   each detection with its own Jacobian.
 2. Images without a map are shifted onto their aligned neighbors (or the reference) by the peak of their offsets within
    `coarse_rad`, working outward from those with a map.
 3. Detections closer than `crossmatch_rad` are linked as one star (friends of friends; a group with two detections of
@@ -1337,7 +1348,7 @@ covariance), and the `report`: the per-image table (`images`), the per-detection
 """
 function register_images(catalogs, images, gaia; maps = fill(nothing, length(images)), options::AstrometryOptions = AstrometryOptions(max_order = 5),
                          register::RegisterOptions = RegisterOptions(), reference::GaiaDR3Reference = GaiaDR3Reference(),
-                         observer_fallback::Symbol = :earth)
+                         observer_fallback::Symbol = :earth, preselected::Bool = false)
     o = options; ro = register
     Joint.check_options(o); Joint.check_options(ro)
     ne = length(images)
@@ -1370,11 +1381,11 @@ function register_images(catalogs, images, gaia; maps = fill(nothing, length(ima
                                            "in the solve, so stars that moved, other than those matched to the reference, are clipped or absorbed by the floors")
     # the rest with D known to the compiler (the stars' blocks, R's type, follow from it)
     return _register_images(Val(D), catalogs, images, gaia, maps, o, ro, reference, observer_fallback, names, excluded, warnings, fixed_order, K, nt, kcmax,
-                            epochs, epoch_id, t_mid)
+                            epochs, epoch_id, t_mid, preselected)
 end
 
 function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, reference, observer_fallback, names, excluded, warnings, fixed_order, K, nt,
-                          kcmax, epochs, epoch_id, t_mid) where {D}
+                          kcmax, epochs, epoch_id, t_mid, preselected) where {D}
     warn!(msg) = (push!(warnings, msg); @warn msg; nothing)
     ne = length(images)
     # 1. the detections (each image's size and origin as plain vectors: the images' metadata may be of different types)
@@ -1388,7 +1399,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     end
     dets = (; img = Int[], row = Int[], p = V2[], C = M2[], P = V2[], mag = Float64[], snr = Float64[], block = Int[])
     for e in 1:ne
-        st = select_stars(catalogs[e], String(images[e].band), o, origins[e])
+        st = select_stars(catalogs[e], String(images[e].band), o, origins[e]; cut = !preselected)
         _detections!(dets, st, e, maps[e], nys[e], nxs[e], origins[e])          # a function barrier: the catalog's own types
     end
     (; img, row, p, C, P, mag, snr, block) = dets
@@ -1438,22 +1449,25 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     coarse = fill(V2(NaN, NaN), ne)
     rc = o.coarse_rad / frame.scale; rm = o.reference_match_rad / frame.scale
     u0 = [R.v[i] for i in 1:n]                                         # the positions at Θ0 (no corrections yet)
-    pts(es) = (idx = findall(i -> img[i] in es, 1:n); isempty(idx) ? zeros(2, 0) : reduce(hcat, u0[idx]))
-    aligned = Set(e for e in 1:ne if maps[e] !== nothing); todo = [e for e in 1:ne if maps[e] === nothing]
+    dimg = _by_image(R)
+    cols(idx) = isempty(idx) ? zeros(2, 0) : reduce(hcat, u0[idx]); pts(e) = cols(dimg[e])
+    todo = [e for e in 1:ne if maps[e] === nothing]
+    # the aligned images' positions, grown as images are aligned (the coarse offset doesn't depend on their order)
+    ia = [dimg[e] for e in 1:ne if maps[e] !== nothing]
+    A = isempty(todo) || isempty(ia) ? zeros(2, 0) : cols(reduce(vcat, ia))
     while !isempty(todo)
         progress = false
         for e in copy(todo)
-            S = pts([e]); A = pts(collect(aligned)); s0 = coarse_offset(S, A, rc, rm)
-            nl = isempty(A) || isempty(S) ? 0 : length(cross_pairs(KA.CPU(), S, A, rc).idx)
-            nl == 0 && continue
+            S = pts(e); s0, npairs = _coarse_offset(S, A, rc, rm)
+            npairs == 0 && continue
             Jc = _plane_jac(R, e, (R.ny[e] + 1) / 2, (R.nx[e] + 1) / 2)
             coarse[e] = Jc \ (-s0); Θ0[1, e] = coarse[e][1]; Θ0[nt + 1, e] = coarse[e][2]
-            for i in 1:n; img[i] == e && (u0[i] = R.v[i] + R.J[i] * coarse[e]); end      # where it now puts its stars
-            push!(aligned, e); filter!(!=(e), todo); progress = true
+            for i in dimg[e]; u0[i] = R.v[i] + R.J[i] * coarse[e]; end      # where it now puts its stars
+            A = hcat(A, pts(e)); filter!(!=(e), todo); progress = true
         end
         progress && continue
         for e in todo                                                   # no overlap with any aligned image: the reference
-            S = pts([e]); s0 = isempty(G) ? zero(V2) : coarse_offset(S, reduce(hcat, G), rc, rm)
+            S = pts(e); s0 = isempty(G) ? zero(V2) : coarse_offset(S, reduce(hcat, G), rc, rm)
             Jc = _plane_jac(R, e, (R.ny[e] + 1) / 2, (R.nx[e] + 1) / 2)
             coarse[e] = Jc \ (-s0); Θ0[1, e] = coarse[e][1]; Θ0[nt + 1, e] = coarse[e][2]
         end
@@ -1797,12 +1811,16 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
     # measured against those means and kept out of them, and out of the band's offset, the median over the solve's images:
     # an excluded image is often one that failed (an exposure whose guiding failed was 4 mag off), and one such in a band's
     # mean shifted every other image's offset, and so its flux scale, by 0.08 mag
-    off = fill(NaN, n)
-    for m in R.members, i in m
-        isfinite(R.mag[i]) || continue
-        inband = [j for j in m if R.bands[R.img[j]] == R.bands[R.img[i]] && isfinite(R.mag[j])]
-        kept = [R.mag[j] for j in inband if !R.excluded[R.img[j]]]
-        length(inband) >= 2 && !isempty(kept) && (off[i] = R.mag[i] - mean(kept))
+    off = fill(NaN, n); kept = Float64[]
+    for m in R.members, b in unique(R.bands[R.img[j]] for j in m)    # each band's mean once per star
+        empty!(kept); na = 0
+        for j in m
+            (R.bands[R.img[j]] == b && isfinite(R.mag[j])) || continue
+            na += 1; R.excluded[R.img[j]] || push!(kept, R.mag[j])
+        end
+        (na >= 2 && !isempty(kept)) || continue
+        μ = mean(kept)
+        for j in m; R.bands[R.img[j]] == b && isfinite(R.mag[j]) && (off[j] = R.mag[j] - μ); end
     end
     raw = [let v = [off[i] for i in byimg[e] if isfinite(off[i])]; isempty(v) ? NaN : median(v) end for e in 1:ne]
     bandmean = Dict(b => (v = filter(isfinite, raw[(R.bands .== b) .& .!R.excluded]); isempty(v) ? NaN : median(v)) for b in unique(R.bands))
@@ -1873,33 +1891,45 @@ _mas_per_px(R, row, col) = 3.6e6 * Joint._sky_jacobian(R.frame, row, col)
 
 # Each star's covariance with the maps' uncertainty added: its unknowns ẑ = S⁻¹ (Σ HᵀW (v + Aθ) + ...) move with the maps'
 # coefficients θ by G = S⁻¹ M, M = Σᵢ HᵢᵀWᵢAᵢ over its active detections, so Var ẑ = S⁻¹ + G Σθ Gᵀ (S⁻¹ = `st.Vx`, Σθ the
-# group's covariance).  The products with Σθ are taken for chunks of stars at once (BLAS).
+# group's covariance).  M has rows only for the star's images (and the populations' means), so the stars are taken in
+# chunks by their image sets (`_set_chunks`), each chunk against the rows of Σθ for its images: in a mosaic a few images
+# out of many.  A chunk reaching half the group's images or more takes Σθ whole.
 function star_covariances(R::Registration{D}, sets, fit, st, W) where {D}
     Vx = copy(st.Vx); nt = R.nt
     for (k, E) in enumerate(sets.groups)
         loc = zeros(Int, length(R.names)); for (q, e) in enumerate(E); loc[e] = q; end
         Σθ = fit.Σ[k]; Pt = size(Σθ, 1); P = 2nt * length(E); nx = Pt - P
         stars = [s for s in sets.stars[k] if isfinite(st.x[s][1])]
-        Yb = zeros(Pt, D * 1024); Zb = similar(Yb)
-        for c in Iterators.partition(stars, 1024)
-            Y = view(Yb, :, 1:(D * length(c))); fill!(Y, 0.0)
+        isempty(stars) && continue
+        ssets = [sort!(unique!([loc[R.img[i]] for i in R.members[s] if fit.active[i] && loc[R.img[i]] > 0])) for s in stars]
+        order, bounds = _set_chunks(ssets)
+        cmax = maximum(length, bounds); Yb = zeros(Pt, D * cmax); Zb = similar(Yb)
+        mark = falses(length(E)); off = zeros(Int, length(E))
+        for c in bounds
+            fill!(mark, false); for q in c, j in ssets[order[q]]; mark[j] = true; end
+            Ec = findall(mark); whole = 2length(Ec) >= length(E)
+            for (m, j) in enumerate(Ec); off[j] = whole ? (j - 1) * 2nt : (m - 1) * 2nt; end
+            rows = whole ? (1:Pt) : vcat([(j - 1) * 2nt + r for j in Ec for r in 1:2nt], P .+ (1:nx))
+            nr = length(rows); xr = whole ? P : 2nt * length(Ec)          # the means' first row less one
+            Σs = whole ? Σθ : Σθ[rows, rows]
+            Y = view(Yb, 1:nr, 1:(D * length(c))); fill!(Y, 0.0)
             Threads.@threads for col in eachindex(c)
-                s = c[col]
+                s = stars[order[c[col]]]
                 for i in R.members[s]
                     (fit.active[i] && loc[R.img[i]] > 0) || continue
-                    G = R.J[i]' * W[i] * _H(R, i); o = (loc[R.img[i]] - 1) * 2nt       # 2 x D: Aᵢᵀ Wᵢ Hᵢ = Xᵢ ⊗ (Jᵢᵀ Wᵢ Hᵢ)
+                    G = R.J[i]' * W[i] * _H(R, i); o = off[loc[R.img[i]]]       # 2 x D: Aᵢᵀ Wᵢ Hᵢ = Xᵢ ⊗ (Jᵢᵀ Wᵢ Hᵢ)
                     @inbounds for ax in 1:2, j in 1:nt, d in 1:D
                         Y[o + (ax - 1) * nt + j, (col - 1) * D + d] += R.X[j, i] * G[ax, d]
                     end
                 end
                 if nx > 0                                     # the star's prior on the populations' means: C's rows
                     Cs = _Cmat(R, s)
-                    @inbounds for a in 1:nx, d in 1:D; Y[P + a, (col - 1) * D + d] = Cs[d, a]; end
+                    @inbounds for a in 1:nx, d in 1:D; Y[xr + a, (col - 1) * D + d] = Cs[d, a]; end
                 end
             end
-            Z = view(Zb, :, 1:(D * length(c))); mul!(Z, Σθ, Y)
-            for (col, s) in enumerate(c)
-                r = (col - 1) * D .+ (1:D)
+            Z = view(Zb, 1:nr, 1:(D * length(c))); mul!(Z, Σs, Y)
+            for (col, q) in enumerate(c)
+                s = stars[order[q]]; r = (col - 1) * D .+ (1:D)
                 Q = SMatrix{D, D, Float64, D * D}(view(Y, :, r)' * view(Z, :, r))
                 Vx[s] = Vx[s] + Vx[s] * Q * Vx[s]
             end

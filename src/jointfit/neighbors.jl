@@ -123,9 +123,9 @@ end
     out[i] = best
 end
 
-function nb_search(be, Q, R, r, self)
+function nb_search(be, Q, R, r, self; grid = nothing)
     T = eltype(R); NQ = size(Q, 2)
-    g = cell_grid(be, R, r)
+    g = grid === nothing ? cell_grid(be, R, r) : grid
     cnt = KA.zeros(be, Int32, NQ + 1)
     launch!(nb_scan_kernel!, be, NQ, cnt, cnt, cnt, Q, R, g.cstart, g.order, g.cg, T(r)^2, self, false)
     ptr = _scan_from_one(cnt)
@@ -146,13 +146,14 @@ Non-finite positions have no neighbors.  Deterministic, and the same on every ba
 pairs_within(be, P::AbstractMatrix, r::Real) = nb_search(be, P, P, r, true)
 
 """
-    cross_pairs(be, A, B, r) -> NeighborList
+    cross_pairs(be, A, B, r; grid = nothing) -> NeighborList
 
 For each point of `A`, the points of `B` within Euclidean distance `r` (inclusive), ascending
 (positions in rows 1-2 of each matrix, on backend `be`; the same element type).  Non-finite
-positions have no neighbors.
+positions have no neighbors.  `grid`, `cell_grid(be, B, r)` made once, serves searches of
+several `A` against one `B`.
 """
-cross_pairs(be, A::AbstractMatrix, B::AbstractMatrix, r::Real) = nb_search(be, A, B, r, false)
+cross_pairs(be, A::AbstractMatrix, B::AbstractMatrix, r::Real; grid = nothing) = nb_search(be, A, B, r, false; grid)
 
 """
     nearest_within(be, A, B, r) -> Vector{Int32}

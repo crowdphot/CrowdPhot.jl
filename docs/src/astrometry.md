@@ -76,6 +76,7 @@ AstrometryOptions
 GaiaDR3Reference
 observer_position
 gaia_years
+CrowdPhot.Astrometry.select_stars
 ```
 
 ### [The pixel-phase correction](@id astrometry_phase)

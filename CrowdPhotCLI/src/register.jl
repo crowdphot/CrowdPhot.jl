@@ -105,12 +105,17 @@ function register_run(ctx, u, dir)
         made_from == hashes[im.name] ||
             cli_error("image $(im.name): photometry image's output was made from " * (made_from === nothing ? "an image file its record does not name" : "another version of its file") *
                       "; rerun photometry image for it")
-        cat, cmeta = read_catalog(joinpath(p, "catalog.parquet"))
         loader = s.loader == "auto" ? CrowdPhot.image_loader(im.path) : Symbol(s.loader)
         md = CrowdPhot.load_metadata(im.path; loader, generic_fits = gopts)
         md.to_sky === nothing && cli_error("image $(im.name) ($(im.path)): the file has no WCS")
+        # only the columns the astrometric cut reads, and only the rows it keeps: every image's whole catalog held at once
+        # would take more memory than the solve
+        b = String(md.band)
+        cat, cmeta = read_catalog(joinpath(p, "catalog.parquet"); columns = ["x", "y", "x_err", "y_err", "xy_cov", "flux_$b", "flux_err_$b", "mag_$b"])
         string(md.pixel_origin) == get(cmeta, "pixel_origin", string(md.pixel_origin)) ||
             cli_error("image $(im.name): its catalog's pixel_origin is $(cmeta["pixel_origin"]), its loader's $(md.pixel_origin)")
+        sel = CrowdPhot.Astrometry.select_stars(cat, b, a.options, md.pixel_origin).sel
+        cat = map(v -> v[sel], cat)
         # Roman without its ephemeris: near L2, as the single-image fit takes it
         loader === :roman && md.observer === nothing &&
             (md = merge(md, (; observer = CrowdPhot.Astrometry.observer_position(md.epoch; fallback = :l2, image = im.name))))
@@ -128,7 +133,7 @@ function register_run(ctx, u, dir)
     @info "register: $(count(isnothing, maps)) of $n images without a map from photometry image; BLAS on $(STARTUP_BLAS_THREADS[]) threads for the solve"
     t = @elapsed R = try
         with_blas_threads(STARTUP_BLAS_THREADS[]) do
-            register_images(cats, metas, gaia; maps, options = a.options, register = s.register, reference = a.reference)
+            register_images(cats, metas, gaia; maps, options = a.options, register = s.register, reference = a.reference, preselected = true)
         end
     catch err
         err isa ArgumentError || rethrow()
