@@ -196,9 +196,14 @@ function plan_resolve!(ctx)
             joinpath(reg, "astrometry", "$(im.name).toml"), "register"
         else
             f = joinpath(image_output(rd, im), "astrometry.toml")
-            isfile(f) || cli_error("image $(im.name) has no astrometric map: register has not run, and photometry image fitted none for it; with an " *
-                                   "astrometric reference every image needs one (run `$(command(ctx.cfg, "register"))`, or remove it from [images].list)")
-            f, "photometry image"
+            if isfile(f)
+                f, "photometry image"
+            elseif im.name in s.exclude
+                nothing, "wcs"          # an excluded image is in no tile: only its footprint is used, from the file's WCS
+            else
+                cli_error("image $(im.name) has no astrometric map: register has not run, and photometry image fitted none for it; with an " *
+                          "astrometric reference every image needs one (run `$(command(ctx.cfg, "register"))`, add it to [plan].exclude, or remove it from [images].list)")
+            end
         end
         to_sky = md.to_sky
         cal = Dict{String, Any}("image_hash" => inputs["image $(im.name)"], "psf" => _in_run(ctx, psf), "psf_hash" => get!(() -> file_hash(psf), fhash, psf),

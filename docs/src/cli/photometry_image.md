@@ -288,7 +288,7 @@ fails with an error naming the file, and `extended_orientation` decides it, for 
 `extended_orientation = {"roman_wfi_epsf_0354.asdf" = "rotated"}`. An entry applies wherever that file's extended PSF
 is read: the start, the bootstrap's wings, and `spike_ratio`'s, in this stage and in `photometry joint`. Each entry is
 an input of the images that read its file, so changing it makes only those images stale. An entry for a file that no
-image reads is an error.
+image reads is not used, with a warning, so a run cut down to some of its images keeps its configuration.
 
 **A table by band** need not name every band: an image whose band it lacks starts from its loader's default, and the
 stage says so for each such image. A key that names none of the run's bands is an error, so a misspelled band is not

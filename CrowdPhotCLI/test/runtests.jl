@@ -1048,7 +1048,9 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         @test code == 1 && occursin("states no STPSF version", text)
         @test_throws "extended_orientation: \"$(basename(epsf))\" must be \"stored\" or \"rotated\", not \"flipped\"" run_stage(stage, eo("{\"$(basename(epsf))\" = \"flipped\"}"))
         @test_throws "extended_orientation must be a table of CRDS ePSF file names" run_stage(stage, eo("\"rotated\""))
-        @test_throws "[photometry.image.psf].extended_orientation: no image of the run reads roman_wfi_epsf_9999.asdf" run_stage(stage, eo("{\"roman_wfi_epsf_9999.asdf\" = \"rotated\"}"))
+        # an entry no image reads is not used, with a warning: a run cut to some of its images keeps its config
+        @test_logs (:warn, "[photometry.image.psf].extended_orientation: no image of the run reads roman_wfi_epsf_9999.asdf; the entry is not used") match_mode = :any CrowdPhotCLI.resolve_images!(
+            first(stage.settings(eo("{\"roman_wfi_epsf_9999.asdf\" = \"rotated\"}"))))
         CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => epsf)
         # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
         # is asked (resolving a date or "latest" is CRDSClient's)
@@ -1754,6 +1756,25 @@ end
     # with an astrometric reference, an image without a map (no register, none from photometry image) is an error naming it
     write(joinpath(dir, "ref.toml"), toml * "[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
     @test_throws "image $(names[1]) has no astrometric map" run_stage(stage, load_config(joinpath(dir, "ref.toml")); mode = :rerun)
+    # an image in [plan].exclude needs none: it is in no tile, and its footprint comes from its file's WCS
+    out = joinpath(dir, "run", "photometry", "image", names[2]); mkpath(out)
+    mf = CrowdPhot.Astrometry.map_frame(64, 64, 0)
+    CrowdPhot.Astrometry.write_astrometry(joinpath(out, "astrometry.toml"), CrowdPhot.Astrometry.AstrometricMap(; cy = [0.0], cx = [0.0], mf.y0, mf.x0, mf.h,
+        pixel_origin = 0, covariance = zeros(2, 2)); image = names[2], image_hash = file_hash(joinpath(dir, "data", "$(names[2]).asdf")))
+    write(joinpath(dir, "ex.toml"), replace(toml, "[plan]\n" => "[plan]\nexclude = [$(repr(names[1]))]\n") * "[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "ex.toml")); mode = :rerun))
+    @test code == 0 || (println(text); false)
+    pims = TOML.parsefile(joinpath(dir, "run", "plan", "record.toml"))["plan"]["images"]
+    @test pims[names[1]]["map_source"] == "wcs" && pims[names[2]]["map_source"] == "photometry image"
+    # and photometry joint finds the plan current: the excluded image's map source is not compared
+    joint = CrowdPhotCLI.STAGES["photometry joint"]; jcfg = load_config(joinpath(dir, "ex.toml"))
+    jctx() = CrowdPhotCLI.Context(jcfg, joint, CrowdPhotCLI.run_dir(jcfg), first(joint.settings(jcfg)), Dict{String, Any}(), "cpu", "float32", nothing)
+    @test !isempty(joint.units(jctx()))
+    # but its gaining a map later is a change: its footprint sets the frame's scale
+    out = joinpath(dir, "run", "photometry", "image", names[1]); mkpath(out)
+    CrowdPhot.Astrometry.write_astrometry(joinpath(out, "astrometry.toml"), CrowdPhot.Astrometry.AstrometricMap(; cy = [0.0], cx = [0.0], mf.y0, mf.x0, mf.h,
+        pixel_origin = 0, covariance = zeros(2, 2)); image = names[1], image_hash = file_hash(joinpath(dir, "data", "$(names[1]).asdf")))
+    @test_throws "image $(names[1]): the plan used the file's WCS; now it would use photometry image's map" joint.units(jctx())
 end
 
 @testset "photometry joint" begin

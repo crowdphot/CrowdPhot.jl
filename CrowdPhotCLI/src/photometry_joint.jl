@@ -78,8 +78,15 @@ function plan_input_changes(ctx, rec, plans)
     registered = s.reference && finished_record(joinpath(rd, "register")) !== nothing
     source = !s.reference ? "wcs" : registered ? "register" : "photometry image"
     what(x) = x == "wcs" ? "the file's WCS" : "$x's map"
-    for n in sort!([n for (n, c) in cal if get(c, "map_source", source) != source])
-        push!(changes, "image $n: the plan used $(what(cal[n]["map_source"])); now it would use $(what(source))")
+    # an excluded image without photometry image's map has its file's WCS (plan_resolve!'s rule): its footprint still sets
+    # the frame's scale, so its gaining a map later is a change.  The record lists every image, those no region plan holds too
+    pr = get(rec, "plan", Dict{String, Any}())
+    used = Dict{String, Any}(n => c["map_source"] for (n, c) in get(pr, "images", Dict{String, Any}()) if haskey(c, "map_source"))
+    isempty(used) && (used = Dict{String, Any}(n => get(c, "map_source", source) for (n, c) in cal))
+    excluded = Set{String}(get(get(get(rec, "options", Dict{String, Any}()), "plan", Dict{String, Any}()), "exclude", String[]))
+    chosen(n) = source == "photometry image" && n in excluded && haskey(s.images, n) && !isfile(joinpath(image_output(rd, s.images[n]), "astrometry.toml")) ? "wcs" : source
+    for n in sort!([n for (n, u) in used if u != chosen(n)])
+        push!(changes, "image $n: the plan used $(what(used[n])); now it would use $(what(chosen(n)))")
     end
     scales = registered && something(s.apply, true)
     scales == haskey(old, "register images") ||

@@ -416,7 +416,8 @@ function resolve_images!(s)
         isempty(extra) || cli_error("[photometry.image.psf].$k: no image of the run is in band $(join(extra, ", ")) (the run's bands: $(join(sort!(collect(bands)), ", ")))")
     end
     extra = sort!(collect(setdiff(keys(p.extended_orientation), oriented)))
-    isempty(extra) || cli_error("[photometry.image.psf].extended_orientation: no image of the run reads $(join(extra, ", "))")
+    # a warning, so a run cut to some of its images keeps its config (a misspelled name leaves its file to crds_epsf_orientation's rules)
+    isempty(extra) || @warn "[photometry.image.psf].extended_orientation: no image of the run reads $(join(extra, ", ")); the entry is not used"
     isempty(absent) || cli_error("$(length(absent)) file$(length(absent) > 1 ? "s are" : " is") not found:\n  " * join(absent, "\n  "))
     return out
 end

@@ -33,7 +33,9 @@ split, and the files' formats in full.
   elsewhere.
 - **Each image's astrometric map**, when the run has an astrometric reference. `plan` uses the map `register` fitted
   or, if `register` hasn't run, the one `photometry image` wrote (`astrometry.toml`). An image with neither stops the
-  stage with an error that names it. Without an astrometric reference, each image's own WCS is used.
+  stage with an error that names it, unless `[plan].exclude` lists it: an excluded image is fitted in no tile, and
+  `plan` uses only its footprint, for the frame's pixel scale and the plan's list of excluded images, taken from its
+  file's WCS. Without an astrometric reference, each image's own WCS is used.
 - **`register`'s flux scales**, when the configuration sets `apply_flux_scales = true`. By default they are used when
   `register` has run, and otherwise every scale is 1, with a message.
 
