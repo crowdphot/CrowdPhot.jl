@@ -339,4 +339,5 @@ The check changes nothing: no catalog, PSF, or map.
 ```@docs
 register_images
 RegisterOptions
+CrowdPhot.Astrometry.capped_stars
 ```

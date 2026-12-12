@@ -1,7 +1,7 @@
 # The `register` stage (docs/src/cli/register.md): one solve over every image's single-image catalog and the astrometric
 # reference, CrowdPhot.Astrometry's `register_images`, giving each image its final astrometric map.
 
-const REGISTER_KEYS = ("common_max_order", "crossmatch_rad", "max_solves", "exclude", "band_check", "epoch_check", "epoch_gap", "full_memberships", "backend", "precision", "astrometry")
+const REGISTER_KEYS = ("common_max_order", "crossmatch_rad", "max_solves", "max_stars_per_image", "exclude", "band_check", "epoch_check", "epoch_gap", "full_memberships", "backend", "precision", "astrometry")
 
 """
     register_settings(cfg) -> (settings, options)
@@ -36,7 +36,8 @@ function register_settings(cfg::Config)
                          band_check = setting(t, "register", "band_check", Bool; default = true),
                          epoch_check = setting(t, "register", "epoch_check", Bool; default = true),
                          epoch_gap = setting(t, "register", "epoch_gap", Float64; default = 30.0),
-                         proper_motions = setting(cfg.data, "", "fit_proper_motions", Bool; default = true))
+                         proper_motions = setting(cfg.data, "", "fit_proper_motions", Bool; default = true),
+                         max_stars_per_image = setting(t, "register", "max_stars_per_image", Int))
     try
         check_options(ro)
     catch err
@@ -49,6 +50,7 @@ function register_settings(cfg::Config)
                                                                 "crossmatch_rad" => ro.crossmatch_rad, "max_solves" => ro.max_solves, "exclude" => exclude,
                                                                 "band_check" => ro.band_check, "epoch_check" => ro.epoch_check, "epoch_gap" => ro.epoch_gap,
                                                                 "fit_proper_motions" => ro.proper_motions, "full_memberships" => full_memberships))
+    ro.max_stars_per_image === nothing || (record["register"]["max_stars_per_image"] = ro.max_stars_per_image)
     merge!(record, a.record)
     generic = nothing
     loader in ("auto", "generic_fits") && ((generic, record["images.generic_fits"]) = generic_loader_settings(cfg))
@@ -158,6 +160,7 @@ function register_run(ctx, u, dir)
     med(v) = (w = filter(isfinite, v); isempty(w) ? NaN : round(sort(w)[cld(length(w), 2)]; digits = 1))
     @info "register: $(rp.n_stars) stars, $(rp.n_reference_matched) matched to the reference, in $(round(t; digits = 1)) s; orders $(join(("$k: $(count(==(k), rp.orders))" for k in sort!(unique(rp.orders))), ", ")), " *
           "common $(rp.common_order); median floor $(med(rp.images.floor)) mpx, err_rel $(med(rp.images.err_rel_x)) x $(med(rp.images.err_rel_y)) mpx (x y)"
+    rp.capped > 0 && @info "register: $(rp.capped) of $n images brought only some of their stars, about $(s.register.max_stars_per_image) each (max_stars_per_image)"
     rec = Dict{String, Any}(
         "exclude" => s.register.exclude, (s.exclude_file === nothing ? () : ("exclude_file" => s.exclude_file,))...,
         "orders" => Dict{String, Any}(names[e] => rp.orders[e] for e in 1:n),
@@ -175,7 +178,7 @@ function register_run(ctx, u, dir)
         "solves" => Dict{String, Any}("base" => rp.solves.base, "final" => rp.solves.final),
         "relinearizations" => rp.relinearizations, "linearization_error" => rp.linearization_error,
         "coarse_offsets" => Dict{String, Any}(names[e] => [c...] for (e, c) in enumerate(rp.coarse) if c !== nothing),
-        "stars" => rp.n_stars, "reference_stars" => rp.n_reference, "reference_matched" => rp.n_reference_matched, "proper_motions" => rp.proper_motions,
+        "stars" => rp.n_stars, "capped_images" => rp.capped, "reference_stars" => rp.n_reference, "reference_matched" => rp.n_reference_matched, "proper_motions" => rp.proper_motions,
         # each group's number of populations (they are in populations.parquet) and the BIC of each number tried
         (rp.motions === nothing ? () : ("motions" => [Dict{String, Any}("populations" => c.populations, "bic" => c.bic, "stars_measured" => c.stars_measured)
                                                      for c in rp.motions],))...,
