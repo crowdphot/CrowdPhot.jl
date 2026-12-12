@@ -5,10 +5,11 @@
 # What photometry joint's process holds besides a tile's fit while it fits a cell, which [plan].max_memory's cpu budget
 # (the host's memory) must also cover.  The cell's images are loaded whole and kept for its tiles: their data and weight,
 # Float32 from every loader (8 bytes per pixel), and their PSFs.  The allowance is the rest: Julia's runtime, compiled
-# code and libraries, the loaders' caches, the extended PSFs of spike_ratio (one per band, ~50 MB each), and memory freed
-# but not yet returned to the system; ~3 GB on the M13 example's core cell (18 images, on the CPU).
+# code and libraries (0.8 GB), the loaders' caches, and memory freed but not yet collected or returned to the system;
+# 2.1 to 3.4 GB on the M13 example's core cell (4 to 18 images, on the CPU, the heap limit not binding).  The fit's
+# products and spike_ratio's tables are the plan's estimate's, per tile.
 const HELD_BYTES_PER_PIXEL = 8
-const PROCESS_ALLOWANCE = 4e9
+const PROCESS_ALLOWANCE = 4e9         # (above the measured 3.4 GB, with room to spare)
 
 const PLAN_KEYS = ("skycells", "area", "frame_scale", "max_memory", "density", "density_factor", "overlap", "psf", "apply_flux_scales", "exclude")
 # [photometry.joint]'s keys: what the plan carries (products, columns, precision, the fitting options), the backends it

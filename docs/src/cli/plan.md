@@ -178,9 +178,10 @@ budget, since a GPU's estimate is its device memory and the CPU's is the host's.
 every kind, or one per kind, `{gpu = "22GB", cpu = "56GB"}`, each for the smallest device of that kind the cells may
 be fitted on.
 
-The CPU's estimate covers the whole process, so its budget can be the memory a job is given. Besides the tile's fit, it
-counts the cell's images, which `photometry joint` loads whole and keeps for all of the cell's tiles (8 bytes per
-pixel, about 0.13 GB for each Roman detector image, plus its PSF), and 4 GB for Julia itself and the rest. A cell
+The CPU's estimate covers the whole process, so its budget can be the memory a job is given. Besides the tile's fit,
+it counts the tile's products and the `spike_ratio` column's tables, the cell's images, which `photometry joint` loads
+whole and keeps for all of the cell's tiles (8 bytes per pixel, about 0.13 GB for each Roman detector image, plus its
+PSF), and 4 GB for Julia itself and the rest. A cell
 whose images alone exceed the budget cannot be fitted on the CPU within it, however it is tiled, and `plan` says so.
 A GPU's estimate counts only its own memory. The host memory of a GPU node is not budgeted, and on a machine whose
 GPU shares the host's memory (Apple silicon) the process needs room beyond the GPU's budget.
