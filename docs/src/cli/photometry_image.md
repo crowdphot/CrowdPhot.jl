@@ -638,8 +638,8 @@ on their own: `table_meta_yaml` (astropy: each column's unit, and the values as 
 
 ### [Further statistics: `columns`](@id cli_photometry_image_columns)
 
-`columns` adds statistics to the catalog's default columns by name; see [Joint Output](@ref joint_output) for
-descriptions of the available statistics.
+`columns` adds statistics to the catalog's default columns by name. The [table of statistics](@ref
+joint_statistics_table) lists every one, whether it is a default, and what it tells you.
 The defaults (`chisq_<band>`, `npix_<band>`, `crowding_<band>`, `spread_model`, and
 `sharpness`) are always returned. Statistics with error estimates also
 gives their error (e.g., `spread_model_err`). A per-band variant such as `spread_model_b` gives `spread_model_<band>` beside the pooled
