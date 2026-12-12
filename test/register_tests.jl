@@ -2,7 +2,8 @@ using CrowdPhot
 using CrowdPhot.Astrometry
 using CrowdPhot.Astrometry: map_frame, friends_of_friends, V2
 using CrowdPhot.Joint: TanGrid, grid_to_world, world_to_grid
-using LinearAlgebra: BLAS, I, Symmetric, cholesky, diag, issuccess, norm
+using LinearAlgebra: BLAS, Diagonal, I, Symmetric, cholesky, diag, issuccess, norm
+using SparseArrays: sparse
 using Statistics: median
 using StableRNGs: StableRNG
 using Test
@@ -356,7 +357,119 @@ end
               flux_F158 = [c.flux_F158[br]; f], flux_err_F158 = [c.flux_err_F158[br]; f ./ 1000], mag_F158 = [c.mag_F158[br]; fill(22.0, 6)])
     r = register_images([m.catalogs[1:6]; pair(); pair()], [m.images; merge(m.images[7], (; name = "img8"))], m.gaia; maps = [m.maps; m.maps[7]])
     @test r.report.own_orders[7:8] == [-1, -1] && count(w -> occursin("none of its stars ties it to the reference", w), r.report.warnings) == 2
+    rsp = register_images([m.catalogs[1:6]; pair(); pair()], [m.images; merge(m.images[7], (; name = "img8"))], m.gaia; maps = [m.maps; m.maps[7]],
+                          register = RegisterOptions(solver = :sparse))
+    @test rsp.report.own_orders[7:8] == [-1, -1]
     @test maximum(maximum(hypot((r.maps[e](y, x) .- m.truth[e](y, x))...) for (y, x) in zip(m.catalogs[e].y, m.catalogs[e].x)) for e in 1:6) < 0.02
+end
+
+@testset "Register: the sparse solve" begin
+    # solve_group_sparse (each image's own coefficients sparse, the common coefficients, ties, zero sums and populations'
+    # means a dense border) has solve_group's solutions and covariance, on random systems at every kind of constraint
+    A = CrowdPhot.Astrometry; rng = StableRNG(5); K = 2; nt = A.nterms(K); ne = 4
+    for nx in (0, 4)
+        Pt = 2nt * ne + nx; M = randn(rng, Pt, 3Pt); N = M * M' / Pt + I; b = randn(rng, Pt); Ns = sparse(N)
+        for ks in ([2, 1, 2, 0], [2, 2, 2, 2], [0, 0, 0, 0], [1, -1, 2, 0], [-1, -1, -1, -1]), kc in 0:K
+            d = A.solve_group(N, b, nt, ks, kc; cov = true); sp = A.solve_group(Ns, b, nt, ks, kc; cov = true)
+            @test isapprox(sp.Θ, d.Θ; atol = 1e-10) && isapprox(sp.ξ, d.ξ; atol = 1e-10)
+            @test all(isapprox(A._covblock(sp.Σ, e, f, nt), A._covblock(d.Σ, e, f, nt); atol = 1e-10) for e in 1:ne, f in 1:ne)
+            V = randn(rng, Pt, 3); @test isapprox(A._covmul(sp.Σ, V), d.Σ * V; atol = 1e-9)
+        end
+    end
+    # two affine images joined by many shared stars, with one reference star at the center, common order 0: the shift of
+    # their linear terms is fixed by the zero sum alone, which the sparse interior must not hold (it would be singular)
+    G = zeros(0, 12)
+    for qy in range(-1, 1; length = 19), qx in range(-1, 1; length = 19), ax in 1:2
+        r = zeros(12); x = [1.0, qy, qx]; o = (ax - 1) * 3; r[o .+ (1:3)] = x; r[6 .+ o .+ (1:3)] = -x; G = [G; r' ./ sqrt(2)]
+    end
+    for k in 1:2, ax in 1:2; r = zeros(12); r[(k - 1) * 6 + (ax - 1) * 3 + 1] = 1.0; G = [G; r']; end
+    N2 = G' * G; b2 = G' * randn(rng, size(G, 1))
+    d = A.solve_group(N2, b2, 3, [1, 1], 0); sp = A.solve_group(sparse(N2), b2, 3, [1, 1], 0)
+    @test d !== nothing && sp !== nothing && isapprox(sp.Θ, d.Θ; atol = 1e-10)
+    # a border that alone is singular clears `weak`, so that the back-off can't retry the last image it lowered
+    w = Ref{Union{Nothing, Tuple{Int, Int}}}((1, 0)); Nd = Matrix(Diagonal([1.0, 1, 1, 1, 0, 0]))
+    @test A.solve_group(sparse(Nd), ones(6), 1, [0, 0], 0; weak = w) === nothing && w[] === nothing
+    # a singular system whose null direction reaches the populations' means: rejected like the dense solve does
+    Gs = randn(StableRNG(2), 14, 13); Nsing = Gs * Gs'
+    @test A.solve_group(Nsing, randn(14), 3, [1, 1], 1) === nothing && A.solve_group(sparse(Nsing), randn(14), 3, [1, 1], 1) === nothing
+    # the border's test doesn't depend on the system's scale
+    @test all(A.solve_group(sparse(t * Matrix(1.0I, 4, 4)), t .* [1.0, 2, 3, 4], 1, [0, -1], 0) !== nothing for t in (1e-12, 1.0, 1e12))
+    # a pair, the second image turned 90°, joined by shared stars, one reference star at the center: the dense solve
+    # lowers the first image's linear terms; the sparse one, whose border holds that dependence, names the same image
+    G = zeros(0, 12)
+    for qy in range(-1, 1; length = 19), qx in range(-1, 1; length = 19)
+        for (a1, a2, s2) in ((1, 2, -1.0), (2, 1, 1.0))
+            r = zeros(12); r[(a1 - 1) * 3 .+ (1:3)] = [1.0, qy, qx]; r[6 .+ (a2 - 1) * 3 .+ (1:3)] = -s2 .* [1.0, -qx, qy]; G = [G; r' ./ sqrt(2)]
+        end
+    end
+    for k in 1:2, ax in 1:2; r = zeros(12); r[(k - 1) * 6 + (ax - 1) * 3 + 1] = 1.0; G = [G; r']; end
+    Nr = G' * G; br = G' * randn(rng, size(G, 1))
+    function backoff(N)
+        ks = [1, 1]; w = Ref{Union{Nothing, Tuple{Int, Int}}}(nothing)
+        for _ in 1:4
+            sol = A.solve_group(N, br, 3, ks, 0; weak = w)
+            (sol !== nothing || w[] === nothing) && return ks, sol
+            ks[w[][1]] = w[][2] - 1
+        end
+    end
+    (kd, sd), (ksp, ssp) = backoff(Nr), backoff(sparse(Nr))
+    @test kd == ksp == [0, 1] && isapprox(ssp.Θ, sd.Θ; atol = 1e-10)
+    # images 1 and 2 share a grid of stars, 2 and 3 one star, and 3 has the reference stars; at orders [1, 1, 0], common
+    # order 1, only image 3's tied linear terms (the mean of 1 and 2's) fix the pair's common linear terms
+    v3(k, a, j) = (k - 1) * 6 + (a - 1) * 3 + j; G = zeros(0, 18); pts = [(y, x) for y in (-0.8, 0.0, 0.8) for x in (-0.8, 0.0, 0.8)]
+    pr(k1, k2, q) = for a in 1:2; r = zeros(18); r[[v3(k1, a, j) for j in 1:3]] = [1.0, q...]; r[[v3(k2, a, j) for j in 1:3]] = -[1.0, q...]; G = [G; r' ./ sqrt(2)]; end
+    foreach(q -> pr(1, 2, q), pts); pr(2, 3, (0.0, 0.0))
+    for q in pts, a in 1:2; r = zeros(18); r[[v3(3, a, j) for j in 1:3]] = [1.0, q...]; G = [G; r']; end
+    N3 = G' * G; b3 = G' * randn(rng, size(G, 1))
+    for (ks3, kc3) in (([1, 1, 0], 1), ([1, 1, 1], 0))     # the latter: the pair floats against image 3, its pin, through the zero sum
+        d3 = A.solve_group(N3, b3, 3, ks3, kc3; cov = true); s3 = A.solve_group(sparse(N3), b3, 3, ks3, kc3; cov = true)
+        @test d3 !== nothing && s3 !== nothing && isapprox(s3.Θ, d3.Θ; atol = 1e-10)
+        @test all(isapprox(blk, A._covblock(d3.Σ, k..., 3); atol = 1e-10) for (k, blk) in s3.Σ.blocks)
+    end
+    @test A.solve_group(N3, b3, 3, [1, 1, 1], 1) === nothing && A.solve_group(sparse(N3), b3, 3, [1, 1, 1], 1) === nothing
+    # a weak but determined direction (curvature 2e-10) beside one only the constraints fix: the refinement converges
+    # to the dense solution (plain iterative refinement stalled at 0.4%)
+    Nw = Matrix(1.0I, 18, 18); Nw[2, 8] = Nw[8, 2] = -1.0; Nw[1, 7] = Nw[7, 1] = 1 - 2e-10; bw = zeros(18); bw[1] = 2e-10; bw[7] = -2e-10
+    for big in (0.0, 100.0)     # with a large, well-determined coefficient beside it, which mustn't hide its error
+        bw[13] = big
+        dw = A.solve_group(Nw, bw, 3, [1, 1, 1], 0; cov = true); sw = A.solve_group(sparse(Nw), bw, 3, [1, 1, 1], 0; cov = true)
+        @test dw !== nothing && sw !== nothing && isapprox(sw.Θ, dw.Θ; rtol = 1e-6) && all(isapprox(blk, A._covblock(dw.Σ, k..., 3); rtol = 1e-6) for (k, blk) in sw.Σ.blocks)
+        @test sw !== nothing && abs(sw.Θ[1, 1] - dw.Θ[1, 1]) < 1e-6
+    end
+    # random weak geometries (images joined by one to twenty stars, references on a few): the sparse solve never calls
+    # singular what the dense one solves, and when both solve they agree.  (The dense one may reject a system near the
+    # threshold that the sparse one solves: their tests measure singularity on different bases.)
+    rngf = StableRNG(11); sparse_only = 0; disagree = 0
+    for _ in 1:400
+        nef = rand(rngf, 3:6); Kf = rand(rngf, 1:2); ntf = A.nterms(Kf); Pf = 2ntf * nef; Gf = zeros(0, Pf)
+        vf(k, a, j) = (k - 1) * 2ntf + (a - 1) * ntf + j; bas(q) = [q[1]^i * q[2]^(n - i) for n in 0:Kf for i in n:-1:0]
+        for _ in 1:rand(rngf, 3:12)
+            k1, k2 = rand(rngf, 1:nef), rand(rngf, 1:nef); k1 == k2 && continue
+            for _ in 1:rand(rngf, [1, 1, 2, 5, 20]), a in 1:2
+                q = 2 .* rand(rngf, 2) .- 1; r = zeros(Pf); r[[vf(k1, a, j) for j in 1:ntf]] = bas(q); r[[vf(k2, a, j) for j in 1:ntf]] = -bas(q); Gf = [Gf; r' ./ sqrt(2)]
+            end
+        end
+        for k in rand(rngf, 1:nef, rand(rngf, 1:3)), _ in 1:rand(rngf, [1, 3, 10]), a in 1:2
+            q = 2 .* rand(rngf, 2) .- 1; r = zeros(Pf); r[[vf(k, a, j) for j in 1:ntf]] = bas(q); Gf = [Gf; r']
+        end
+        Nf = Gf' * Gf; bf = Gf' * randn(rngf, size(Gf, 1)); ksf = rand(rngf, -1:Kf, nef); kcf = rand(rngf, 0:Kf)
+        df = A.solve_group(Nf, bf, ntf, ksf, kcf); sf = A.solve_group(sparse(Nf), bf, ntf, ksf, kcf)
+        sparse_only += df !== nothing && sf === nothing
+        disagree += df !== nothing && sf !== nothing && !isapprox(sf.Θ, df.Θ; atol = 1e-6 * max(1, maximum(abs, df.Θ)))
+    end
+    @test sparse_only == 0 && disagree == 0
+    # the automatic choice: sparse for 64 images or more whose median star is in under a tenth of them
+    shallow = (; members = [[1, 2], [2, 3], [3, 4]]); deep = (; members = [collect(1:20) for _ in 1:3])
+    @test A._sparse_group(shallow, 1:64, 1:3, :auto) && !A._sparse_group(shallow, 1:63, 1:3, :auto) && !A._sparse_group(deep, 1:64, 1:3, :auto)
+    @test A._sparse_group(deep, 1:5, 1:3, :sparse) && !A._sparse_group(shallow, 1:64, 1:3, :dense)
+    @test_throws "solver must be" register_images(Any[], Any[(; name = "a", epoch = 1.0)], (;); register = RegisterOptions(solver = :fast))
+    # end to end: the sparse solve's maps, orders and errors are the dense solve's, with an excluded image
+    m = mosaic(; ne = 6); ro(s) = RegisterOptions(solver = s, exclude = ["img6"])
+    rd = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, register = ro(:dense))
+    rs = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, register = ro(:sparse))
+    @test rd.report.orders == rs.report.orders && rd.report.common_order == rs.report.common_order
+    @test maximum(maximum(abs, rd.maps[e](y, x) .- rs.maps[e](y, x)) for e in 1:6, y in (1, 200, 400), x in (1, 200, 400)) < 1e-8
+    @test isapprox(rd.report.images.err_rel_x, rs.report.images.err_rel_x; rtol = 1e-6) && isapprox(rd.report.stars.ra_err_frame, rs.report.stars.ra_err_frame; rtol = 1e-6, nans = true)
 end
 
 @testset "Register: nested held-out solves" begin

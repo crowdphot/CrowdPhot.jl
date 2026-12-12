@@ -1,7 +1,7 @@
 # The `register` stage (docs/src/cli/register.md): one solve over every image's single-image catalog and the astrometric
 # reference, CrowdPhot.Astrometry's `register_images`, giving each image its final astrometric map.
 
-const REGISTER_KEYS = ("common_max_order", "crossmatch_rad", "max_solves", "max_stars_per_image", "exclude", "band_check", "epoch_check", "epoch_gap", "full_memberships", "backend", "precision", "astrometry")
+const REGISTER_KEYS = ("common_max_order", "crossmatch_rad", "max_solves", "max_stars_per_image", "solver", "exclude", "band_check", "epoch_check", "epoch_gap", "full_memberships", "backend", "precision", "astrometry")
 
 """
     register_settings(cfg) -> (settings, options)
@@ -37,7 +37,8 @@ function register_settings(cfg::Config)
                          epoch_check = setting(t, "register", "epoch_check", Bool; default = true),
                          epoch_gap = setting(t, "register", "epoch_gap", Float64; default = 30.0),
                          proper_motions = setting(cfg.data, "", "fit_proper_motions", Bool; default = true),
-                         max_stars_per_image = setting(t, "register", "max_stars_per_image", Int))
+                         max_stars_per_image = setting(t, "register", "max_stars_per_image", Int),
+                         solver = Symbol(setting(t, "register", "solver", String; default = "auto")))
     try
         check_options(ro)
     catch err
@@ -49,7 +50,8 @@ function register_settings(cfg::Config)
     record = Dict{String, Any}("register" => Dict{String, Any}("common_max_order" => something(ro.common_max_order, a.options.max_order),
                                                                 "crossmatch_rad" => ro.crossmatch_rad, "max_solves" => ro.max_solves, "exclude" => exclude,
                                                                 "band_check" => ro.band_check, "epoch_check" => ro.epoch_check, "epoch_gap" => ro.epoch_gap,
-                                                                "fit_proper_motions" => ro.proper_motions, "full_memberships" => full_memberships))
+                                                                "fit_proper_motions" => ro.proper_motions, "full_memberships" => full_memberships,
+                                                                "solver" => string(ro.solver)))
     ro.max_stars_per_image === nothing || (record["register"]["max_stars_per_image"] = ro.max_stars_per_image)
     merge!(record, a.record)
     generic = nothing

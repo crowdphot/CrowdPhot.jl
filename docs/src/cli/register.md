@@ -117,6 +117,7 @@ crossmatch_rad = 0.1       # arcsec
 epoch_gap = 30.0           # days
 max_solves = 8
 # max_stars_per_image = 30000   # default: none, every selected star
+solver = "auto"            # or "dense", or "sparse"
 exclude = []               # or the path of a file with one image name per line
 band_check = true
 epoch_check = true
@@ -150,6 +151,7 @@ full_memberships = false
 | `full_memberships` | `false` | also write `memberships.parquet`, every star's probability of belonging to each population |
 | `max_solves` | `8` | the most solves of each fit; a warning if one is not settled by then |
 | `max_stars_per_image` | none | about the most stars an image brings to the solve, to bound its memory ([large runs](@ref cli_register_large)) |
+| `solver` | `"auto"` | how each group's equations are solved: `"dense"`, `"sparse"` (for a mosaic), or `"auto"`, sparse for a group of 64 images or more whose median star is in under a tenth of them ([large runs](@ref cli_register_large)) |
 | `exclude` | none | images left out of the solve, fitted afterwards on their own (below): an array of names, `["image_a", "image_b"]`, or the path of a text file with one name per line |
 | `band_check` | `true` | also solve each band alone, and report its difference from the all-band solve |
 | `epoch_check` | `true` | with two or more epochs, also solve each epoch alone, and report its difference from the all-epoch solve |
@@ -186,6 +188,12 @@ its diagnostics, where the peak is, but not of reading the catalogs and matching
   diagnostics that use the detections, the pixel-phase check and `dmag`, rest on fewer stars too.
 
 Leave it unset unless memory requires it. The log and the record's `capped_images` say how many images it cut.
+
+In a mosaic, where each image shares stars only with the images that overlap it, most of that system is zero.
+`solver = "auto"` then stores and factors only the image pairs that share stars, which takes about 10 GB rather than
+several hundred at 4,000 images, and gives the same maps to rounding. It is chosen for a group of 64 images or more whose median
+star is in under a tenth of them; in a deep stack, where most stars are in most images, the system is dense and is solved
+as one. `"dense"` and `"sparse"` force one or the other.
 
 **Planned references.** With a `mean` or `image` reference the solve has no reference term, and there is no common part to
 choose, so `common_max_order` is not used. `mean` makes the increments average to zero over the images at every order.
