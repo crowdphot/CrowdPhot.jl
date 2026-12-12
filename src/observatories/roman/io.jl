@@ -357,7 +357,9 @@ The metadata of a Roman WFI Level 2 file, without reading its pixels:
 - `observer`: Roman's barycentric position in AU, on EME2000's axes (ICRS's within 0.03 arcsec), from
   `meta.ephemeris`, carried by its velocity from the ephemeris's time to `epoch` when both are given (the ephemeris's
   time is within seconds of the exposure, in which Roman moves under 1e-6 AU); `nothing` when the file has no ephemeris,
-  its position is not finite, or its frame is not EME2000 (with a warning naming the frame).
+  its position is not finite, its frame is not barycentric on ICRS's axes (`"EME2000"`, `"ICRS"`, `"J2000"`, or one of
+  them with the origin `"BCRS"`, as flight files write `"ICRS/BCRS"`), or its position is not within 0.9-1.1 AU of the
+  barycenter (each with a warning).
 
 [`load_image`](@ref) returns the same values, read by the same code.
 """
@@ -389,13 +391,21 @@ function _observer(meta, epoch, fname)
     pos = [get(e, "spatial_" * c, nothing) for c in ("x", "y", "z")]
     all(known, pos) || return nothing
     frame = String(string(get(e, "ephemeris_reference_frame", "EME2000")))
-    # a frame not known (simulated files write "?") gives no position, as a file without an ephemeris: only the
-    # astrometric fit needs it, and it falls back with its own warning
-    if !(uppercase(frame) in ("EME2000", "ICRS", "J2000"))
-        @warn "$fname: meta.ephemeris is in the frame $(repr(frame)), not EME2000: the file gives no observer position"
+    # the frame's axes and its origin, when it states one (flight files: "ICRS/BCRS"); a frame not known (simulated files
+    # write "?"), or another origin, gives no position, as a file without an ephemeris: only the astrometric fit needs
+    # it, and it falls back with its own warning
+    parts = split(uppercase(frame), '/')
+    if !(length(parts) <= 2 && parts[1] in ("EME2000", "ICRS", "J2000") && get(parts, 2, "BCRS") == "BCRS")
+        @warn "$fname: meta.ephemeris is in the frame $(repr(frame)), not barycentric on ICRS's axes (EME2000, ICRS or ICRS/BCRS): the file gives no observer position"
         return nothing
     end
     p = SVector{3, Float64}(pos...)
+    # Roman is about 0.01 AU from Earth: a position far from 1 AU is mislabeled (geocentric, say, or in other units)
+    r = sqrt(sum(abs2, p)) / AU_KM
+    if !(0.9 <= r <= 1.1)
+        @warn "$fname: meta.ephemeris places Roman $(round(r; sigdigits = 3)) AU from the barycenter, not near Earth's orbit: the file gives no observer position"
+        return nothing
+    end
     vel = [get(e, "velocity_" * c, nothing) for c in ("x", "y", "z")]
     t = get(e, "time", nothing)
     if isfinite(epoch) && known(t) && all(known, vel)

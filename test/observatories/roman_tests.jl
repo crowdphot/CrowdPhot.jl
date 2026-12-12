@@ -701,8 +701,19 @@ end
         @test abs((load_metadata(q).epoch - epoch) * 86400 + 69.184) < 1e-3
         q = with_meta(OrderedDict("exposure" => OrderedDict("start_time" => tag(t0), "end_time" => tag(t1)),
                                   "ephemeris" => merge(eph, OrderedDict("ephemeris_reference_frame" => "GALACTIC"))))
-        md = @test_logs (:warn, r"meta.ephemeris is in the frame \"GALACTIC\", not EME2000: the file gives no observer position") load_metadata(q)
+        md = @test_logs (:warn, r"meta.ephemeris is in the frame \"GALACTIC\", not barycentric on ICRS's axes .*: the file gives no observer position") load_metadata(q)
         @test md.observer === nothing && isfinite(md.epoch)
+        # flight files' frame, ICRS's axes about the barycenter, in either case: the position as with EME2000
+        for f in ("ICRS/BCRS", "icrs/bcrs")
+            q = with_meta(OrderedDict("exposure" => OrderedDict("start_time" => tag(t0), "end_time" => tag(t1)), "ephemeris" => merge(eph, OrderedDict("ephemeris_reference_frame" => f))))
+            @test (@test_logs load_metadata(q)).observer ≈ mq.observer
+        end
+        # another origin, or a position far from 1 AU (a geocentric one, 1.5e6 km): no position, with a warning
+        q = with_meta(OrderedDict("exposure" => OrderedDict("start_time" => tag(t0), "end_time" => tag(t1)), "ephemeris" => merge(eph, OrderedDict("ephemeris_reference_frame" => "ICRS/GCRS"))))
+        @test (@test_logs (:warn, r"frame \"ICRS/GCRS\", not barycentric") load_metadata(q)).observer === nothing
+        q = with_meta(OrderedDict("exposure" => OrderedDict("start_time" => tag(t0), "end_time" => tag(t1)),
+                                  "ephemeris" => merge(eph, OrderedDict("spatial_x" => 1.5e6, "spatial_y" => 1.4e5, "spatial_z" => 5.9e4))))
+        @test (@test_logs (:warn, r"places Roman 0.0101 AU from the barycenter") load_metadata(q)).observer === nothing
         # the top-level functions, with the loader chosen by the file's content
         @test CrowdPhot.load_image(pathm; roman = (; area = nothing)).data == l2u.data
         @test CrowdPhot.load_metadata(pathm).epoch === l2m.epoch
