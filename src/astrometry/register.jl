@@ -768,8 +768,22 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
     ne = length(R.names)
     s0 = something(fixed, start, (; floors = [held[e] || !o.detection_floor ? 0.0 : 0.005 for e in 1:ne], kg = 1.0, vg = 0.0,
                                   active = sets.active0, gactive = trues(length(R.members))))
+    # an image held for too few stars takes its band's median fitted floor (or every fitted image's, none in its band),
+    # refreshed after each fit of the error model: few stars can't fit a floor, and none would judge their detections by
+    # their catalog errors alone, so that clipping takes the stars tying a poorly measured image to the others
+    pooled = [held[e] && !R.excluded[e] && o.detection_floor for e in 1:ne]
+    fitted = [e for e in 1:ne if !held[e]]
+    function pool(fl)
+        (any(pooled) && !isempty(fitted)) || return fl
+        fl = copy(fl); all_ = median(fl[fitted])
+        for e in findall(pooled)
+            band = [f for f in fitted if R.bands[f] == R.bands[e]]
+            fl[e] = isempty(band) ? all_ : median(fl[band])
+        end
+        return fl
+    end
     # the state as concrete types (s0's fields may be other array types, its prior a NamedTuple of the same layout)
-    floors::Vector{Float64} = s0.floors; kg::Float64 = s0.kg; vg::Float64 = s0.vg
+    floors::Vector{Float64} = pool(s0.floors); kg::Float64 = s0.kg; vg::Float64 = s0.vg
     active::Vector{Bool} = s0.active; gactive::Vector{Bool} = s0.gactive
     prior::Union{Nothing, PriorState} = get(s0, :prior, R.prior0)
     # with fewer than FEW_STARS reference stars matched, the reference's terms are held (scale 1, floor 0) and its stars
@@ -827,6 +841,7 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
         np_ = motion_prior!(R, sets, u, W, Wg, active, gactive, prior)
         np_ === nothing || (np_ = with_means(R, np_, [reduce(vcat, Vector.(c.m)) for c in np_.comps]))
         fl, k_, v_, em = fit_error_terms(R, u, active, gactive, floors, kg, vg, held; terms, κ = solves == 1 && start === nothing ? 1.0 : κ)
+        fl = pool(fl)
         na, gn = active, gactive
         for pass in 1:50
             na2, gn2 = clip_pass(R, u, na, gn, fl, k_, v_, o.clip)
@@ -834,6 +849,7 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
             done = few(na, gn, na2, gn2)
             na, gn = na2, gn2
             fl, k_, v_, em = fit_error_terms(R, u, na, gn, fl, k_, v_, held; terms, κ)
+            fl = pool(fl)
             done && break
         end
         settled = few(active, gactive, na, gn) && all(abs.(fl .- floors) .<= 0.03 .* floors .+ 2e-4) && abs(k_ - kg) <= 0.02 * kg &&
@@ -1497,7 +1513,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
                             " share stars only with each other, and none of their stars matches the reference.  Leave them out of the run, or let " *
                             "more of their stars match it (a lower snr_min, a fainter g_max)"))
     end
-    # the orders each image can be solved for, and the few-star images (their floors held at 0)
+    # the orders each image can be solved for, and the few-star images (their floors held at their band's median)
     cdet = constraining(R, active0, trues(length(R.members)))
     caps = [excluded[e] ? 0 : solvable_order(R, cdet[e], K) for e in 1:ne]
     for e in 1:ne
@@ -1505,7 +1521,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
         caps[e] < 0 && throw(ArgumentError("image $(names[e]): none of its stars is shared with another image or matched to the reference, so it can't be registered"))
         fixed_order === nothing || caps[e] >= fixed_order ||
             throw(ArgumentError("image $(names[e]): an order-$fixed_order increment can't be solved for from its $(length(cdet[e])) stars"))
-        length(cdet[e]) < FEW_STARS && warn!("image $(names[e]): its increment rests on $(length(cdet[e])) stars (fewer than $FEW_STARS): its floor is held at 0")
+        length(cdet[e]) < FEW_STARS && warn!("image $(names[e]): its increment rests on $(length(cdet[e])) stars (fewer than $FEW_STARS): its floor is held at its band's median")
         fixed_order === nothing || length(cdet[e]) >= FEW_STARS * nterms(fixed_order) ||
             warn!("image $(names[e]): order $fixed_order rests on $(length(cdet[e])) stars, fewer than $FEW_STARS per coefficient ($(nterms(fixed_order)) per axis)")
     end

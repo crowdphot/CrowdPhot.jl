@@ -315,6 +315,8 @@ end
     r = register_images(cats, m.images, m.gaia; maps = m.maps)
     @test r.report.own_orders == [1, 1, 1, 1, 1, 1, -1] && r.report.orders[7] == r.report.common_order
     @test any(w -> occursin("image img7: after clipping, none of its stars ties it to the reference", w), r.report.warnings)
+    # resting on fewer than 10 stars, its floor is its band's median fitted floor, not 0
+    @test r.report.images.floor[7] ≈ median(r.report.images.floor[1:6])
     @test maximum(maximum(hypot((r.maps[e](y, x) .- m.truth[e](y, x))...) for (y, x) in zip(m.catalogs[e].y, m.catalogs[e].x)) for e in 1:6) < 0.02
     # a pair of images joined to the rest by two stars, which clipping takes (both 0.5 px off in the pair), and by six
     # stars only the pair sees: tied too weakly at first (the back-off), then cut off with no reference star of its own
