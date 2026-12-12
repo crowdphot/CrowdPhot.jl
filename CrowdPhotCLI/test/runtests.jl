@@ -839,7 +839,8 @@ end
 
 # A synthetic Roman L2 file (64 x 64, a TAN GWCS, 9 Gaussian stars of σ = 1 px) and a CRDS-format ePSF of the same
 # Gaussian (2 x 2 nodes, oversampling 2), as the Roman loader and `crds_gridded_epsf` read them.
-function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, band = "F146", name = "r01_wfi02_f146_cal", seed = 1, crval = (268.5, -28.6))
+function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, band = "F146", name = "r01_wfi02_f146_cal", seed = 1, crval = (268.5, -28.6),
+                         description = "Synthetic PSFs made using stpsf version 2.3.1.")
     nd(a, T) = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), T, nothing)
     stars = [(y, x) for y in (16.3, 32.6, 48.2) for x in (15.7, 31.4, 47.9)]
     sub = ((1:10) .- 5.5) ./ 10       # each pixel integrated by 10 x 10 midpoints
@@ -873,7 +874,7 @@ function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 1
     ext = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 20)
     ASDF.save(epsf, OrderedDict("roman" => ASDF.TaggedMapping(tag, OrderedDict("meta" => OrderedDict("pixel_x" => [4.0, nx + 3.0, 4.0, nx + 3.0], "pixel_y" => [4.0, 4.0, ny + 3.0, ny + 3.0],
                                                                              "oversample" => 2, "spectral_type" => ["A0V", "G2V"], "defocus" => [0],
-                                                                             "description" => "Synthetic PSFs made using stpsf version 2.3.1."),
+                                                                             "description" => description),
                                                        "psf" => nd(cube, "float32"), "extended_psf" => nd(Float32.(permutedims(ext.data)), "float32")))))
     return stars, epsf
 end
@@ -1029,6 +1030,26 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         @test code == 0 || (println(text); false)
         scat, _ = read_catalog(joinpath(dir, "run_spike", "photometry", "image", "r01_wfi02_f146_cal", "catalog.parquet"))
         @test !isempty(scat.spike_ratio) && all(==(0), scat.spike_ratio)
+        # extended_orientation: an entry is an input of the images that read its file (here the CRDS ePSF, for spike_ratio),
+        # so adding one makes the image stale.  A file whose orientation CrowdPhot cannot decide (a symmetric extended PSF,
+        # and no STPSF version), of the same name: the image fails without the entry and fits with it.  A value other than
+        # "stored" or "rotated", or a file no image reads, is an error
+        amb = last(synthetic_roman(mktempdir(); description = "Synthetic PSFs."))
+        CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => amb)
+        eo(v) = (write(joinpath(dir, "eo.toml"), read(joinpath(dir, "spike.toml"), String) * "[photometry.image.psf]\nextended_orientation = $v\n"); load_config(joinpath(dir, "eo.toml")))
+        rot = "{\"$(basename(epsf))\" = \"rotated\"}"
+        @test_throws r"stale.*psf extended_orientation roman_wfi_epsf_test.asdf"s run_stage(stage, eo(rot))
+        code, text = capture(() -> run_stage(stage, eo(rot); mode = :rerun))
+        @test code == 0 || (println(text); false)
+        rrot = TOML.parsefile(joinpath(dir, "run_spike", "photometry", "image", "r01_wfi02_f146_cal", "record.toml"))
+        @test rrot["inputs"]["psf extended_orientation $(basename(epsf))"] == "rotated" && !haskey(rrot["options"]["photometry.image.psf"], "extended_orientation")
+        # the entry removed, the image is stale again, and its redo fails
+        code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "spike.toml")); mode = :rerun))
+        @test code == 1 && occursin("states no STPSF version", text)
+        @test_throws "extended_orientation: \"$(basename(epsf))\" must be \"stored\" or \"rotated\", not \"flipped\"" run_stage(stage, eo("{\"$(basename(epsf))\" = \"flipped\"}"))
+        @test_throws "extended_orientation must be a table of CRDS ePSF file names" run_stage(stage, eo("\"rotated\""))
+        @test_throws "[photometry.image.psf].extended_orientation: no image of the run reads roman_wfi_epsf_9999.asdf" run_stage(stage, eo("{\"roman_wfi_epsf_9999.asdf\" = \"rotated\"}"))
+        CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => epsf)
         # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
         # is asked (resolving a date or "latest" is CRDSClient's)
         ctx(c) = (write(joinpath(dir, "ctx.toml"), BASE * "[images.roman]\ncrds_context = \"$c\"\n"); CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "ctx.toml"))))
@@ -1822,6 +1843,26 @@ end
         # a change to that choice makes the plan stale
         write(joinpath(dir, "spike_noipc.toml"), read(joinpath(dir, "spike.toml"), String) * "[photometry.image.psf]\nipc = false\n")
         @test_throws r"the plan is stale.*input wings choice r01_wfi02_f146_cal: changed"s run_stage(joint, load_config(joinpath(dir, "spike_noipc.toml")))
+        # extended_orientation: the plan records each image's CRDS ePSF, and the wings' choice carries the entry for that file;
+        # an entry naming another file leaves the plan current, one naming the image's makes it stale, and the plan made again records it
+        @test all(im -> im.meta["wings_epsf"] == basename(epsf), ps.images)
+        spike_eo(f) = (write(joinpath(dir, "spike_eo.toml"), read(joinpath(dir, "spike.toml"), String) * "[photometry.image.psf]\nextended_orientation = {\"$f\" = \"rotated\"}\n");
+                       load_config(joinpath(dir, "spike_eo.toml")))
+        code, text = capture(() -> run_stage(joint, spike_eo("roman_wfi_epsf_other.asdf")))
+        @test code == 0 && occursin("already finished", text) || (println(text); false)
+        @test_throws r"the plan is stale.*input wings choice r01_wfi02_f146_cal: changed"s run_stage(joint, spike_eo(basename(epsf)))
+        # with CRDS giving a file of the same name whose orientation CrowdPhot cannot decide, the cell fits once the plan made
+        # again carries the entry, and fails when the plan is made again without it
+        amb = last(synthetic_roman(mktempdir(); description = "Synthetic PSFs."))
+        with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => amb)) do
+            for (c, ok) in ((spike_eo(basename(epsf)), true), (sp, false))
+                code, text = capture(() -> run_stage(plan, c; mode = :rerun))
+                @test code == 0 || (println(text); false)
+                ok && @test all(im -> im.meta["wings_choice"]["extended_orientation"] == "rotated", CrowdPhot.Joint.read_plan(joinpath(dir, "run_spike", "plan", region)).images)
+                code, text = capture(() -> run_stage(joint, c; mode = :rerun))
+                @test ok ? (code == 0 || (println(text); false)) : code == 1 && occursin("states no STPSF version", text)
+            end
+        end
         # the format is the stage's option: changed, the cell is stale; redone in ASDF, keeping its tile's working files
         write(joinpath(dir, "asdf.toml"), toml * "format = \"asdf\"\nkeep_tiles = true\n")
         @test_throws r"1 finished unit is stale.*format: \"fits\" → \"asdf\""s run_stage(joint, load_config(joinpath(dir, "asdf.toml")))
