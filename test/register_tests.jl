@@ -279,6 +279,16 @@ end
                                                                             options = AstrometryOptions(snr_min = 20.0))
 end
 
+@testset "Register: catalogs cut before the solve" begin
+    # the CLI keeps only the rows select_stars keeps (preselected): the solve is the same as on the whole catalogs
+    m = mosaic(; ne = 4); o = AstrometryOptions(max_order = 5)
+    cut = [map(v -> v[CrowdPhot.Astrometry.select_stars(c, "F158", o, 1).sel], c) for c in m.catalogs]
+    r1 = register_images(m.catalogs, m.images, m.gaia; maps = m.maps); r2 = register_images(cut, m.images, m.gaia; maps = m.maps, preselected = true)
+    @test all(r1.maps[e].cy == r2.maps[e].cy && r1.maps[e].cx == r2.maps[e].cx for e in 1:4)
+    @test r1.report.matches.x == r2.report.matches.x && isequal(r1.report.images.floor, r2.report.images.floor)
+    @test sum(length(c.y) for c in cut) < sum(length(c.y) for c in m.catalogs)
+end
+
 @testset "Register: an image whose few stars lie in a strip of its detector" begin
     # NGC 300 (program 1089): a few F062 images on sparse detectors, their stars bunched in part of the detector, passed
     # the old per-image rank test at high orders; against images with thousands of stars the base fit then looked

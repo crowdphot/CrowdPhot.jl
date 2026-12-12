@@ -306,19 +306,23 @@ end
 # ---------------------------------------------------------------------------------------------------- matching
 
 """
-An image's catalog `stars` (columns as `fit_image_astrometry` takes them) cut as both astrometric fits cut it: a position
+    select_stars(stars, band, options::AstrometryOptions, pixel_origin; cut = true) -> (; ys, xs, ye, xe, xyc, f, fe, mag, sel)
+
+An image's catalog `stars` (columns as [`fit_image_astrometry`](@ref) takes them) cut as both astrometric fits cut it: a position
 and a covariance, S/N at least `snr_min`, no brighter than the band's `mag_min`, and no catalog neighbor within
 `isolation_px` brighter than `isolation_flux` times the star.  Returns the positions (1-based), their errors, the
-fluxes, their errors, the magnitudes (`nothing` without a `mag_<band>` column), and `sel`, the rows kept.
+fluxes, their errors, the magnitudes (`nothing` without a `mag_<band>` column), and `sel`, the rows kept: every row
+without `cut` (a catalog cut already, by these options).
 """
-function select_stars(stars, band, o::AstrometryOptions, pixel_origin)
+function select_stars(stars, band, o::AstrometryOptions, pixel_origin; cut::Bool = true)
     s = 1 - pixel_origin
     ys = Float64.(stars.y) .+ s; xs = Float64.(stars.x) .+ s
     f = Float64.(getproperty(stars, Symbol(:flux_, band))); fe = Float64.(getproperty(stars, Symbol(:flux_err_, band)))
     mmin = get(o.mag_min, Symbol(band), nothing); mc = Symbol(:mag_, band)
     mag = mmin === nothing && mc ∉ propertynames(stars) ? nothing : Float64.(getproperty(stars, mc))
-    busy = crowded(permutedims(hcat(ys, xs)), o.isolation_px, (i, j) -> !(f[j] < o.isolation_flux * f[i]))
     ye, xe, xyc = Float64.(stars.y_err), Float64.(stars.x_err), Float64.(stars.xy_cov)
+    cut || return (; ys, xs, ye, xe, xyc, f, fe, mag, sel = collect(eachindex(xs)))
+    busy = crowded(permutedims(hcat(ys, xs)), o.isolation_px, (i, j) -> !(f[j] < o.isolation_flux * f[i]))
     usable(i) = all(isfinite, (ys[i], xs[i], ye[i], xe[i], xyc[i])) && ye[i] > 0 && xe[i] > 0 && abs(xyc[i]) < ye[i] * xe[i]   # a position and a covariance
     sel = findall(i -> usable(i) && !busy[i] && f[i] / fe[i] >= o.snr_min && (mmin === nothing || (isfinite(mag[i]) && mag[i] >= mmin)), eachindex(xs))
     return (; ys, xs, ye, xe, xyc, f, fe, mag, sel)
@@ -327,19 +331,30 @@ end
 # The offset (px) of the stars `S` from their reference matches `G` (2 x n each) before matching: the peak of every
 # star - reference offset within `R`, binned at `r` / 2, refined to the median of the offsets within `r` of the peak.
 # Chance pairs spread evenly over the bins, so `R` can be generous.  Ties go to the first bin in column order.
-function coarse_offset(S, G, R, r)
-    (R > 0 && !isempty(S) && !isempty(G)) || return zero(V2)
-    nl = cross_pairs(KA.CPU(), S, G, R)
-    Δ = [V2(S[1, i] - G[1, nl.idx[q]], S[2, i] - G[2, nl.idx[q]]) for i in axes(S, 2) for q in nl.ptr[i]:(nl.ptr[i + 1] - 1)]
-    isempty(Δ) && return zero(V2)
-    h = r / 2; m = ceil(Int, R / h); H = zeros(Int, 2m + 1, 2m + 1)
-    for δ in Δ
+coarse_offset(S, G, R, r) = first(_coarse_offset(S, G, R, r))
+# The same and the number of pairs within `R`, the stars taken in blocks so that the pairs needn't all be held at once
+# (an image's stars against every aligned image's, in a deep stack).
+function _coarse_offset(S, G, R, r; block = 8192)
+    (R > 0 && !isempty(S) && !isempty(G)) || return zero(V2), 0
+    h = r / 2; m = ceil(Int, R / h); H = zeros(Int, 2m + 1, 2m + 1); npairs = Ref(0)
+    grid = Joint.cell_grid(KA.CPU(), G, R)               # the reference's grid, once for every block and both passes
+    function pairs(f)                                   # f(δ) for every star - reference offset within R
+        for b in Iterators.partition(axes(S, 2), block)
+            nl = cross_pairs(KA.CPU(), S[:, b], G, R; grid)
+            for (k, i) in enumerate(b), q in nl.ptr[k]:(nl.ptr[k + 1] - 1)
+                f(V2(S[1, i] - G[1, nl.idx[q]], S[2, i] - G[2, nl.idx[q]]))
+            end
+        end
+    end
+    pairs() do δ
+        npairs[] += 1
         a, c = round.(Int, δ ./ h) .+ m .+ 1
         checkbounds(Bool, H, a, c) && (H[a, c] += 1)
     end
+    npairs[] == 0 && return zero(V2), 0
     pk = V2((Tuple(argmax(H)) .- m .- 1) .* h)
-    near = filter(δ -> norm(δ - pk) <= r, Δ)
-    return V2(median(first.(near)), median(last.(near)))
+    near = V2[]; pairs(δ -> norm(δ - pk) <= r && push!(near, δ))
+    return V2(median(first.(near)), median(last.(near))), npairs[]
 end
 
 # Mutual nearest neighbors within `r` of the points `S` and `G` (2 x n each): pairs (i, j), each point in one at most.

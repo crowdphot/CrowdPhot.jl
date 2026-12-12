@@ -29,7 +29,7 @@ include("fit.jl")
 include("register.jl")
 
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :poly_terms, :map_error, :observer_position, :gaia_years, :fit_phase_bias, :select_phase_bias, :phase_harmonics, :psf_harmonics, :pixel_phase, :phase_rms))
+    eval(Expr(:public, :poly_terms, :map_error, :select_stars, :observer_position, :gaia_years, :fit_phase_bias, :select_phase_bias, :phase_harmonics, :psf_harmonics, :pixel_phase, :phase_rms))
 end
 
 end
