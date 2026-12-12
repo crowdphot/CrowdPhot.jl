@@ -208,17 +208,23 @@ uses](@ref cli_astrometry_order) from 0 to `max_order`, unless `order` fixes it.
 `max_order` (or the highest order it can be solved for), settles the error model and the clipping. An image can be
 solved for an order when it has at least as many stars shared with other images or the reference as the order has
 terms, spread over enough of the detector that each term adds information the lower ones don't. Stars on a line, or
-bunched in one corner or a narrow strip, can't fix the higher terms. Clipping can take away some of an image's stars
-after its order was chosen. Each solve then takes it at the highest order its remaining stars can fix. Images that
-clipping cuts off from the rest of their group, joined only by stars among themselves, can move together by anything
-their own reference stars don't fix, so they take at most the order those fix. An image that nothing ties to the
-reference any more takes the group's common part alone, with a warning. Then each candidate
-order is solved and scored on how well it fits held-out stars, and each image takes its order by that rule. Reference
+bunched in one corner or a narrow strip, can't fix the higher terms.
+
+Clipping can remove some of an image's stars after its order was chosen. If too few are left for that order, the next
+solve lowers it to what the remaining stars support. Clipping can also cut a few images off from the rest of their
+group, so that they share stars only with each other. Their stars then fix where those images sit relative to each
+other, but not where the set as a whole sits. Only reference stars among them can do that, so their order is lowered
+to what those reference stars support. An image that ends up with nothing tying it to the reference takes the group's
+common part alone, with a warning.
+
+After the first fit, each candidate order is solved and scored on how well it fits held-out stars, and each image takes its order by that rule. Reference
 stars are never held out in this step, since they anchor every solve. The final fit uses the chosen orders: each
 image's own, and the order of the common part, which is chosen in the same way ([below](@ref register_common)).
 
 The error model is fitted by REML: an error floor for each image, added to its detections' errors
 (`detection_floor`), and a scale and a floor for the reference's covariance (`reference_scale`, `reference_floor`).
+An image resting on fewer than 10 stars can't fit a floor of its own, so it takes the median floor of its band's
+fitted images, or of all fitted images when none of its band's is fitted.
 With stars' motions, the populations of the motions are fitted as well ([below](@ref register_motions_model)). After
 each solve, fitting the error model and clipping are alternated until a clipping pass removes at most `clip_tol` of
 what is left. A detection is clipped against its star's other detections and the reference, and a reference star

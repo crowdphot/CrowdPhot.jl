@@ -133,7 +133,9 @@ higher order clearly predicts better. No fixed number of stars per coefficient i
 ### [Few stars](@id cli_astrometry_few)
 
 - **A map resting on fewer than 10 stars** gets a warning, however its order was chosen: with so few, clipping can't
-  tell which star is the bad one. Its error model's terms are then held (scale 1, floor 0) rather than fitted. The
+  tell which star is the bad one. Its error model's terms are then held rather than fitted. In the per-image fit they
+  are held at scale 1 and floor 0. In `register` the image's floor is held at its band's median floor, so that its
+  detections aren't judged by their catalog errors alone, which would clip the stars tying it to the others. The
   stars counted are those kept after clipping that constrain the image's map: in the per-image fit, its reference
   matches; in `register`, its detections whose star has another detection or a reference match.
 - **A fixed order** (`order` set to a number) is an error for an image
