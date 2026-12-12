@@ -214,7 +214,9 @@ function _spike_ratio(st, θh, σ, o)
     # the render reaches as far as the farthest wings do (native px): the images' maps out to there (the fit's stop 40 px
     # beyond each image, and a bright star farther out than that still lights the image with its spikes)
     R = maximum(e -> key[e] === nothing ? 1 : CrowdPhot.PSF.box_half_width(images[e].wings), 1:E)
-    g = _image_geometry(images, sc.frame, be, T; degree = 5, max_degree = 9, margin = R + 1, tol = 1e-4)
+    # 0.01 px: the maps reach R (hundreds of px) beyond each image, where a register map of order 5, extrapolated, can miss
+    # the fit's 1e-4 px at degree 9 (NGC 300, program 1089: 1.7e-4 px); a spike placed to 0.01 px flags the same sources
+    g = _image_geometry(images, sc.frame, be, T; degree = 5, max_degree = 9, margin = R + 1, tol = 1e-2)
     ip = Array(g.dev.ip); ip[IP_SCALE, :] .*= scale
     # the fit's threshold per image (`:auto`'s nsigma of the image's noise), whatever its own model_rad, and the cutoff
     th = [CrowdPhot._model_radius_table(st.psfs[e], o.fit.model_rad_nsigma, 1, vec(im.weight), T)[2] for (e, im) in enumerate(images)]
