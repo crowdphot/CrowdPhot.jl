@@ -387,11 +387,13 @@ function resolve_images!(s)
         b = p.broaden
         σ = b === nothing ? (0.0, 0.0) : b isa AbstractDict ? get(b, md.band, (0.0, 0.0)) : b
         # extended_orientation's entries for the CRDS ePSF files the image reads: a CRDS file as its PSF file, and its CRDS
-        # ePSF when the fit reads it (image_stage_run's condition: the start, the bootstrap's wings, or spike_ratio's)
+        # ePSF when the fit reads it (image_stage_run's condition: the start, the wings of the bootstrap or of an STDPSF file, or
+        # spike_ratio's)
         orientations = Pair{String, Symbol}[]
         if !isempty(p.extended_orientation)
             names = psf !== nothing && psf.format == "roman" ? [basename(psf.path)] : String[]
-            loader == "roman" && ((p.model === nothing && psf === nothing) || (p.bootstrap !== nothing && p.extended) || "spike_ratio" in s.columns) &&
+            loader == "roman" && ((p.model === nothing && psf === nothing) || (p.bootstrap !== nothing && p.extended) || "spike_ratio" in s.columns ||
+                                  (psf !== nothing && psf.format in ("stdpsf", "stpsf") && p.extended)) &&
                 push!(names, basename(roman_references(s.roman, md.meta, ["epsf"])[2]["epsf"]))
             for n in unique!(names)
                 haskey(p.extended_orientation, n) && (push!(orientations, n => p.extended_orientation[n]); push!(oriented, n))
@@ -588,9 +590,9 @@ function image_stage_run(ctx, u, dir)
         if roman
             md = get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name)
             model === nothing && p.file !== nothing && pf === nothing && @info "  band $(md.band) is not in [photometry.image.psf].file: starting from its CRDS ePSF"
-            # the CRDS ePSF: the start, the bootstrap's wings, or spike_ratio's (its extended PSF)
+            # the CRDS ePSF: the start, the wings of the bootstrap or of an STDPSF file, or spike_ratio's (its extended PSF)
             context, refs = roman_references(r, md.meta, (model === nothing && pf === nothing) || (p.bootstrap !== nothing && p.extended) ||
-                                                         "spike_ratio" in s.columns ? ["epsf"] : String[])
+                                                         "spike_ratio" in s.columns || (pf !== nothing && pf.format in ("stdpsf", "stpsf") && p.extended) ? ["epsf"] : String[])
             img = load_roman_image(r, im.path, refs)
         elseif wfc3
             context, refs = nothing, Dict{String, String}()
@@ -616,6 +618,18 @@ function image_stage_run(ctx, u, dir)
             # an STPSF grid's detector pixels include Roman's reference border
             psf = read_psf_file(path, format, p; border = roman ? CrowdPhot.Roman.REFERENCE_BORDER : 0)
             what = pf === nothing ? "ePSF $(basename(path)) (CRDS context $context)" : "PSF $(basename(path)) ($format)"
+            # a Roman image's STDPSF (an empirical core, about 12 px) or STPSF grid (a whole model, continued beyond its edge):
+            # with extended, its CRDS ePSF's extended PSF grafted on as onto a CRDS file's nodes, so bright stars' wings and
+            # spikes are modeled
+            if roman && format in ("stdpsf", "stpsf") && p.extended
+                w = CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = p.ipc ? "psf" : "psf_noipc", pixel_integration = Symbol(p.pixel_integration),
+                                                       extended_orientation = get(p.extended_orientation, basename(refs["epsf"]), :auto))
+                w.oversampling == psf.psfs[1].oversampling || cli_error("image $(im.name): [photometry.image.psf].extended grafts the CRDS extended PSF ($(basename(refs["epsf"])), " *
+                                                     "oversampling $(w.oversampling[1])) onto $(basename(path)), of oversampling $(psf.psfs[1].oversampling[1]): set extended = false")
+                g = CrowdPhot.Roman.graft_extended(psf, w, p.extent; whole_model = format == "stpsf")
+                g === psf || (what *= ", with the extended PSF of $(basename(refs["epsf"])) grafted on to $(p.extent) px")
+                psf = g
+            end
         end
         # a PSF file's nodes are on the full frame: on a subarray, the image's pixels are fewer by its offset
         psf = shift_nodes(psf, .-offset)
