@@ -21,14 +21,16 @@ const SINGULAR_TOL = 1e-10
 
 """
     RegisterOptions(; common_max_order = nothing, crossmatch_rad = 0.1, max_solves = 8, exclude = String[],
-                    band_check = true, epoch_check = true, epoch_gap = 30.0, proper_motions = true)
+                    band_check = true, epoch_check = true, epoch_gap = 30.0, proper_motions = true,
+                    max_stars_per_image = nothing)
 
 `register`'s own options, the keys of the configuration's `[register]` table (docs/src/cli/register.md): the highest
 order tried for the part common to all images (`nothing`: the fit's `max_order`), the radius (arcsec) within which
 detections in different images are the same star, the most solves of each fit, the names of the images left out of the
 solve (each fitted afterwards against the others), the band and epoch checks, the gap (days) between consecutive
-exposures that starts a new epoch, and whether stars' motions are fitted when the images span two or more epochs (the
-run-wide `fit_proper_motions`).
+exposures that starts a new epoch, whether stars' motions are fitted when the images span two or more epochs (the
+run-wide `fit_proper_motions`), and the most detections each image brings to the solve (`nothing`: all of them;
+[`capped_stars`](@ref CrowdPhot.Astrometry.capped_stars) chooses the stars).
 """
 Base.@kwdef struct RegisterOptions
     common_max_order::Union{Nothing, Int} = nothing
@@ -39,6 +41,7 @@ Base.@kwdef struct RegisterOptions
     epoch_check::Bool = true
     epoch_gap::Float64 = 30.0
     proper_motions::Bool = true
+    max_stars_per_image::Union{Nothing, Int} = nothing
 end
 
 function Joint.check_options(r::RegisterOptions)
@@ -47,6 +50,8 @@ function Joint.check_options(r::RegisterOptions)
     r.crossmatch_rad > 0 || throw(ArgumentError("crossmatch_rad must be positive, not $(r.crossmatch_rad)"))
     r.max_solves >= 1 || throw(ArgumentError("max_solves must be at least 1, not $(r.max_solves)"))
     r.epoch_gap > 0 || throw(ArgumentError("epoch_gap must be positive (days), not $(r.epoch_gap)"))
+    r.max_stars_per_image === nothing || r.max_stars_per_image >= 1 ||
+        throw(ArgumentError("max_stars_per_image must be at least 1, not $(r.max_stars_per_image)"))
     return nothing
 end
 
@@ -1313,6 +1318,51 @@ function _carry!(R::Registration{D}, ds, ge, gb, G) where {D}
     end
 end
 
+# The 8 x 8 block of the detector (ny x nx) the position (y, x), 1-based, falls in, numbered from 0.
+_block(y, x, ny, nx) = clamp(floor(Int, (y - 0.5) / ny * BLOCKS), 0, BLOCKS - 1) * BLOCKS + clamp(floor(Int, (x - 0.5) / nx * BLOCKS), 0, BLOCKS - 1)
+
+"""
+    capped_stars(R, cap; seed = 0) -> keep
+
+The stars a registration keeps with at most `cap` detections per image (about: an image's stars shared with an image
+under the cap are kept).  Every star of an image with `cap` stars or fewer is kept, so a sparse image keeps all its
+links; the rest are taken in a fixed pseudo-random order (`seed` chooses another) interleaved over blocks of the sky
+(`R.sblock`), so that sparse areas come early, each kept while every image it falls in has fewer than `cap` kept.
+Neither brightness nor the reference's match plays a part: the kept stars have the whole sample's mix (the brightest,
+and the reference's stars, which are bright, carry brightness-dependent centroid offsets), and a star is kept or
+dropped in every image that sees it, so the images' overlaps stay.
+"""
+function capped_stars(R, cap; seed::Integer = 0)
+    ns = length(R.members); key = [_mix(UInt64(s) + UInt64(seed) << 32) for s in 1:ns]
+    rank = zeros(Int, ns); seen = Dict{Int, Int}()
+    for s in sortperm(key); rank[s] = (seen[R.sblock[s]] = get(seen, R.sblock[s], 0) + 1); end
+    nstars = zeros(Int, length(R.names)); for m in R.members, i in m; nstars[R.img[i]] += 1; end
+    sparse = [any(i -> nstars[R.img[i]] <= cap, R.members[s]) for s in 1:ns]
+    nkept = zeros(Int, length(R.names)); keep = falses(ns)
+    for s in sort(1:ns; by = s -> (sparse[s] ? 0 : 1, rank[s], key[s]))
+        (sparse[s] || all(i -> nkept[R.img[i]] < cap, R.members[s])) || continue
+        keep[s] = true
+        for i in R.members[s]; nkept[R.img[i]] += 1; end
+    end
+    return keep
+end
+# A fixed integer mix (splitmix64's), for an order that is the same on every machine and Julia version.
+_mix(x::UInt64) = (x += 0x9e3779b97f4a7c15; x = (x ⊻ (x >> 30)) * 0xbf58476d1ce4e5b9; x = (x ⊻ (x >> 27)) * 0x94d049bb133111eb; x ⊻ (x >> 31))
+
+# Only the stars `keep` and their detections (a detection in no star takes part in nothing): every per-detection array
+# subset, in order, and the stars renumbered.
+function _compact!(R, keep)
+    newstar = cumsum(keep) .* keep
+    dk = [i for i in eachindex(R.img) if R.star[i] > 0 && keep[R.star[i]]]
+    newi = zeros(Int, length(R.img)); newi[dk] = 1:length(dk)
+    for f in (:img, :p, :C, :q, :P, :corr, :tau, :v, :J, :mag, :snr, :block, :star)
+        setfield!(R, f, getfield(R, f)[dk])
+    end
+    R.star .= newstar[R.star]
+    R.members = [newi[m] for m in R.members[keep]]; R.ref = R.ref[keep]; R.sfold = R.sfold[keep]; R.sblock = R.sblock[keep]
+    return R
+end
+
 # One image's selected stars (`st`, from `select_stars`) appended to the detections' columns, with their position
 # through the image's map (`m`, or none) and their block on the detector.
 function _detections!(d, st, e, m, ny, nx, origin)
@@ -1321,7 +1371,7 @@ function _detections!(d, st, e, m, ny, nx, origin)
         push!(d.img, e); push!(d.p, V2(y, x)); push!(d.C, M2(st.ye[r]^2, st.xyc[r], st.xyc[r], st.xe[r]^2))
         push!(d.P, m === nothing ? zero(V2) : V2(m(y + origin - 1, x + origin - 1)...))
         push!(d.mag, st.mag === nothing ? NaN : st.mag[r]); push!(d.snr, st.f[r] / st.fe[r])
-        push!(d.block, clamp(floor(Int, (y - 0.5) / ny * BLOCKS), 0, BLOCKS - 1) * BLOCKS + clamp(floor(Int, (x - 0.5) / nx * BLOCKS), 0, BLOCKS - 1))
+        push!(d.block, _block(y, x, ny, nx))
     end
     return d
 end
@@ -1510,6 +1560,11 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
         R.sfold = [mod(b[1] + 2b[2], FOLDS) for b in sb]
         R.sblock = [hash(Tuple(b)) % Int for b in sb]
     end
+    # the stars kept (all, or with max_stars_per_image those `capped_stars` chooses), and only their detections
+    instars() = (c = zeros(Int, ne); for i in eachindex(R.img); R.star[i] > 0 && (c[R.img[i]] += 1); end; c)
+    before = instars()
+    _compact!(R, ro.max_stars_per_image === nothing ? trues(length(R.members)) : capped_stars(R, ro.max_stars_per_image))
+    capped = count(instars() .< before)                  # the images that lost stars to the cap
 
     # each matched detection carried to the reference's place (its star's parallax), and without motions to its time
     byimg = _by_image(R)
@@ -1526,7 +1581,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     end
 
     # 5. the groups, each anchored
-    active0 = [!excluded[img[i]] && R.star[i] > 0 for i in 1:n]
+    active0 = [!excluded[R.img[i]] && R.star[i] > 0 for i in eachindex(R.img)]
     sets = merge(image_groups(R, .!excluded, active0, trues(length(R.members))), (; active0))
     # the stars' first priors: without motions none; with them, each group's two populations from its reference stars'
     # motions (Gaia's), every star's probabilities their shares
@@ -1624,7 +1679,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
               coarse = [isnan(c[1]) ? nothing : (c[1], c[2]) for c in coarse],
               epochs = [(; epoch = k, first = minimum(epochs[epoch_id .== k]), last = maximum(epochs[epoch_id .== k]), images = count(==(k), epoch_id)) for k in 1:maximum(epoch_id)],
               solves = (; base = nsolves_base, final = fit.solves), relinearizations = R.relinearizations, linearization_error = fit.lin_error,
-              n_stars = length(R.members), n_reference = length(G), n_reference_matched = count(>(0), R.ref), check_notes = out.notes, phase = out.phase, warnings)
+              n_stars = length(R.members), n_reference = length(G), capped, n_reference_matched = count(>(0), R.ref), check_notes = out.notes, phase = out.phase, warnings)
     return (; maps = final, report)
 end
 

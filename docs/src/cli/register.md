@@ -116,6 +116,7 @@ settings are the `[register]` table, here with every key at its default and the 
 crossmatch_rad = 0.1       # arcsec
 epoch_gap = 30.0           # days
 max_solves = 8
+# max_stars_per_image = 30000   # default: none, every selected star
 exclude = []               # or the path of a file with one image name per line
 band_check = true
 epoch_check = true
@@ -148,6 +149,7 @@ full_memberships = false
 | `epoch_gap` | `30.0` | days: consecutive exposures farther apart than this are in different [epochs](@ref cli_register_epochs) |
 | `full_memberships` | `false` | also write `memberships.parquet`, every star's probability of belonging to each population |
 | `max_solves` | `8` | the most solves of each fit; a warning if one is not settled by then |
+| `max_stars_per_image` | none | about the most stars an image brings to the solve, to bound its memory ([large runs](@ref cli_register_large)) |
 | `exclude` | none | images left out of the solve, fitted afterwards on their own (below): an array of names, `["image_a", "image_b"]`, or the path of a text file with one name per line |
 | `band_check` | `true` | also solve each band alone, and report its difference from the all-band solve |
 | `epoch_check` | `true` | with two or more epochs, also solve each epoch alone, and report its difference from the all-epoch solve |
@@ -165,6 +167,25 @@ error of its own, so `exclude` is for what those miss.
 mostly a shared error in the detector's distortion model. The reference fixes that part, and its order is chosen by how
 well held-out reference stars are predicted ([the common part](@ref register_common)). Lower it when the reference has
 few stars across the field.
+
+[**Large runs.**](@id cli_register_large) `register` holds every image's selected stars at once, about 0.5 KB per
+detection, and for each group of images a system of equations of about 40 KB times the square of its number of images
+(about 40 GB at 1,000 images). In a deep stack, where every star is in every image, the detections grow with the stars
+times the images. `max_stars_per_image` bounds them: an image with more stars than this brings only about that many to
+the solve. The cut comes after the detections are matched across images, so it bounds the memory of the solve and
+its diagnostics, where the peak is, but not of reading the catalogs and matching them.
+
+- The stars are chosen in a fixed pseudo-random order spread over the field, without regard to brightness or to the
+  reference. The brightest stars, the reference's among them, carry brightness-dependent centroid offsets: keeping them
+  first shifted the maps by several times their errors in tests.
+- A star is kept or dropped in every image that sees it, so the images' overlaps stay. An image with fewer stars than
+  the cap keeps all of them, and an image sharing stars with it keeps those too, even beyond the cap.
+- It is an approximation: the maps rest on fewer stars, so they are noisier. In the M13 example, 30,000 stars per
+  image, a fifth of the detections, moved the maps by about 1 mpx rms against a floor of 4.6 mpx. In NGC 6752's
+  WFC3/IR images, 1,000 per image, a third of the detections, moved them by about 6 mpx against a floor of 14 mpx. The
+  diagnostics that use the detections, the pixel-phase check and `dmag`, rest on fewer stars too.
+
+Leave it unset unless memory requires it. The log and the record's `capped_images` say how many images it cut.
 
 **Planned references.** With a `mean` or `image` reference the solve has no reference term, and there is no common part to
 choose, so `common_max_order` is not used. `mean` makes the increments average to zero over the images at every order.

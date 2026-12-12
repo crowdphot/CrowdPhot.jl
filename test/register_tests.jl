@@ -289,6 +289,25 @@ end
     @test sum(length(c.y) for c in cut) < sum(length(c.y) for c in m.catalogs)
 end
 
+@testset "Register: a cap on each image's stars" begin
+    m = mosaic(; ne = 4, n = 6000)
+    r0 = register_images(m.catalogs, m.images, m.gaia; maps = m.maps)
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, register = RegisterOptions(max_stars_per_image = 800))
+    @test r.report.capped == 4 && r.report.n_stars < r0.report.n_stars
+    # at most the cap per image (each has far more stars than the cap, so no sparse image's links exceed it)
+    @test all(r.report.images.n_det .<= 800)
+    # brightness plays no part: the kept detections of stars not in the reference have the same mix of magnitudes, to
+    # sampling noise (~0.1 mag; the brightest 800 per image would be ~2 mag brighter)
+    nonref(t) = t.mag[t.ref_id .== 0]
+    @test abs(median(nonref(r.report.matches)) - median(nonref(r0.report.matches))) < 0.3
+    # a star is kept or dropped in every image that sees it, so nearly as many detections per star as without the cap
+    # (once an image is full, stars it shares with images that still have room are dropped)
+    perstar(t) = length(t.star) / length(unique(t.star))
+    @test isapprox(perstar(r.report.matches), perstar(r0.report.matches); rtol = 0.1)
+    @test maxerr(r, m) < 0.02
+    @test_throws "max_stars_per_image must be at least 1" register_images(m.catalogs, m.images, m.gaia; maps = m.maps, register = RegisterOptions(max_stars_per_image = 0))
+end
+
 @testset "Register: an image whose few stars lie in a strip of its detector" begin
     # NGC 300 (program 1089): a few F062 images on sparse detectors, their stars bunched in part of the detector, passed
     # the old per-image rank test at high orders; against images with thousands of stars the base fit then looked
