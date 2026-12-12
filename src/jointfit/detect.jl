@@ -422,7 +422,7 @@ end
     r = clamp(unsafe_trunc(Int32, round(K * (u - T(0.5)) + T(0.5))), Int32(1), Int32(ngy))
     c = clamp(unsafe_trunc(Int32, round(K * (v - T(0.5)) + T(0.5))), Int32(1), Int32(ngx))
     t = (r - 1) ÷ tile + ((c - 1) ÷ tile) * ntr + 1
-    a = m = n = zero(T)
+    a = m = n = zero(T); a0 = m0 = n0 = zero(T)       # the S/N-weighted sums, and the equally weighted ones of masked pixels
     @inbounds for q in tptr[t]:(tptr[t + 1] - 1)
         e = timg[q]
         ok, y, x = source_pixel(d, e, u, v)
@@ -432,15 +432,25 @@ end
         ((1 <= py <= ny) & (1 <= px <= nx)) || continue
         p = d.dims[3, e] + py + (px - 1) * ny
         f = d.band[e]; s = flux[f, k]
-        ((iv[p] > 0) & isfinite(s)) || continue
+        isfinite(s) || continue
         kb = bank_index(bk, e, py, px); h = Int(bk.h[kb])
         P = bk.P[bank_entry(bk, kb, h + 1, h + 1, phase_index(y - T(py), bk.Q), phase_index(x - T(px), bk.Q))]
-        w = wf[f] * sqrt(iv[p])
-        a += w * d.ip[IP_SCALE, e] * s * P
-        m += w * max(model[p], zero(T))
-        n += one(T)
+        if iv[p] > 0
+            w = wf[f] * sqrt(iv[p])
+            a += w * d.ip[IP_SCALE, e] * s * P
+            m += w * max(model[p], zero(T))
+            n += one(T)
+        else
+            a0 += wf[f] * d.ip[IP_SCALE, e] * s * P
+            m0 += wf[f] * max(model[p], zero(T))
+            n0 += one(T)
+        end
     end
-    out[1, k] = a; out[2, k] = m; out[3, k] = n
+    if n > 0
+        out[1, k] = a; out[2, k] = m; out[3, k] = n
+    else
+        out[1, k] = a0; out[2, k] = m0; out[3, k] = n0
+    end
 end
 
 """
@@ -451,8 +461,11 @@ The blend gate's two sides at `n` fit-frame positions `uv` (`2 x n`) with per-ba
 covers a position with `iv > 0` at the source's pixel: row 1 is `Σ w_e g_e s_f P_e`, the new
 source's light in that pixel (`P_e` the unit PRF there, at the source's phase); row 2 is
 `Σ w_e max(model_e, 0)`, the rendered catalog model in the same pixel; row 3 counts those
-images (`0`, e.g. a masked saturated core: no evidence either way).  `w_e = wf_f √iv_e` makes
-each term a per-pixel S/N, so one image reduces to the single-image blend gate's test.
+images.  `w_e = wf_f √iv_e` makes each term a per-pixel S/N, so one image reduces to the
+single-image blend gate's test.  Where the pixel is masked in every image covering it (a
+saturated core), the sums run over those images with `w_e = wf_f`, the images weighted equally:
+the model is rendered there all the same, so a peak inside a fitted star's core is judged
+against the star's light.  Row 3 is `0` only where no image covers the position.
 """
 function blend_terms(jd::JointDetection, sc::JointScene{T}, model, iv, uv::AbstractMatrix, flux::AbstractMatrix) where {T}
     be = sc.backend
@@ -524,6 +537,7 @@ function find_peaks(m; floor::Real, dedup::Real = 0.0, border::Integer = 2, acce
     out = KA.allocate(be, T, 4, max(n, 1))
     n > 0 && launch!(peak_collect_kernel!, be, length(flag), out, idx, flag, S, m.ν)
     cand = Float64.(Array(out))
+    foreach(KA.unsafe_free!, (flag, idx, out))
     y = Float64[]; x = Float64[]; νs = Float64[]; ss = Float64[]
     cell = Dict{NTuple{2, Int}, Vector{Int}}(); cs = max(dedup, 1.0)
     # candidates are in column-major order, as a serial scan; the sort keeps ties in that order
@@ -610,7 +624,8 @@ end
 Single-pass analog of the blend gate: keep a peak only if its ν exceeds `gate` times the ν
 every brighter peak within the template's reach predicts at its position through the
 detector's own response (`wing_template`).  Offsets inside `rcore` native px are left to peak
-finding, so close companions are never gated.  Peak positions in detection-grid pixels.
+finding, so close companions are never gated (in a masked core `one_per_core` decides).
+Peak positions in detection-grid pixels.
 """
 function wing_gate(pk, tmpl; gate::Real = 2.0, rcore::Real = 3.0)
     h = tmpl.h; n = length(pk.y); keep = trues(n); rc2 = (rcore * tmpl.K)^2
@@ -628,4 +643,88 @@ function wing_gate(pk, tmpl; gate::Real = 2.0, rcore::Real = 3.0)
         push!(get!(() -> Int[], cells, (cy, cx)), i)      # rejected peaks still predict: they are wings of the same star
     end
     return keep
+end
+
+"""
+    one_per_core(core) -> Vector{Bool}
+
+Of the peaks in each masked core (`core[i]`, peak `i`'s, from `core_of`; 0 for none), keep only the first, in
+the peaks' order: `find_peaks`', the most significant.  A core's pixels have no data to tell its peaks apart,
+nor a saturated star's ν to rank them by (it comes from the core's unmasked edge, where a peak of the model's mismatch
+can outrank the star's own).  The detection applies it in pass 1, where the model is still empty, last, to the peaks
+both gates kept; later the blend gate judges a core's peaks against the model, so a second real star in a core (two
+stars on a bad pixel) is found then.
+"""
+function one_per_core(core)
+    keep = trues(length(core)); seen = Set{Int32}()
+    for (i, c) in enumerate(core)
+        c == 0 && continue
+        c in seen ? (keep[i] = false) : push!(seen, c)
+    end
+    return keep
+end
+
+# A frame pixel of a masked core: its pixel is masked (weight 0) in more than half of the images covering it.
+@kernel function masked_majority_kernel!(out, @Const(w), d, ny, E)
+    t = @index(Global)
+    T = eltype(d.ip)
+    u = T((t - 1) % ny + 1); v = T((t - 1) ÷ ny + 1)
+    cov = Int32(0); msk = Int32(0)
+    @inbounds for e in Int32(1):E
+        ok, y, x = source_pixel(d, e, u, v)
+        ok || continue
+        ne = d.dims[1, e]
+        py = unsafe_trunc(Int32, round(y)); px = unsafe_trunc(Int32, round(x))
+        ((1 <= py <= ne) & (1 <= px <= d.dims[2, e])) || continue
+        cov += Int32(1)
+        w[d.dims[3, e] + py + (px - 1) * ne] > 0 || (msk += Int32(1))
+    end
+    @inbounds out[t] = UInt8(Int32(2) * msk > cov)
+end
+
+"""
+    masked_cores(sc::JointScene) -> Dict{NTuple{2, Int}, Int32}
+
+The masked cores of the scene's images on its frame: the frame pixels `(u, v)` masked in more than half of the images
+covering them, by the connected area (8-neighbors) each belongs to, numbered from 1.  They are bright stars' saturated
+cores, masked in every image the star saturates, and bad detector pixels that the dithers do not move off; in either, no
+data separate one peak from another.  The masks do not change during a fit, so the cores are found once.
+`core_of` looks a position up.
+"""
+function masked_cores(sc::JointScene)
+    be = sc.backend; ny, nx = sc.frame.ny, sc.frame.nx
+    m = KA.zeros(be, UInt8, ny * nx)
+    launch!(masked_majority_kernel!, be, ny * nx, m, sc.weight, sc.dev, Int32(ny), Int32(nimages(sc)))
+    idx = Array(findall(!iszero, m)); KA.unsafe_free!(m)              # only the masked pixels come back
+    masked = Set{NTuple{2, Int}}(((i - 1) % ny + 1, (i - 1) ÷ ny + 1) for i in idx)
+    cores = Dict{NTuple{2, Int}, Int32}(); n = Int32(0)
+    for p in masked
+        haskey(cores, p) && continue
+        n += Int32(1); cores[p] = n; queue = [p]
+        while !isempty(queue)
+            q = pop!(queue)
+            for a in -1:1, b in -1:1
+                r = (q[1] + a, q[2] + b)
+                (r in masked && !haskey(cores, r)) || continue
+                cores[r] = n; push!(queue, r)
+            end
+        end
+    end
+    return cores
+end
+
+"""
+    core_of(cores, u, v) -> Int32
+
+The masked core (of `masked_cores`) at frame position `(u, v)`: its pixel's, else a neighbor's (a core's edge,
+masked in only some images, holds peaks of the same star), else 0.
+"""
+function core_of(cores, u, v)
+    a, b = round(Int, u), round(Int, v)
+    c = get(cores, (a, b), Int32(0))
+    c == 0 || return c
+    for da in -1:1, db in -1:1
+        c = get(cores, (a + da, b + db), Int32(0)); c == 0 || return c
+    end
+    return Int32(0)
 end

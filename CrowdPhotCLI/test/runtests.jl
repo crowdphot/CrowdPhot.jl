@@ -838,8 +838,9 @@ end
 end
 
 # A synthetic Roman L2 file (64 x 64, a TAN GWCS, 9 Gaussian stars of σ = 1 px) and a CRDS-format ePSF of the same
-# Gaussian (2 x 2 nodes, oversampling 2), as the Roman loader and `crds_gridded_epsf` read them.
-function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, band = "F146", name = "r01_wfi02_f146_cal", seed = 1, crval = (268.5, -28.6))
+# Gaussian (2 x 2 nodes, oversampling 2, or `oversampling`), as the Roman loader and `crds_gridded_epsf` read them.
+function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 10.0, band = "F146", name = "r01_wfi02_f146_cal", seed = 1, crval = (268.5, -28.6),
+                         description = "Synthetic PSFs made using stpsf version 2.3.1.", oversampling = 2)
     nd(a, T) = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), T, nothing)
     stars = [(y, x) for y in (16.3, 32.6, 48.2) for x in (15.7, 31.4, 47.9)]
     sub = ((1:10) .- 5.5) ./ 10       # each pixel integrated by 10 x 10 midpoints
@@ -862,7 +863,7 @@ function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 1
               OrderedDict("roman" => OrderedDict("meta" => meta, "data" => nd(xfast(data), "float32"), "err" => nd(xfast(Float32.(err)), "float32"),
                                                  "var_poisson" => nd(xfast(Float32.(model)), "float32"), "dq" => nd(zeros(UInt32, nx, ny), "uint32"))))
     # 6 FWHM: the stamp reaches the 12 px within which a Roman PSF is calibrated for total fluxes
-    p = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 6)
+    p = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling, size_fwhm = 6)
     cube = Float32.(repeat(reshape(p.data, size(p.data)..., 1, 1, 1), 1, 1, 4, 2, 1))     # (x, y, node, spectral type, defocus)
     epsf = joinpath(dir, "roman_wfi_epsf_test.asdf")
     # STPSF's detector pixels: the L2 file's plus 3 (0-based, with the 4-pixel reference border)
@@ -870,10 +871,10 @@ function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 1
     tag = "asdf://stsci.edu/datamodels/roman/tags/reference_files/epsf-1.0.0"
     # its extended PSF, the same Gaussian to 48 px (the default extent, 45, and the stencil's samples); the description
     # states an STPSF version after the orientation fix, which decides the orientation of a profile too symmetric to tell
-    ext = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling = 2, size_fwhm = 20)
+    ext = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling, size_fwhm = 20)
     ASDF.save(epsf, OrderedDict("roman" => ASDF.TaggedMapping(tag, OrderedDict("meta" => OrderedDict("pixel_x" => [4.0, nx + 3.0, 4.0, nx + 3.0], "pixel_y" => [4.0, 4.0, ny + 3.0, ny + 3.0],
-                                                                             "oversample" => 2, "spectral_type" => ["A0V", "G2V"], "defocus" => [0],
-                                                                             "description" => "Synthetic PSFs made using stpsf version 2.3.1."),
+                                                                             "oversample" => oversampling, "spectral_type" => ["A0V", "G2V"], "defocus" => [0],
+                                                                             "description" => description),
                                                        "psf" => nd(cube, "float32"), "extended_psf" => nd(Float32.(permutedims(ext.data)), "float32")))))
     return stars, epsf
 end
@@ -1022,6 +1023,35 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
             @test_throws msg CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "msys.toml")))
         end
         CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => epsf)
+        # spike_ratio: the image carries its CRDS ePSF's extended PSF, and the catalog the column; the synthetic PSF has no
+        # light beyond its table, so no source has any from the spikes
+        write(joinpath(dir, "spike.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"run_spike\"") * "[loop]\nmax_iter = 2\n[photometry.image]\ncolumns = [\"spike_ratio\"]\n")
+        code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "spike.toml"))))
+        @test code == 0 || (println(text); false)
+        scat, _ = read_catalog(joinpath(dir, "run_spike", "photometry", "image", "r01_wfi02_f146_cal", "catalog.parquet"))
+        @test !isempty(scat.spike_ratio) && all(==(0), scat.spike_ratio)
+        # extended_orientation: an entry is an input of the images that read its file (here the CRDS ePSF, for spike_ratio),
+        # so adding one makes the image stale.  A file whose orientation CrowdPhot cannot decide (a symmetric extended PSF,
+        # and no STPSF version), of the same name: the image fails without the entry and fits with it.  A value other than
+        # "stored" or "rotated", or a file no image reads, is an error
+        amb = last(synthetic_roman(mktempdir(); description = "Synthetic PSFs."))
+        CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => amb)
+        eo(v) = (write(joinpath(dir, "eo.toml"), read(joinpath(dir, "spike.toml"), String) * "[photometry.image.psf]\nextended_orientation = $v\n"); load_config(joinpath(dir, "eo.toml")))
+        rot = "{\"$(basename(epsf))\" = \"rotated\"}"
+        @test_throws r"stale.*psf extended_orientation roman_wfi_epsf_test.asdf"s run_stage(stage, eo(rot))
+        code, text = capture(() -> run_stage(stage, eo(rot); mode = :rerun))
+        @test code == 0 || (println(text); false)
+        rrot = TOML.parsefile(joinpath(dir, "run_spike", "photometry", "image", "r01_wfi02_f146_cal", "record.toml"))
+        @test rrot["inputs"]["psf extended_orientation $(basename(epsf))"] == "rotated" && !haskey(rrot["options"]["photometry.image.psf"], "extended_orientation")
+        # the entry removed, the image is stale again, and its redo fails
+        code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "spike.toml")); mode = :rerun))
+        @test code == 1 && occursin("states no STPSF version", text)
+        @test_throws "extended_orientation: \"$(basename(epsf))\" must be \"stored\" or \"rotated\", not \"flipped\"" run_stage(stage, eo("{\"$(basename(epsf))\" = \"flipped\"}"))
+        @test_throws "extended_orientation must be a table of CRDS ePSF file names" run_stage(stage, eo("\"rotated\""))
+        # an entry no image reads is not used, with a warning: a run cut to some of its images keeps its config
+        @test_logs (:warn, "[photometry.image.psf].extended_orientation: no image of the run reads roman_wfi_epsf_9999.asdf; the entry is not used") match_mode = :any CrowdPhotCLI.resolve_images!(
+            first(stage.settings(eo("{\"roman_wfi_epsf_9999.asdf\" = \"rotated\"}"))))
+        CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => epsf)
         # crds_context: a context's file name is used as it is, and a value neither a date nor "latest" is an error before CRDS
         # is asked (resolving a date or "latest" is CRDSClient's)
         ctx(c) = (write(joinpath(dir, "ctx.toml"), BASE * "[images.roman]\ncrds_context = \"$c\"\n"); CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "ctx.toml"))))
@@ -1046,12 +1076,15 @@ end
 
 @testset "photometry image: a PSF file" begin
     dir = mktempdir()
-    stars, epsf = synthetic_roman(dir)
-    synthetic_roman(dir; band = "F158", name = "r02_wfi02_f158_cal")
+    # oversampling 4, a real CRDS file's and the STDPSF's, so the CRDS extended PSF can be grafted onto the STDPSF
+    stars, epsf = synthetic_roman(dir; oversampling = 4)
+    synthetic_roman(dir; band = "F158", name = "r02_wfi02_f158_cal", oversampling = 4)
     mkpath(joinpath(dir, "psfs"))
     stdpsf = synthetic_stdpsf(joinpath(dir, "psfs", "F146_WFI02.fits"))
     stpsf = joinpath(dir, "psfs", "grid.fits")
     CrowdPhot.PSF.write_stpsf(stpsf, CrowdPhot.Roman.crds_gridded_epsf(epsf); border = 4)
+    short = joinpath(dir, "psfs", "short.fits")          # the nodes alone, to 3 FWHM: an STPSF grid short of extent
+    CrowdPhot.PSF.write_stpsf(short, CrowdPhot.Roman.crds_gridded_epsf(epsf; extended = false); border = 4)
     # each format detected from the content; an L2 image is not an ePSF; a FITS image of no format is an error
     @test CrowdPhotCLI.psf_file_format(stdpsf) == "stdpsf" && CrowdPhotCLI.psf_file_format(stpsf) == "stpsf" && CrowdPhotCLI.psf_file_format(epsf) == "roman"
     FITSIO.FITS(f -> write(f, zeros(Float32, 5, 5)), joinpath(dir, "psfs", "plain.fits"), "w")
@@ -1064,16 +1097,18 @@ end
             write(joinpath(dir, name), replace(BASE, "run_dir = \"run\"" => "run_dir = \"$run\"") * "[loop]\nmax_iter = 2\n[photometry.image.psf]\n" * psf)
             return load_config(joinpath(dir, name))
         end
-        # a path with the image's band and detector: the STDPSF file, CRDS asked only for the encircled energies (apcorr)
-        # that calibrate it for total fluxes
+        # a path with the image's band and detector: the STDPSF file, with its CRDS ePSF's extended PSF grafted on (extended,
+        # the default), and CRDS asked for that ePSF and the encircled energies (apcorr) that calibrate it for total fluxes
         code, text = capture(() -> run_stage(stage, conf("file.toml", "file = \"psfs/{band}_{detector}.fits\"\n")))
         @test code == 0 || (println(text); false)
-        @test occursin("PSF F146_WFI02.fits (stdpsf), 4 nodes", text) && asked == ["F146" => ["apcorr"]]
+        @test occursin("PSF F146_WFI02.fits (stdpsf), with the extended PSF of $(basename(epsf)) grafted on to 45.0 px, 4 nodes", text)
+        @test asked == ["F146" => ["epsf", "apcorr"]]
         out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
         cat, _ = read_catalog(joinpath(out, "catalog.parquet"))
         @test length(cat.x) == length(stars) && all(any(abs(cat.y[k] - (y - 1)) < 0.05 && abs(cat.x[k] - (x - 1)) < 0.05 for k in eachindex(cat.x)) for (y, x) in stars)
         rec = TOML.parsefile(joinpath(out, "record.toml"))
         @test rec["psf_start"] == Dict("kind" => "file", "file" => stdpsf, "format" => "stdpsf") && rec["crds"]["apcorr"] == basename(APCORR)
+        @test rec["crds"]["epsf"] == basename(epsf)
         @test rec["psf_calibration"]["radius"] ≈ 1.32 && rec["options"]["images.roman"]["total_fluxes"] == true          # 12 px at 0.11", on the sky
         @test haskey(rec["inputs"], "psf file $stdpsf") && !haskey(rec["options"]["photometry.image.psf"], "file")
         # the file's content is an input: changed, the image is stale, and the message names the file
@@ -1081,11 +1116,12 @@ end
             FITSIO.write_key(f[1], "COMMENT", "changed")
         end
         @test_throws "input psf file $stdpsf: changed" run_stage(stage, conf("file.toml", "file = \"psfs/{band}_{detector}.fits\"\n"))
-        # with the calibration off, CRDS is not asked, the file's normalization is the fluxes', and the record says so
+        # with the calibration and extended off, CRDS is not asked, the file is used as it is, its normalization the fluxes',
+        # and the record says so
         empty!(asked)
-        code, text = capture(() -> run_stage(stage, conf("raw.toml", "file = \"psfs/{band}_{detector}.fits\"\n[images.roman]\ntotal_fluxes = false\n"; run = "run_raw")))
+        code, text = capture(() -> run_stage(stage, conf("raw.toml", "file = \"psfs/{band}_{detector}.fits\"\nextended = false\n[images.roman]\ntotal_fluxes = false\n"; run = "run_raw")))
         @test code == 0 || (println(text); false)
-        @test isempty(asked) && occursin("PSF not calibrated ([images.roman].total_fluxes = false)", text)
+        @test isempty(asked) && occursin("PSF not calibrated ([images.roman].total_fluxes = false)", text) && occursin("PSF F146_WFI02.fits (stdpsf), 4 nodes", text)
         raw = joinpath(dir, "run_raw", "photometry", "image", "r01_wfi02_f146_cal")
         rr = TOML.parsefile(joinpath(raw, "record.toml"))
         @test !haskey(rr, "psf_calibration") && !haskey(rr, "crds") && rr["options"]["images.roman"]["total_fluxes"] == false
@@ -1096,9 +1132,16 @@ end
         code, text = capture(() -> run_stage(stage, conf("table.toml", "file = {F146 = \"psfs/grid.fits\"}\n"; images = both, run = "run_table")))
         @test code == 0 || (println(text); false)
         @test occursin("PSF grid.fits (stpsf)", text) && occursin("band F158 is not in [photometry.image.psf].file: starting from its CRDS ePSF", text)
-        @test asked == ["F146" => ["apcorr"], "F158" => ["epsf", "apcorr"]]
+        # an STPSF grid reaching extent (45 px) is kept as it is, though its CRDS ePSF is read for the wings
+        @test !occursin("grafted", text) && asked == ["F146" => ["epsf", "apcorr"], "F158" => ["epsf", "apcorr"]]
         r2 = TOML.parsefile(joinpath(dir, "run_table", "photometry", "image", "r02_wfi02_f158_cal", "record.toml"))
         @test r2["psf_start"]["kind"] == "crds" && !any(startswith("psf file"), keys(r2["inputs"]))
+        # an STPSF grid short of it: continued beyond its stamps' edge with the CRDS extended PSF, to extent
+        code, text = capture(() -> run_stage(stage, conf("short.toml", "file = \"psfs/short.fits\"\n"; run = "run_short")))
+        @test code == 0 || (println(text); false)
+        @test occursin("PSF short.fits (stpsf), with the extended PSF of $(basename(epsf)) grafted on to 45.0 px", text)
+        n = CrowdPhot.PSF.read_stpsf(joinpath(dir, "run_short", "photometry", "image", "r01_wfi02_f146_cal", "psf.fits"); border = 0).psfs[1]
+        @test (size(n.data, 1) - 1) / 2 / 4 >= 45
         # before any work: a band no image is in, a missing file, a placeholder of no meaning, and a format of none
         @test_throws "no image of the run is in band F062 (the run's bands: F146, F158)" run_stage(stage, conf("bad.toml", "file = {F062 = \"psfs/grid.fits\"}\n"; images = both))
         @test_throws "1 file is not found:\n  image r01_wfi02_f146_cal: $(joinpath(dir, "psfs", "r01_wfi02_f146_cal.fits")) (its PSF)" run_stage(stage, conf("bad.toml", "file = \"psfs/{name}.fits\"\n"))
@@ -1220,6 +1263,9 @@ end
             @test_throws "[photometry.image].columns: \"$c\" is not available for one image: $why" run_stage(stage, withcols("[\"$c\"]"; run = "run_bad"))
         end
         @test_throws "[photometry.image].columns: column bkg_shift needs options.background_covariance = true" run_stage(stage, withcols("[\"bkg_shift\"]"; run = "run_bad"))
+        # spike_ratio needs an extended PSF, which only the Roman loader has
+        @test_throws "image f01_flt: [photometry.image].columns asks for spike_ratio, which needs an extended PSF model; only the Roman loader has one" run_stage(stage,
+            withcols("[\"spike_ratio\"]"; run = "run_bad"))
         # epoch: allowed with a warning, the image's on every row; an image without one is an error before any fit
         code, text = capture(() -> run_stage(stage, withcols("[\"epoch\"]"; run = "run_epoch")))
         @test code == 0 && occursin("\"epoch\" writes the image's epoch on every row", text)
@@ -1672,13 +1718,19 @@ end
     b = CrowdPhotCLI.boundary_points(CrowdPhot.Sky.SkyCone(10.0, -30.0, 1.0), 1.0)
     @test length(b) >= 2π * sind(1) * 206264.8 && all(p -> isapprox(CrowdPhotCLI._separation(p..., 10.0, -30.0), 1.0; atol = 1e-9), b)
     @test length(unique(round.(first.(CrowdPhotCLI.boundary_points(CrowdPhot.Sky.SkyCone(0.0, 90.0, 1.0), 60.0)); digits = 3))) > 100
-    # a memory budget: one tile fits a generous one, a budget no split can meet is an error naming the region; a budget per kind
-    write(joinpath(dir, "mem.toml"), toml * "max_memory = \"2GB\"\n")
+    # a memory budget: one tile fits a generous one, a budget no split can meet is an error naming the region; a budget per kind.
+    # On the CPU the estimate also counts the cell's images, loaded whole (8 bytes per pixel and their PSFs), and an
+    # allowance for the process, so a budget below that is an error however the cell is split
+    write(joinpath(dir, "mem.toml"), toml * "max_memory = \"6GB\"\n")
     code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "mem.toml")); mode = :rerun))
-    @test code == 0 && TOML.parsefile(joinpath(out, "record.toml"))["options"]["plan"]["max_memory"] == Dict("cpu" => 2e9)
-    write(joinpath(dir, "mem.toml"), toml * "max_memory = 1000\n")
+    mrec = TOML.parsefile(joinpath(out, "record.toml"))
+    @test code == 0 && mrec["options"]["plan"]["max_memory"] == Dict("cpu" => 6e9)
+    mc = only(values(mrec["plan"]["regions"][region]["cells"]))
+    held = sum(im -> 8 * prod(im.dims), CrowdPhot.Joint.read_plan(joinpath(out, region)).images)
+    @test mc["cpu_reserve"] > CrowdPhotCLI.PROCESS_ALLOWANCE + held && only(mc["mem_est"]["cpu"]) > mc["cpu_reserve"]
+    write(joinpath(dir, "mem.toml"), toml * "max_memory = \"3GB\"\n")
     code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "mem.toml")); mode = :rerun))
-    @test code == 1 && occursin("plan, region $region: cell 1", text) && occursin("even the finest split's", text)
+    @test code == 1 && occursin("plan, region $region: cell 1", text) && occursin("reaches max_memory = 3000000000 bytes on the CPU by itself", text)
     @test CrowdPhotCLI.parse_bytes("22GiB", "x") == 22 * 2.0^30 && CrowdPhotCLI.parse_bytes("1.5 TB", "x") == 1.5e12
     # errors before any work
     for (extra, msg) in (("max_memory = \"16 gigs\"\n", "[plan].max_memory must be a positive number of bytes"),
@@ -1710,9 +1762,32 @@ end
     @test gm["bad_pixels"] == mask && gm["bad_pixels_hash"] == file_hash(mask) && !haskey(gm, "error_map")
     write(mask, "mask v2")
     @test_throws "stale" run_stage(stage, load_config(joinpath(gdir, "g.toml")))
+    # spike_ratio needs an extended PSF, which only Roman images have: a run without one stops at plan
+    write(joinpath(gdir, "spike.toml"), read(joinpath(gdir, "g.toml"), String) * "[photometry.joint]\ncolumns = [\"spike_ratio\"]\n")
+    @test_throws "[photometry.joint].columns asks for spike_ratio, which needs an extended PSF model; only the Roman loader has one" run_stage(stage,
+        load_config(joinpath(gdir, "spike.toml")); mode = :rerun)
     # with an astrometric reference, an image without a map (no register, none from photometry image) is an error naming it
     write(joinpath(dir, "ref.toml"), toml * "[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
     @test_throws "image $(names[1]) has no astrometric map" run_stage(stage, load_config(joinpath(dir, "ref.toml")); mode = :rerun)
+    # an image in [plan].exclude needs none: it is in no tile, and its footprint comes from its file's WCS
+    out = joinpath(dir, "run", "photometry", "image", names[2]); mkpath(out)
+    mf = CrowdPhot.Astrometry.map_frame(64, 64, 0)
+    CrowdPhot.Astrometry.write_astrometry(joinpath(out, "astrometry.toml"), CrowdPhot.Astrometry.AstrometricMap(; cy = [0.0], cx = [0.0], mf.y0, mf.x0, mf.h,
+        pixel_origin = 0, covariance = zeros(2, 2)); image = names[2], image_hash = file_hash(joinpath(dir, "data", "$(names[2]).asdf")))
+    write(joinpath(dir, "ex.toml"), replace(toml, "[plan]\n" => "[plan]\nexclude = [$(repr(names[1]))]\n") * "[astrometry.reference.gaia_dr3]\nfile = \"gaia.parquet\"\n")
+    code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "ex.toml")); mode = :rerun))
+    @test code == 0 || (println(text); false)
+    pims = TOML.parsefile(joinpath(dir, "run", "plan", "record.toml"))["plan"]["images"]
+    @test pims[names[1]]["map_source"] == "wcs" && pims[names[2]]["map_source"] == "photometry image"
+    # and photometry joint finds the plan current: the excluded image's map source is not compared
+    joint = CrowdPhotCLI.STAGES["photometry joint"]; jcfg = load_config(joinpath(dir, "ex.toml"))
+    jctx() = CrowdPhotCLI.Context(jcfg, joint, CrowdPhotCLI.run_dir(jcfg), first(joint.settings(jcfg)), Dict{String, Any}(), "cpu", "float32", nothing)
+    @test !isempty(joint.units(jctx()))
+    # but its gaining a map later is a change: its footprint sets the frame's scale
+    out = joinpath(dir, "run", "photometry", "image", names[1]); mkpath(out)
+    CrowdPhot.Astrometry.write_astrometry(joinpath(out, "astrometry.toml"), CrowdPhot.Astrometry.AstrometricMap(; cy = [0.0], cx = [0.0], mf.y0, mf.x0, mf.h,
+        pixel_origin = 0, covariance = zeros(2, 2)); image = names[1], image_hash = file_hash(joinpath(dir, "data", "$(names[1]).asdf")))
+    @test_throws "image $(names[1]): the plan used the file's WCS; now it would use photometry image's map" joint.units(jctx())
 end
 
 @testset "photometry joint" begin
@@ -1770,6 +1845,7 @@ end
         tr = only(rec["tiles"])
         @test rec["cell"]["number"] == 1 && rec["cell"]["region"] == region && rec["cell"]["plan_hash"] == p.hash && rec["status"] == "finished"
         @test tr["hash"] == t.hash && tr["status"] == "fitted" && !tr["reused"] && sort([c["name"] for c in tr["cutouts"]]) == names && haskey(tr, "memory_estimate")
+        @test !haskey(tr, "heap_limit")                                  # no [plan].max_memory: Julia's heap is left unlimited
         @test rec["sources"]["kept"] == 18 && rec["inputs"]["tiles"] == [t.hash] && rec["options"]["photometry.joint"]["format"] == "fits"
         # finished: skipped, whichever flag selects it (the cell's number or name); --task over the cells
         for flags in ((;), (; unit = (:cell, "1")), (; unit = (:cell, cell)), (; unit = (:task, "1/1")))
@@ -1781,6 +1857,46 @@ end
         @test code == 0 && occursin("0 of its units", text)
         @test_throws "--cell 2: no cell 2 in this run" run_stage(joint, cfg(); unit = (:cell, "2"))
         @test_throws "--cell \"first\": no cell of that name" run_stage(joint, cfg(); unit = (:cell, "first"))
+        # spike_ratio: each Roman image carries its CRDS ePSF's extended PSF (asked of CRDS as its "epsf"), and the catalog the
+        # column; the synthetic PSF has no light beyond its table, so no source has any from the spikes
+        write(joinpath(dir, "spike.toml"), replace(toml, "run_dir = \"run\"" => "run_dir = \"run_spike\"", "columns = [\"flux_forced\"]" => "columns = [\"spike_ratio\"]"))
+        sp = load_config(joinpath(dir, "spike.toml"))
+        asked = []
+        with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> (push!(asked, reftypes); Dict("apcorr" => APCORR, "epsf" => epsf))) do
+            for st in (plan, joint)
+                code, text = capture(() -> run_stage(st, sp))
+                @test code == 0 || (println(text); false)
+            end
+        end
+        sc_, _ = read_catalog(joinpath(dir, "run_spike", "photometry", "joint", "cells", only(p.cell_names), "catalog.parquet"))
+        @test length(sc_.u) == 18 && all(==(0), sc_.spike_ratio) && any(r -> "epsf" in r, asked)
+        # which of the CRDS file's PSFs are the wings: the plan's record of [photometry.image.psf]'s choice, an input of it
+        ps = CrowdPhot.Joint.read_plan(joinpath(dir, "run_spike", "plan", region))
+        @test all(im -> sort(collect(keys(im.meta["wings_choice"]))) == ["ipc", "pixel_integration"], ps.images)
+        @test haskey(TOML.parsefile(joinpath(dir, "run_spike", "plan", "record.toml"))["inputs"], "wings choice $(names[1])")
+        # a change to that choice makes the plan stale
+        write(joinpath(dir, "spike_noipc.toml"), read(joinpath(dir, "spike.toml"), String) * "[photometry.image.psf]\nipc = false\n")
+        @test_throws r"the plan is stale.*input wings choice r01_wfi02_f146_cal: changed"s run_stage(joint, load_config(joinpath(dir, "spike_noipc.toml")))
+        # extended_orientation: the plan records each image's CRDS ePSF, and the wings' choice carries the entry for that file;
+        # an entry naming another file leaves the plan current, one naming the image's makes it stale, and the plan made again records it
+        @test all(im -> im.meta["wings_epsf"] == basename(epsf), ps.images)
+        spike_eo(f) = (write(joinpath(dir, "spike_eo.toml"), read(joinpath(dir, "spike.toml"), String) * "[photometry.image.psf]\nextended_orientation = {\"$f\" = \"rotated\"}\n");
+                       load_config(joinpath(dir, "spike_eo.toml")))
+        code, text = capture(() -> run_stage(joint, spike_eo("roman_wfi_epsf_other.asdf")))
+        @test code == 0 && occursin("already finished", text) || (println(text); false)
+        @test_throws r"the plan is stale.*input wings choice r01_wfi02_f146_cal: changed"s run_stage(joint, spike_eo(basename(epsf)))
+        # with CRDS giving a file of the same name whose orientation CrowdPhot cannot decide, the cell fits once the plan made
+        # again carries the entry, and fails when the plan is made again without it
+        amb = last(synthetic_roman(mktempdir(); description = "Synthetic PSFs."))
+        with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => amb)) do
+            for (c, ok) in ((spike_eo(basename(epsf)), true), (sp, false))
+                code, text = capture(() -> run_stage(plan, c; mode = :rerun))
+                @test code == 0 || (println(text); false)
+                ok && @test all(im -> im.meta["wings_choice"]["extended_orientation"] == "rotated", CrowdPhot.Joint.read_plan(joinpath(dir, "run_spike", "plan", region)).images)
+                code, text = capture(() -> run_stage(joint, c; mode = :rerun))
+                @test ok ? (code == 0 || (println(text); false)) : code == 1 && occursin("states no STPSF version", text)
+            end
+        end
         # the format is the stage's option: changed, the cell is stale; redone in ASDF, keeping its tile's working files
         write(joinpath(dir, "asdf.toml"), toml * "format = \"asdf\"\nkeep_tiles = true\n")
         @test_throws r"1 finished unit is stale.*format: \"fits\" → \"asdf\""s run_stage(joint, load_config(joinpath(dir, "asdf.toml")))
@@ -1864,6 +1980,25 @@ end
 end
 
 # The examples' configurations are what users copy: they must stay valid as the stages are built (no data needed).
+@testset "photometry joint: Julia's heap limited to [plan].max_memory" begin
+    getmax() = ccall(:jl_gc_get_max_memory, UInt64, ())
+    old = getmax()
+    try
+        # the budget of the kind the process runs on, where it is the host's memory: the CPU's, a Metal GPU's
+        @test (@test_logs (:info, r"Julia's heap limited to 8.000 GiB \(\[plan\].max_memory's cpu budget\)") CrowdPhotCLI.heap_limit!(:cpu, Dict("cpu" => 8.0 * 2^30); user_set = false)) == UInt64(8) << 30
+        @test getmax() == UInt64(8) << 30
+        @test CrowdPhotCLI.heap_limit!(:metal, Dict("gpu" => 4.0 * 2^30); user_set = false) == UInt64(4) << 30 && getmax() == UInt64(4) << 30
+        # not a CUDA or AMD GPU's (its own memory), nor without a budget, nor over the user's own limit: unchanged
+        ccall(:jl_gc_set_max_memory, Cvoid, (UInt64,), old)
+        for (kind, budgets, user) in ((:cuda, Dict("gpu" => 4.0 * 2^30), false), (:amdgpu, Dict("gpu" => 4.0 * 2^30), false),
+                                      (:cpu, Dict("cpu" => Inf), false), (:cpu, Dict("cpu" => 8.0 * 2^30), true))
+            @test CrowdPhotCLI.heap_limit!(kind, budgets; user_set = user) === nothing && getmax() == old
+        end
+    finally
+        ccall(:jl_gc_set_max_memory, Cvoid, (UInt64,), old)
+    end
+end
+
 @testset "examples' configurations" begin
     for cfg in (joinpath(@__DIR__, "..", "..", "examples", "roman", "cli", "m13", "config.toml"),)
         code, text = capture(() -> check(cfg))

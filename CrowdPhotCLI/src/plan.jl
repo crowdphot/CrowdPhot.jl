@@ -2,6 +2,15 @@
 # each split into tiles within the memory budgets, with each tile's cutouts and each image's calibration, as one plan
 # folder per projection region (CrowdPhot.Joint's `plan_tiles` and `write_plan` on the region's frame).
 
+# What photometry joint's process holds besides a tile's fit while it fits a cell, which [plan].max_memory's cpu budget
+# (the host's memory) must also cover.  The cell's images are loaded whole and kept for its tiles: their data and weight,
+# Float32 from every loader (8 bytes per pixel), and their PSFs.  The allowance is the rest: Julia's runtime, compiled
+# code and libraries (0.8 GB), the loaders' caches, and memory freed but not yet collected or returned to the system;
+# 2.1 to 3.4 GB on the M13 example's core cell (4 to 18 images, on the CPU, the heap limit not binding).  The fit's
+# products and spike_ratio's tables are the plan's estimate's, per tile.
+const HELD_BYTES_PER_PIXEL = 8
+const PROCESS_ALLOWANCE = 4e9         # (above the measured 3.4 GB, with room to spare)
+
 const PLAN_KEYS = ("skycells", "area", "frame_scale", "max_memory", "density", "density_factor", "overlap", "psf", "apply_flux_scales", "exclude")
 # [photometry.joint]'s keys: what the plan carries (products, columns, precision, the fitting options), the backends it
 # estimates memory for, and the stage's own (how its cells' outputs are written), which the plan doesn't record
@@ -119,10 +128,15 @@ function plan_settings(cfg::Config)
 end
 
 # The plan's path for image `im`'s PSF, from `[plan].psf` and the image's metadata `md`.
-# A CRDS ePSF file's choice of its PSFs from [photometry.image.psf] (`psf_start_settings`'s): which slice, and whether
-# its extended PSF is grafted on and how far, as the plan records it and `photometry joint` reads the file again
-psf_choice(p) = Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
-                                  "pixel_integration" => string(p.pixel_integration), "extended" => p.extended, "extent" => p.extent)
+# A CRDS ePSF file's choice of its PSFs from [photometry.image.psf] (`psf_start_settings`'s): which slice, whether its
+# extended PSF is grafted on and how far, and its orientation when extended_orientation has an entry for the file
+# `name`, as the plan records it and `photometry joint` reads the file again
+psf_choice(p, name) = Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
+                                        "pixel_integration" => string(p.pixel_integration), "extended" => p.extended, "extent" => p.extent,
+                                        orientation_entry(p, name)...)
+# Which of the CRDS ePSF file `name`'s extended PSFs are spike_ratio's wings, from the same settings
+wings_choice(p, name) = Dict{String, Any}("ipc" => p.ipc, "pixel_integration" => string(p.pixel_integration), orientation_entry(p, name)...)
+orientation_entry(p, name) = haskey(p.extended_orientation, name) ? ("extended_orientation" => string(p.extended_orientation[name]),) : ()
 
 function plan_psf_path(ctx, im, md)
     p = replace(ctx.settings.psf, "{name}" => im.name)
@@ -162,6 +176,12 @@ function plan_resolve!(ctx)
         end
     end
     gopts = s.generic === nothing ? (;) : generic_metadata_options(s.generic)
+    # spike_ratio needs an extended PSF, which only the Roman loader has (its CRDS ePSF's): a run with no Roman image
+    # can never give it (a run with some gives it for the Roman bands)
+    if "spike_ratio" in s.columns && !any(im -> (s.loader == "auto" ? CrowdPhot.image_loader(im.path) : Symbol(s.loader)) === :roman, s.images)
+        cli_error("[photometry.joint].columns asks for spike_ratio, which needs an extended PSF model; only the Roman loader has one (its CRDS " *
+                  "ePSF's extended PSF), and the run has no Roman image")
+    end
     fhash = Dict{String, String}()                       # images may share a PSF file: each hashed once
     out["images"] = map(s.images) do im
         loader = s.loader == "auto" ? CrowdPhot.image_loader(im.path) : Symbol(s.loader)
@@ -176,17 +196,29 @@ function plan_resolve!(ctx)
             joinpath(reg, "astrometry", "$(im.name).toml"), "register"
         else
             f = joinpath(image_output(rd, im), "astrometry.toml")
-            isfile(f) || cli_error("image $(im.name) has no astrometric map: register has not run, and photometry image fitted none for it; with an " *
-                                   "astrometric reference every image needs one (run `$(command(ctx.cfg, "register"))`, or remove it from [images].list)")
-            f, "photometry image"
+            if isfile(f)
+                f, "photometry image"
+            elseif im.name in s.exclude
+                nothing, "wcs"          # an excluded image is in no tile: only its footprint is used, from the file's WCS
+            else
+                cli_error("image $(im.name) has no astrometric map: register has not run, and photometry image fitted none for it; with an " *
+                          "astrometric reference every image needs one (run `$(command(ctx.cfg, "register"))`, add it to [plan].exclude, or remove it from [images].list)")
+            end
         end
         to_sky = md.to_sky
         cal = Dict{String, Any}("image_hash" => inputs["image $(im.name)"], "psf" => _in_run(ctx, psf), "psf_hash" => get!(() -> file_hash(psf), fhash, psf),
                                 "psf_format" => get!(() -> psf_file_format(psf), fhash, "format " * psf), "map_source" => source)
         # a CRDS ePSF file holds several PSFs: the choice of [photometry.image.psf] is part of what the fit reads
         if cal["psf_format"] == "roman"
-            cal["psf_choice"] = psf_choice(first(psf_start_settings(ctx.cfg)))
+            cal["psf_choice"] = psf_choice(first(psf_start_settings(ctx.cfg)), basename(psf))
             inputs["psf choice $(im.name)"] = toml_hash(cal["psf_choice"])
+        end
+        # spike_ratio's wings, a Roman image's CRDS ePSF's extended PSF, whatever PSF file the fit reads: which of its PSFs
+        if "spike_ratio" in s.columns && loader === :roman
+            # the image's CRDS ePSF, whose orientation entry is the wings', recorded for the plan's staleness check
+            cal["wings_epsf"] = basename(roman_references(first(roman_loader_settings(ctx.cfg)), md.meta, ["epsf"])[2]["epsf"])
+            cal["wings_choice"] = wings_choice(first(psf_start_settings(ctx.cfg)), cal["wings_epsf"])
+            inputs["wings choice $(im.name)"] = toml_hash(cal["wings_choice"])
         end
         if mfile !== nothing
             isfile(mfile) || cli_error("image $(im.name): register's map $(repr(mfile)) is not found; rerun register")
@@ -366,7 +398,9 @@ function plan_run(ctx, u, dir)
     @info "plan: $(length(ims)) images ($(length(s.exclude)) excluded), $(length(target)) cells in $(length(byregion)) projection region" *
           "$(length(byregion) == 1 ? "" : "s"), found in $(round(t_cells; digits = 1)) s; frame $(round(scale; sigdigits = 6))\" ($k pixels per core)"
     psfs = Dict{Any, Any}()                         # by file and loader: images sharing a PSF file share one read
+    psf_bytes = Dict{Any, Int}()                    # their sizes, as each image holds a copy
     budgets = [(kd == "cpu" ? KernelAbstractions.CPU() : :gpu) => s.budgets[kd] for kd in s.kinds]
+    cpu_capped = isfinite(get(s.budgets, "cpu", Inf))
     # the run's bands, every region's plan's: so every cell's catalog has the same columns (a band with no image near a
     # region has them empty), in the image list's order, as plan_tiles orders them
     bands = [b for b in unique(im.fp.band for im in ims) if any(e -> e in kept && ims[e].fp.band == b, eachindex(ims))]
@@ -386,11 +420,15 @@ function plan_run(ctx, u, dir)
             continue
         end
         density = s.density === :catalogs ? catalog_density(frame, [ims[e] for e in near if e in kept], rd, s.factor) : s.density
+        # the cell's reserve on a cpu budget: the allowance and its images as loaded (`is` index `near`)
+        held(e) = HELD_BYTES_PER_PIXEL * prod(ims[e].fp.dims) +
+                  get!(() -> Base.summarysize(get!(() -> plan_psf(ctx, ims[e]), psfs, (ims[e].psf, ims[e].loader))), psf_bytes, (ims[e].psf, ims[e].loader))
+        reserve = cpu_capped ? (is -> PROCESS_ALLOWANCE + sum(i -> held(near[i]), is; init = 0)) : nothing
         pl = try
             plan_tiles([ims[e].fp for e in near], frame; psfs = s.overlap === :auto ? [get!(() -> plan_psf(ctx, ims[e]), psfs, (ims[e].psf, ims[e].loader)) for e in near] : nothing,
                        cores = [CrowdPhot.Roman.skycell_core(r, k, i, j) for (i, j) in cells], cell_names = cnames, max_memory = budgets, density, s.overlap, s.options,
                        products = Tuple(Symbol.(s.products)), columns = Tuple(Symbol.(s.columns)),
-                       exclude = [ims[e].name => "[plan].exclude" for e in near if e ∉ kept], backend = first(first(budgets)), s.T, bands)
+                       exclude = [ims[e].name => "[plan].exclude" for e in near if e ∉ kept], backend = first(first(budgets)), s.T, bands, reserve)
         catch err
             err isa ArgumentError || rethrow()
             cli_error("plan, region $name: $(err.msg)")
@@ -403,6 +441,8 @@ function plan_run(ctx, u, dir)
             push!(rcells, entry(name, c, n, length(ts), c in pl.uncovered))
             crec[n] = Dict{String, Any}("tiles" => length(ts), "uncovered" => c in pl.uncovered,
                                         "mem_est" => Dict{String, Any}(kd => [t.mem_ests[q] for t in ts] for (q, kd) in enumerate(s.kinds)))
+            # the cpu estimates include it: the cell's images and the allowance
+            cpu_capped && !isempty(ts) && (crec[n]["cpu_reserve"] = first(ts).reserve)
         end
         rrec[name] = Dict{String, Any}("plan_hash" => hashes[name], "overlap" => pl.overlap, "images" => length(near), "cells" => crec)
         @info "  region $name: $(length(cells)) cells, $(length(pl.tiles)) tiles, $(length(pl.uncovered)) uncovered; overlap $(pl.overlap) px; " *

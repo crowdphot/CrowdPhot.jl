@@ -85,6 +85,15 @@ end
 
 _box_dims(o::JointLoopOptions) = (b = _background_settings(o.background).box; b isa Integer ? (b, b) : Tuple(b))
 
+# What a tile's final stage holds besides the fit, on the CPU: the products (`product_eltype`; per image on the
+# cutouts' `npix` pixels, maps on the detection grid of `gy x gx` nodes, coadds per band of the `nb` there) times 1.9,
+# for their host copies and the coadds' accumulators, and spike_ratio's tables, 0.17 GB per band (its wings, its table
+# and lists).  Both measured on the M13 core cell on the CPU (the products: 2.5 GB for 1.31 GB of coadds).
+function _after_fit(products, request, ::Type{P}, npix, nb, gy, gx) where {P}
+    nimg = count(in(_IMAGE_PRODUCTS), products); nmap = count(in(_MAP_PRODUCTS), products); ncoadd = count(in(_COADD_PRODUCTS), products)
+    return 1.9 * sizeof(P) * (nimg * npix + (nmap + nb * ncoadd) * gy * gx) + (:spike_ratio in request ? 0.17e9 * nb : 0.0)
+end
+
 """
     plan_tiles(images, frame; cores = nothing, cell_names = nothing, tile_size = $TILE_SIZE, max_memory = Inf, density = nothing,
                overlap = :auto, options = JointLoopOptions(), products = (), coadd_options = (;),
@@ -118,11 +127,16 @@ whose sources it reports, padded by `overlap` frame px.
   `N`, `M` and `tile_size` are then `nothing`.
 
 `mem_est` is the tile's estimated peak memory on `backend` in `T` (as a pass's `history.mem_est`
-counts it): its cutouts' pixels, plus `H` for the sources and pairs of `density` (sources per frame
+counts it; on the CPU, whose budget is the process's, also its products and `spike_ratio`'s tables, and its cell's
+`reserve`): its cutouts' pixels, plus `H` for the sources and pairs of `density` (sources per frame
 px², a number or a function of frame `(u, v)` taken at the tile's center, e.g. from pre-pass
 catalogs, or a function of the padded tile's frame ranges `(rows, cols)` giving its mean density, used when it has no
 method for two numbers; such a function may return `(mean, weighted)`, where `weighted` is the density-weighted mean
 density ∑ρ²/∑ρ, by which the source pairs are counted where the density varies).  A finite `max_memory` needs `density`; without one `mem_est` counts the pixels alone.
+`reserve`, a function of the indices (in the list given) of the images reaching a cell, gives the bytes the process
+holds besides the fit while it fits that cell (the images themselves, which a caller loads whole, say), added to the
+estimates on the CPU, whose budget is the same memory; a GPU's is its own.  A cell whose reserve alone reaches a CPU
+budget throws, since no split can help.  Each tile's `reserve` is its cell's (0 without one).
 
 `cells` are the cells' `(rows, cols)`, `cell_names` their names (unique: skycells' names, say; by default `"1"`,
 `"2"`, ...), and `uncovered` the indices of those no image reaches, which have no tiles (their merge is empty).  Each entry of `tiles` (in the order of the cells, each
@@ -157,10 +171,11 @@ plan_tiles(footprints::AbstractVector{<:ImageFootprint}, frame::TanGrid; psfs = 
 function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = nothing, tile_size::Integer = TILE_SIZE, max_memory = Inf, density = nothing,
         overlap = :auto, options::JointLoopOptions = JointLoopOptions(), products = (), coadd_options::NamedTuple = (;),
         product_eltype::Type{<:AbstractFloat} = Float32, exclude = (), backend = KA.CPU(), T::Type{<:AbstractFloat} = Float64, columns = (),
-        bands = nothing)
+        bands = nothing, reserve = nothing)
     isempty(fps) && throw(ArgumentError("no images"))
     prods = _check_run_args(options, products, coadd_options)
     request = catalog_request(columns, options)
+    K = options.detection.detection_oversampling
     # the background and coadd options in their schemas' order and types, by the reader a plan file is read with,
     # so the two can't differ
     copts = _options_from(_COADD_OPTIONS, coadd_options, "coadd_options."; strict = true)
@@ -220,9 +235,11 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
     box = _box_dims(options)
     # source pairs in H: positions within linearize's pair_reach, here at worst (45 deg) rotation
     reach = (2 * options.fit.fit_rad + 1) * sqrt(2) * maximum(_native_scale(fps[e]) for e in keep) / frame.scale * 1.01
-    # the tile of core (cr, cc) in cell ic from footprints `es`, or `nothing` where none reaches it (no default for
-    # `es`: a second method would make `tile_at` reassigned, boxing it in split_cell)
-    function tile_at(cr, cc, ic, es)
+    # the bytes held besides the fit while the cell of images `es` is fitted (`reserve`), on the CPU only
+    cell_reserve(es) = reserve === nothing ? 0.0 : Float64(reserve(es))
+    # the tile of core (cr, cc) in cell ic from footprints `es`, with the cell's reserve `r`, or `nothing` where none
+    # reaches it (no defaults: a second method would make `tile_at` reassigned, boxing it in split_cell)
+    function tile_at(cr, cc, ic, es, r)
         # the even split's padding stops at the frame; given cores' rings go past it wherever images reach,
         # since sources just outside a core affect those inside
         pr, pc = cores === nothing ? (_grow(cr, o, frame.ny), _grow(cc, o, frame.nx)) : ((first(cr) - o):(last(cr) + o), (first(cc) - o):(last(cc) + o))
@@ -240,10 +257,12 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
         # a mean density, or (mean, the density-weighted mean density) so that crowded patches' pairs count fully
         ρ, ρp = d isa Tuple ? d : (d, d)
         ns = ρ * length(pr) * length(pc)
-        est(b) = _memory_estimate(sum(c -> length(c.rows) * length(c.cols), cutouts), length(cutouts), length(unique(fps[c.image].band for c in cutouts)),
-                                  ns, ns * ρp * (2reach)^2 / 2, b, T)
+        npix = sum(c -> length(c.rows) * length(c.cols), cutouts); nb = length(unique(fps[c.image].band for c in cutouts))
+        # on the CPU (the host's memory, the whole process) also the products and spike_ratio's tables (_after_fit)
+        est(b) = _memory_estimate(npix, length(cutouts), nb, ns, ns * ρp * (2reach)^2 / 2, b, T) +
+                 (is_cpu(b) ? r + _after_fit(prods, request, product_eltype, npix, nb, K * length(pr), K * length(pc)) : 0.0)
         mem_ests = [est(first(b)) for b in budgets]
-        return (; core = (cr, cc), padded = (pr, pc), offset, frame = tf, cell = ic, mem_est = est(backend), mem_ests, cutouts = [c for c in cutouts])
+        return (; core = (cr, cc), padded = (pr, pc), offset, frame = tf, cell = ic, mem_est = est(backend), mem_ests, reserve = r, cutouts = [c for c in cutouts])
     end
     # cell ic's tiles: its core split into the fewest near-equal parts, then the least padded area, whose
     # estimates fit max_memory; no part narrower than the overlap, where the ring would dominate
@@ -252,8 +271,14 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
         nmax = (max(1, fld(h, max(o, 1))), max(1, fld(w, max(o, 1))))
         # the footprints reaching the cell's padded box, which contains every part's
         es = [e for e in keep if _cutout_box(lats[e], (first(cr) - o - 0.5, last(cr) + o + 0.5, first(cc) - o - 0.5, last(cc) + o + 0.5), box, fps[e].dims) !== nothing]
+        isempty(es) && return []                     # uncovered: no tiles, nothing loaded, no reserve to check
+        r = cell_reserve(es)
+        for (b, m) in budgets
+            is_cpu(b) && r >= m && throw(ArgumentError("cell $ic ($cr, $cc): what the process holds besides the fit (reserve: $(round(Int, r)) bytes) reaches " *
+                                                       "max_memory = $(round(Int, m)) bytes on the CPU by itself; no split into tiles can fit"))
+        end
         # the tiles of the cell's core split into n1 x n2 near-equal parts, less those no image reaches
-        parts(n1, n2) = filter(!isnothing, [tile_at((first(cr) - 1) .+ _part(h, n1, k), (first(cc) - 1) .+ _part(w, n2, l), ic, es) for l in 1:n2 for k in 1:n1])
+        parts(n1, n2) = filter(!isnothing, [tile_at((first(cr) - 1) .+ _part(h, n1, k), (first(cc) - 1) .+ _part(w, n2, l), ic, es, r) for l in 1:n2 for k in 1:n1])
         fits(t) = all(t.mem_ests .<= last.(budgets))
         fail(why) = throw(ArgumentError("cell $ic ($cr, $cc): no split into parts at least the overlap ($o px) across has every tile within max_memory = $max_memory bytes$why"))
         spent = 0; checked = false
@@ -279,8 +304,9 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
     end
     tiles = []
     if cores === nothing
+        r1 = cell_reserve(keep)
         for l in 1:M, k in 1:N
-            t = tile_at(_part(frame.ny, N, k), _part(frame.nx, M, l), 1, keep)
+            t = tile_at(_part(frame.ny, N, k), _part(frame.nx, M, l), 1, keep, r1)
             t === nothing || push!(tiles, t)
         end
     else
@@ -384,7 +410,7 @@ function fit_joint_tiled(images::AbstractVector{<:JointImage}, frame::TanGrid; t
         plan, lats = _plan_tiles(_footprints(images), frame, [im.psf for im in images]; tile_size, overlap, options, products, coadd_options,
                                  product_eltype, backend, T, columns)
         bands = plan.bands
-        _check_bands(bands, plan.columns); _check_epochs(images, plan.columns)
+        _check_bands(bands, plan.columns); _check_epochs(images, plan.columns); _check_wings(images, plan.columns)
         K = o.detection.detection_oversampling; grid = oversample(frame, K)
         prods = _assembly(plan.products, images, bands, grid, plan.product_eltype)
         results = []; tiles = []
@@ -441,7 +467,8 @@ they may run in any order and in separate processes.
 Returns `fit_joint_multipass`'s result with `tile` (`k`), `images` (the indices of the parents
 fitted), `t_cutout` (the reads' time) and `catalog` replaced by the tile's whole catalog on the
 plan's frame: every source the fit kept, over the padded tile, in `fit_joint_multipass`'s columns for
-the plan's `bands` (`NaN` for a band the tile lacks), `u, v` on the frame, plus `tile` and `depth`,
+the plan's `bands` (`NaN` for a band the tile lacks, and `spike_ratio` `NaN` in a tile none of whose images carries
+`wings`), `u, v` on the frame, plus `tile` and `depth`,
 the signed distance (frame px) of the source inside the tile's core, negative in the ring.  `forced`
 numbers its images as the plan does, and `image_names` names them.  The
 products are the tile's own, on its padded tile.  `hash` is the tile's identity hash when the plan
@@ -470,10 +497,14 @@ function fit_tile(plan, k::Integer, images::Union{AbstractVector{<:JointImage}, 
         (size(im.data) == pim.dims && im.band == pim.band) ||
             throw(ArgumentError("tile $k's image $(c.image) ($(repr(c.name))) is $(size(im.data)), band $(im.band); the plan has $(pim.dims), band $(pim.band)"))
     end
+    _check_wings(images isa AbstractDict ? collect(values(images)) : images, plan.columns; require = false)
     t_cutout = @elapsed (cuts, idx) = _cutouts(images, t)
     isempty(cuts) && return nothing
+    # a tile none of whose images carries wings (in a run with other instruments' bands) leaves :spike_ratio out of
+    # its fit, and its rows NaN there (_tile_rows); whether the run has wings at all is its caller's check
+    columns = any(c -> c.wings !== nothing, cuts) ? plan.columns : filter(!=(:spike_ratio), plan.columns)
     R = fit_joint_multipass(cuts, t.frame; backend, T, plan.product_eltype, options = plan.options, show_trace, plan.products, plan.coadd_options,
-                            plan.columns)
+                            columns)
     forced = R.forced === nothing ? nothing : _remap_forced(R.forced, Int32.(1:length(R.catalog)), idx)   # the plan's image numbers
     return merge(R, (; catalog = _tile_rows(R.catalog, t, plan.bands, k, plan.columns), tile = k, hash = hasproperty(t, :hash) ? t.hash : nothing,
                      images = idx, image_names = [plan.images[i].name for i in idx], t_cutout, forced))

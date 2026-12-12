@@ -26,7 +26,7 @@ function joint_settings(cfg::Config)
     roman = s.loader in ("auto", "roman") ? first(roman_loader_settings(cfg)) : nothing
     wfc3ir = s.loader in ("auto", "wfc3ir") ? first(wfc3ir_loader_settings(cfg)) : nothing
     return (; images = Dict(im.name => im for im in s.images), loader = s.loader, roman, wfc3ir, generic = s.generic, plan_record = plan_rec,
-            reference = s.reference, apply = s.apply, format, keep_tiles, cache = Dict{Symbol, Any}()),
+            reference = s.reference, apply = s.apply, format, keep_tiles, budgets = s.budgets, cache = Dict{Symbol, Any}()),
            Dict{String, Any}("photometry.joint" => Dict{String, Any}("format" => format))
 end
 
@@ -43,15 +43,21 @@ function plan_input_changes(ctx, rec, plans)
     end
     hashes = Dict{String, String}()
     fh(f) = isfile(f) ? get!(() -> file_hash(f), hashes, f) : "(missing)"
-    # a CRDS ePSF's choice of its PSFs, as [photometry.image.psf] gives it now
-    choice = toml_hash(psf_choice(first(psf_start_settings(ctx.cfg))))
+    # a CRDS ePSF's choice of its PSFs, and of spike_ratio's wings, as [photometry.image.psf] gives them now
+    p0 = first(psf_start_settings(ctx.cfg))
     now = Dict{String, Any}()
     for k in keys(old)
         if startswith(k, "image ")
             n = k[7:end]
             now[k] = haskey(s.images, n) ? image_hash(rd, s.images[n]) : "(not in [images].list)"
         elseif startswith(k, "psf choice ")
-            now[k] = choice
+            c = get(cal, k[12:end], nothing)
+            now[k] = c === nothing ? old[k] : toml_hash(psf_choice(p0, basename(c["psf"])))
+        elseif startswith(k, "wings choice ")
+            c = get(cal, k[14:end], nothing)
+            # a plan made before wings_epsf was recorded: current while extended_orientation is empty, else made again
+            now[k] = c === nothing ? old[k] : haskey(c, "wings_epsf") ? toml_hash(wings_choice(p0, c["wings_epsf"])) :
+                     isempty(p0.extended_orientation) ? toml_hash(wings_choice(p0, "")) : "(the plan records no wings_epsf)"
         elseif k == "register images"
             now[k] = fh(joinpath(rd, "register", "images.parquet"))
         else
@@ -72,8 +78,15 @@ function plan_input_changes(ctx, rec, plans)
     registered = s.reference && finished_record(joinpath(rd, "register")) !== nothing
     source = !s.reference ? "wcs" : registered ? "register" : "photometry image"
     what(x) = x == "wcs" ? "the file's WCS" : "$x's map"
-    for n in sort!([n for (n, c) in cal if get(c, "map_source", source) != source])
-        push!(changes, "image $n: the plan used $(what(cal[n]["map_source"])); now it would use $(what(source))")
+    # an excluded image without photometry image's map has its file's WCS (plan_resolve!'s rule): its footprint still sets
+    # the frame's scale, so its gaining a map later is a change.  The record lists every image, those no region plan holds too
+    pr = get(rec, "plan", Dict{String, Any}())
+    used = Dict{String, Any}(n => c["map_source"] for (n, c) in get(pr, "images", Dict{String, Any}()) if haskey(c, "map_source"))
+    isempty(used) && (used = Dict{String, Any}(n => get(c, "map_source", source) for (n, c) in cal))
+    excluded = Set{String}(get(get(get(rec, "options", Dict{String, Any}()), "plan", Dict{String, Any}()), "exclude", String[]))
+    chosen(n) = source == "photometry image" && n in excluded && haskey(s.images, n) && !isfile(joinpath(image_output(rd, s.images[n]), "astrometry.toml")) ? "wcs" : source
+    for n in sort!([n for (n, u) in used if u != chosen(n)])
+        push!(changes, "image $n: the plan used $(what(used[n])); now it would use $(what(chosen(n)))")
     end
     scales = registered && something(s.apply, true)
     scales == haskey(old, "register images") ||
@@ -142,15 +155,29 @@ joint_inputs(ctx, u) = Dict{String, Any}("tiles" => sort(ctx.settings.cache[:whe
 # Image `name` of cell `J` (`read_cell`'s), as the fit takes it: loaded with the run's loader options (equal to the
 # plan's, as the plan is current), its PSF file from the plan read and calibrated for total fluxes as photometry image
 # does, its map applied before the file's WCS, and its flux scale the loader's times the plan's.  Also its catalog facts.
-function joint_image(ctx, entry, cal)
+# `wings`: a Roman image carries its CRDS ePSF's extended PSF as `wings` (for the spike_ratio column), shared by the images
+# of one file and choice of it.
+function joint_image(ctx, entry, cal; wings::Bool = false)
     s = ctx.settings; rd = ctx.run_dir
     path = entry.path
     isfile(path) || cli_error("image $(entry.name): the file $(repr(path)) is not found")
     loader = s.loader == "auto" ? string(CrowdPhot.image_loader(path)) : s.loader
     refs = Dict{String, String}()
+    ext = nothing
     img = if loader == "roman"
         md = CrowdPhot.load_metadata(path; loader = :roman)
-        _, refs = roman_references(s.roman, md.meta, String[])
+        _, refs = roman_references(s.roman, md.meta, wings ? ["epsf"] : String[])
+        if wings                                         # which of the file's PSFs: the plan's choice (plan_resolve!)
+            c = cal["wings_choice"]
+            haskey(cal, "wings_epsf") && cal["wings_epsf"] != basename(refs["epsf"]) &&
+                cli_error("image $(entry.name): CRDS gives the ePSF $(basename(refs["epsf"])), and the plan recorded $(cal["wings_epsf"]); rerun plan")
+            o = Symbol(get(c, "extended_orientation", "auto"))
+            k = (refs["epsf"], c["ipc"], c["pixel_integration"], o)
+            ext = get!(get!(() -> Dict{Any, Any}(), s.cache, :wings), k) do
+                CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = c["ipc"] ? "psf" : "psf_noipc", pixel_integration = Symbol(c["pixel_integration"]),
+                                                   extended_orientation = o)
+            end
+        end
         load_roman_image(s.roman, path, refs)
     elseif loader == "wfc3ir"
         load_wfc3ir_image(s.wfc3ir, path)
@@ -164,14 +191,16 @@ function joint_image(ctx, entry, cal)
     psf_path = joinpath(rd, cal["psf"])
     format = cal["psf_format"]
     choice = format == "roman" ? (c = cal["psf_choice"]; (; spectral_type = c["spectral_type"], defocus = c["defocus"], ipc = c["ipc"],
-                                                          pixel_integration = c["pixel_integration"], extended = c["extended"], extent = c["extent"])) : nothing
+                                                          pixel_integration = c["pixel_integration"], extended = c["extended"], extent = c["extent"],
+                                                          extended_orientation = Dict(basename(psf_path) => Symbol(get(c, "extended_orientation", "auto"))))) : nothing
     psf = read_psf_file(psf_path, format, choice; border = loader == "roman" ? CrowdPhot.Roman.REFERENCE_BORDER : 0)
     offset = get(img, :detector_offset, (0, 0))
     psf = shift_nodes(psf, .-offset)                   # a PSF file's nodes are on the full frame, a subarray's pixels fewer by its offset
     calibrate = loader == "roman" ? s.roman.total_fluxes : loader == "wfc3ir" ? s.wfc3ir.total_fluxes : true
     calibrate && (psf = CrowdPhot.calibrate_psf(psf, img; loader = Symbol(loader)).psf)
     to_sky = haskey(cal, "map") ? corrected_to_sky(read_astrometry(joinpath(rd, cal["map"])).map, img.to_sky) : img.to_sky
-    ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, to_sky; band = img.band, flux_scale = img.flux_scale * cal["flux_scale"], img.epoch)
+    ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, to_sky; band = img.band, flux_scale = img.flux_scale * cal["flux_scale"], img.epoch,
+                                    wings = ext)
     zs = get(img, :zeropoint_source, nothing)
     haskey(refs, "abvegaoffset") && (zs = "the AB-Vega offset of $(basename(refs["abvegaoffset"]))")
     return ji, (; band = img.band, flux_unit = img.flux_unit, mag_system = img.mag_system, zeropoint = img.zeropoint, zeropoint_source = zs)
@@ -199,7 +228,7 @@ function joint_cell!(ctx, w)
         haskey(loaded, im.name) && continue
         entry = get(ctx.settings.images, im.name, nothing)
         entry === nothing && cli_error("image $(im.name) is in the plan and not in [images].list: run plan again")
-        ji, f = joint_image(ctx, entry, im.meta)
+        ji, f = joint_image(ctx, entry, im.meta; wings = :spike_ratio in J.columns)
         loaded[im.name] = (; cal = want[im.name], image = ji, facts = f)
     end
     images = Dict{String, CrowdPhot.Joint.JointImage}(n => x.image for (n, x) in loaded)
@@ -218,6 +247,33 @@ function joint_cell!(ctx, w)
     c[:cell] = (; J, images, facts)
     c[:cell_key] = key
     return c[:cell]
+end
+
+# [plan].max_memory's budget as a soft limit on Julia's heap, which the GC otherwise lets grow without bound (Julia 1.12's
+# default limit is 2 PiB): garbage from a fit's large host arrays could take the process past a job's memory before the
+# GC runs.  The budget of the kind the process runs on, where it is the host's memory: the CPU's, and a Metal GPU's,
+# which shares it.  A CUDA or AMD GPU's budget is its own memory, which says nothing of the host's: no limit.  A limit
+# the user set (--heap-size-hint, JULIA_HEAP_SIZE_HINT) is kept.  Returns the limit set, or nothing.
+function heap_limit!(kind::Symbol, budgets; user_set::Bool = Base.JLOptions().heap_size_hint != 0 || haskey(ENV, "JULIA_HEAP_SIZE_HINT"))
+    k = kind === :cpu ? "cpu" : kind === :metal ? "gpu" : nothing
+    b = k === nothing ? Inf : Float64(get(budgets, k, Inf))
+    (user_set || !isfinite(b)) && return nothing
+    lim = set_heap_limit!(round(UInt64, b))
+    lim === nothing || @info "  Julia's heap limited to $(Base.format_bytes(lim)) ([plan].max_memory's $k budget)"
+    return lim
+end
+
+# The limit --heap-size-hint sets, through the runtime's exported jl_gc_set_max_memory (gc-interface.h: "Sets a soft
+# limit to Julia's heap"), which both of Julia's collectors implement.  It is not a documented Julia API: if a later
+# Julia drops it, a warning, and the run goes on without a limit.  Returns the limit read back, or nothing.
+function set_heap_limit!(bytes::UInt64)
+    try
+        ccall(:jl_gc_set_max_memory, Cvoid, (UInt64,), bytes)
+        return ccall(:jl_gc_get_max_memory, UInt64, ())
+    catch err
+        @warn "could not limit Julia's heap to [plan].max_memory (the runtime's jl_gc_set_max_memory): $(sprint(showerror, err)); running without a limit"
+        return nothing
+    end
 end
 
 # Tile `k` of the cell `w` fitted and saved in its working folder `wdir` (`write_tile`), with what the cell's outputs and
@@ -241,7 +297,8 @@ function joint_fit_tile(ctx, w, k, wdir)
     q = findfirst(==(dev.kind === :cpu ? "cpu" : "gpu"), ctx.settings.cache[:kinds])
     meta = Dict{String, Any}("core" => [[first(r), last(r)] for r in t.core], "padded" => [[first(r), last(r)] for r in t.padded],
                              "cutouts" => [Dict{String, Any}("name" => c.name, "rows" => [first(c.rows), last(c.rows)], "cols" => [first(c.cols), last(c.cols)]) for c in t.cutouts],
-                             "device" => dev.name, "device_memory" => dev.total_memory, (q === nothing ? () : ("memory_estimate" => t.mem_ests[q],))...)
+                             "device" => dev.name, "device_memory" => dev.total_memory, (q === nothing ? () : ("memory_estimate" => t.mem_ests[q],))...,
+                             (lim -> lim === nothing ? () : ("heap_limit" => Int(lim),))(get(ctx.settings.cache, :heap_limit, nothing))...)
     if R === nothing
         @info "  empty: no image has a usable pixel in it"
         tmp = joinpath(dirname(wdir), "." * basename(wdir) * ".tmp-" * randstring(8))     # as write_tile names its own
@@ -333,6 +390,9 @@ function joint_run(ctx, u, dir)
         @info "photometry joint $(w.cell): uncovered, no image reaches it"
         return Dict{String, Any}("status" => "uncovered", "cell" => cell)
     end
+    # once per process, before any tile is read or fitted (run_unit has resolved the device); a reused tile's record keeps
+    # the limit it was fitted with
+    get!(() -> heap_limit!(device!(ctx).kind, s.budgets), s.cache, :heap_limit)
     plan = s.cache[:plans][w.region]
     cell["plan_hash"] = plan.hash
     @info "photometry joint $(w.cell) (cell $(w.number)): $(length(w.tiles)) tile$(length(w.tiles) == 1 ? "" : "s")"

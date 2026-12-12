@@ -40,7 +40,10 @@ function _qs_image(d, sc, e, fr)
     st = [Float64(psf_value(d.psf, c, T(i), T(j), T(y), T(x))) for i in (y - 20):(y + 20), j in (x - 20):(x + 20)]
     fw = PSF.effective_fwhm(st)
     σw = fw / (2sqrt(2log(2)))
-    return (; fwhm = fw, σw, hw = ceil(Int, 5σw), shw = CrowdPhot._sharp_half_width(fw), disk = CrowdPhot._exp_disk_kernel_bandlimited(fw, Float64; half = fr))
+    # the disk kernel cut at ⌈FWHM⌉ (or fit_rad): it widens the stamp, and its convolution costs ~fit_rad⁴ at
+    # half-width fit_rad; the cut left spread_model's locus unchanged on M13 (within ~4% per magnitude bin)
+    return (; fwhm = fw, σw, hw = ceil(Int, 5σw), shw = CrowdPhot._sharp_half_width(fw),
+            disk = CrowdPhot._exp_disk_kernel_bandlimited(fw, Float64; half = min(fr, ceil(Int, fw))))
 end
 
 # Source s's sums in image e into `out`; false if it has no stamp there.  `want`: the groups to accumulate; `P`, `Py`,
@@ -232,7 +235,7 @@ holds an `N x B` matrix per per-band statistic and a vector per pooled one (and 
 `:epoch` needs.
 """
 function _joint_statistics(h, sc, θ, request, o, origins; epochs = nothing)
-    reqs = [k for k in request if _OPTIONAL_STATS[k].group !== :bkgcov]
+    reqs = [k for k in request if _OPTIONAL_STATS[k].group ∉ (:bkgcov, :spike)]
     isempty(reqs) && return (; stats = Dict{Symbol, Any}(), forced = nothing, t = 0.0)
     t = @elapsed begin
     want = Tuple(unique(_OPTIONAL_STATS[k].group for k in reqs))
@@ -241,7 +244,7 @@ function _joint_statistics(h, sc, θ, request, o, origins; epochs = nothing)
     ks = [_qs_image(d, sc, e, fr) for e in 1:E]
     # each stamp's half-width: the fit box, spread_model's convolution, the core and SHARP about a peak within ±1, the
     # aperture window
-    Rus = [max(fr + (:spread in want ? fr : 0), :sharp in want ? ks[e].shw + 1 : 0, :core in want ? 2 : 0,
+    Rus = [max(fr + (:spread in want ? (size(ks[e].disk, 1) - 1) ÷ 2 : 0), :sharp in want ? ks[e].shw + 1 : 0, :core in want ? 2 : 0,
                :aperture in want ? ks[e].hw : 0) for e in 1:E]
     nmax = 2maximum(Rus) + 1
     forced_on = :flux_forced in reqs; steps_on = :position_steps in reqs

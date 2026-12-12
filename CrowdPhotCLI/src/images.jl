@@ -309,7 +309,8 @@ load_generic_image(g, path, r) =
 load_roman_image(r, path, refs) =
     CrowdPhot.load_image(path; loader = :roman, roman = (; dq_flags = Tuple(Symbol.(r.dq_flags)), r.bad_pixels, ramp_weights = Symbol(r.ramp_weights),
                                                          area = r.area == "crds" ? refs["area"] : :wcs, r.scale_err, mag_system = Symbol(r.mag_system),
-                                                         abvegaoffset = get(refs, "abvegaoffset", nothing), apcorr = get(refs, "apcorr", nothing)))
+                                                         abvegaoffset = get(refs, "abvegaoffset", nothing), apcorr = get(refs, "apcorr", nothing),
+                                                         var_poisson = false))      # no stage uses it
 
 "The WFC3/IR image at `path`, loaded with the options `w` (`wfc3ir_loader_settings`)."
 load_wfc3ir_image(w, path) =
@@ -338,11 +339,13 @@ end
 
 The PSF file `path` in `format` (`psf_file_format`'s).  `border` is the reference-pixel border of an STPSF grid's
 detector pixels (4 for Roman); a Roman CRDS ePSF takes the choices `p` (`spectral_type`, `defocus`, `ipc`,
-`pixel_integration`, and `extended` and `extent`, its extended PSF grafted on), as the CRDS start does.
+`pixel_integration`, `extended` and `extent`, its extended PSF grafted on, and `extended_orientation`, a table by file
+name), as the CRDS start does.
 """
 function read_psf_file(path::AbstractString, format::AbstractString, p; border::Integer)
     format == "stpsf" && return CrowdPhot.PSF.read_stpsf(path; border)
     format == "stdpsf" && return CrowdPhot.PSF.read_stdpsf(path)
     return CrowdPhot.Roman.crds_gridded_epsf(path; p.defocus, p.spectral_type, psf_subtype = p.ipc ? "psf" : "psf_noipc",
-                                             pixel_integration = Symbol(p.pixel_integration), p.extended, p.extent)
+                                             pixel_integration = Symbol(p.pixel_integration), p.extended, p.extent,
+                                             extended_orientation = get(p.extended_orientation, basename(path), :auto))
 end

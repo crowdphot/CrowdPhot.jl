@@ -262,23 +262,15 @@ with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
 | `defocus` | `0` | Roman, CRDS ePSF: its defocus (waves; `0` is in focus) |
 | `ipc` | `true` | Roman, CRDS ePSF: with interpixel capacitance (`psf`), or without (`psf_noipc`) |
 | `pixel_integration` | `"exact"` | Roman, an older CRDS file whose stamps are optical PSFs: the pixel response integrated `"exact"`ly, or as `"box"`, which reproduces romancal |
-| `extended` | `true` | Roman: the CRDS file's extended PSF grafted onto its nodes (the CRDS start, or a CRDS file as `file`) and onto the bootstrap's ePSF, so bright stars are subtracted out to their far wings and spikes (below) |
-| `extent` | `45` | with `extended`, how far the grafted PSF reaches (native px; the older CRDS files' nodes reached 45) |
+| `extended` | `true` | Roman: the starting PSF, and the bootstrap's ePSF, with the CRDS extended PSF grafted on, so bright stars' far wings and spikes are modeled ([Roman's extended PSF](@ref cli_roman_extended)) |
+| `extent` | `45` | with `extended`, how far the grafted PSF reaches (native px) |
+| `extended_orientation` | none | Roman: a table from a CRDS ePSF file's name to its extended PSF's orientation, `"stored"` or `"rotated"` (by 180 degrees), for a file whose orientation CrowdPhot cannot decide ([Roman's extended PSF](@ref cli_roman_extended)) |
 
 Set at most one of `file` and `model`. With neither, an image starts from its loader's default PSF, which its
 loader's page ([Loaders](@ref cli_loaders)) describes (for Roman, the keys marked Roman choose which
 CRDS ePSF); an image whose loader has none (a generic FITS image) is an error. A PSF from a file is used as the
-file gives it.
-
-**Roman's extended PSF** (`extended`). A CRDS ePSF file's nodes hold the PSF within about 12 px (the newer, empirical
-ones taper to zero beyond); its extended PSF, one model of the whole detector, reaches hundreds of pixels. With
-`extended` (the default) the reader grafts it onto every node out to `extent`, so that a bright star's far wings and
-spikes are in its model, not left in the data where they raise the background and are detected as sources
-([`crds_gridded_epsf`](@ref CrowdPhot.Roman.crds_gridded_epsf)). Sources are rendered that
-far only when bright enough for it (`model_rad = "auto"`), and the PSF's flux calibration, within 12 px, is
-unaffected. The bootstrap of a Roman image grafts the same extended PSF onto the ePSF it builds (`wings`, below),
-which needs the bootstrap's `oversampling` to be the CRDS file's, 4. `extended = false` keeps the nodes as the file
-stores them, as romancal uses them, and a bootstrap's ePSF ends at its `size`.
+file gives it, except where its loader adds to it, as Roman's grafts its extended PSF on
+([Roman's extended PSF](@ref cli_roman_extended)).
 
 **A table by band** need not name every band: an image whose band it lacks starts from its loader's default, and the
 stage says so for each such image. A key that names none of the run's bands is an error, so a misspelled band is not
@@ -638,8 +630,8 @@ on their own: `table_meta_yaml` (astropy: each column's unit, and the values as 
 
 ### [Further statistics: `columns`](@id cli_photometry_image_columns)
 
-`columns` adds statistics to the catalog's default columns by name; see [Joint Output](@ref joint_output) for
-descriptions of the available statistics.
+`columns` adds statistics to the catalog's default columns by name. The [table of statistics](@ref
+joint_statistics_table) lists every one, whether it is a default, and what it tells you.
 The defaults (`chisq_<band>`, `npix_<band>`, `crowding_<band>`, `spread_model`, and
 `sharpness`) are always returned. Statistics with error estimates also
 gives their error (e.g., `spread_model_err`). A per-band variant such as `spread_model_b` gives `spread_model_<band>` beside the pooled
@@ -656,6 +648,10 @@ mean) and `shift_chi2` (the bands' positions about the shared one) would always 
 out, and naming them is an error. So is naming `flux_forced` (each image's own flux, but here there is only one image) or
 `position_steps` (each image's own position step). `epoch` gives the image's epoch on every row, which the catalog's
 metadata already holds once: it is allowed, with a warning, and an image without an epoch is then an error.
+
+`spike_ratio` flags the chains of faint sources that bright stars' diffraction spikes leave beyond the PSF's extent
+([Diffraction spikes](@ref joint_spike_ratio)). It needs an extended model of the PSF, which the image's loader provides;
+each loader's page says whether it supports `spike_ratio`. Asking for it for an image whose loader does not is an error.
 
 ### [The PSF refinement's files](@id cli_photometry_image_refine)
 

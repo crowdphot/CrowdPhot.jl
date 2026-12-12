@@ -108,7 +108,6 @@ function crds_gridded_epsf(path::AbstractString;
         origin === nothing || (origin = (y = size(stamps[1], 1) + 1 - origin.y, x = size(stamps[1], 2) + 1 - origin.x))
     end
     psfs = [ImagePSF(stamp; oversampling = os, origin, normalize) for stamp in stamps]
-    extended && (psfs = _graft_crds_extended(psfs, o.wings, os, is_old_format, extent))
     # The node positions (meta.pixel_x, meta.pixel_y) are STPSF detector positions: 0-based pixels of the full
     # 4096 x 4096 detector, its reference-pixel border included. The file says so in its meta.description ("made
     # using stpsf"; "the detector positions where the PSFs are simulated are: x = [4.0, 2047.5, 4091.0, ...]", with
@@ -117,7 +116,8 @@ function crds_gridded_epsf(path::AbstractString;
     # (4088 x 4088; the L2 file keeps the border in `border_ref_pix_*`), so a node's 0-based L2 pixel is its position
     # less 4, and CrowdPhot's 1-based pixel is its position less 3: the nodes above fall on the first, central and
     # last L2 pixels, 1, 2044.5 and 4088.
-    return GriddedPSFModel(psfs, Vector{T}(pixel_y .+ (1 - REFERENCE_BORDER)), Vector{T}(pixel_x .+ (1 - REFERENCE_BORDER)))
+    model = GriddedPSFModel(psfs, Vector{T}(pixel_y .+ (1 - REFERENCE_BORDER)), Vector{T}(pixel_x .+ (1 - REFERENCE_BORDER)))
+    return extended ? graft_extended(model, o.wings, extent; whole_model = is_old_format) : model
 end
 
 # A file's node stamps for one (defocus, spectral type), (y, x) order, pixel-integrated: what `crds_gridded_epsf` builds
@@ -171,16 +171,23 @@ const EMPIRICAL_RADIUS = 12
 # than the STPSF extended model, so a wide blend scored best); to revisit with new references (issue #68)
 const EMPIRICAL_BLEND = (radius = 7.5, blend = 5.0, shape = :square)
 
-# `crds_gridded_epsf`'s nodes with the file's extended PSF (`wings`, oriented) grafted on (its `extended = true`).
-function _graft_crds_extended(psfs, wings, os, is_old_format, extent)
-    p = psfs[1]
-    reach = min(p.origin.y - 1, size(p.data, 1) - p.origin.y, p.origin.x - 1, size(p.data, 2) - p.origin.x) / os
-    # an old-format node is a whole STPSF model: kept to its edge, continued only beyond it
-    is_old_format && extent <= reach && return psfs
-    # an old node's whole square table, continued at its edge; the empirical nodes as calibrated (EMPIRICAL_BLEND)
-    kw = is_old_format ? (; radius = reach - 0.5, blend = 0.5, shape = :square, ee_radius = reach - 0.5) :
-                         (; EMPIRICAL_BLEND..., ee_radius = EMPIRICAL_RADIUS)
-    return [PSF.graft_psf(n, wings; extent, kw...) for n in psfs]
+"""
+    graft_extended(psf::GriddedPSFModel, wings, extent; whole_model::Bool) -> GriddedPSFModel
+
+`psf`'s nodes with `wings` (a CRDS file's extended PSF, [`crds_extended_epsf`](@ref)) grafted on to `extent` native px,
+as [`crds_gridded_epsf`](@ref) grafts a file's extended PSF onto its nodes. An empirical core (`whole_model = false`: a
+new-format CRDS file's nodes, an STDPSF's) is kept within 7.5 px with a linear blend to 12.5 px, the wings on each
+node's flux scale by their light within 12 px. A whole optical model (`whole_model = true`: an older CRDS file's nodes,
+an STPSF grid) is kept as it is to half a pixel inside its table's edge, the wings scaled to the same light within that
+square and blended in over the last half pixel, then alone out to `extent`; a model that reaches `extent` is returned as it is.
+"""
+function graft_extended(psf::GriddedPSFModel, wings, extent; whole_model::Bool)
+    p = psf.psfs[1]
+    reach = min(p.origin.y - 1, size(p.data, 1) - p.origin.y, p.origin.x - 1, size(p.data, 2) - p.origin.x) / p.oversampling[1]
+    whole_model && extent <= reach && return psf
+    # a whole model's square table, continued at its edge; the empirical nodes as calibrated (EMPIRICAL_BLEND)
+    kw = whole_model ? (; radius = reach - 0.5, blend = 0.5, shape = :square, ee_radius = reach - 0.5) : (; EMPIRICAL_BLEND..., ee_radius = EMPIRICAL_RADIUS)
+    return PSF.graft_psf(psf, wings; extent, kw...)
 end
 
 # A file's extended PSF as stored, (y, x) order, pixel-integrated as its nodes are

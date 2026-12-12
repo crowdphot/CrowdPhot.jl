@@ -36,7 +36,7 @@ const DEFAULT_DQ_FLAGS = (:DO_NOT_USE, :NO_LIN_CORR, :HOT)
 
 """
     load_image(fname; dq_flags = DEFAULT_DQ_FLAGS, bad_pixels = false, ramp_weights = :optimal, uniform_jumps = :clip,
-            area = :wcs, scale_err = true, mag_system = :ab, abvegaoffset = nothing, apcorr = nothing) -> NamedTuple
+            area = :wcs, scale_err = true, mag_system = :ab, abvegaoffset = nothing, apcorr = nothing, var_poisson = true) -> NamedTuple
 
 Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photometry.
 
@@ -78,6 +78,8 @@ Read a Roman WFI Level 2 (calibrated rate) ASDF file and calibrate it for photom
   - `:st` is an error: Roman publishes no ST conversion, and CrowdPhot converts only with the observatory's own.
 - `apcorr`: the path of the CRDS `apcorr` reference file, the encircled energies [`calibrate_psf`](@ref) calibrates a
   PSF with for total fluxes; returned as it is.
+- `var_poisson`: read the Poisson variance array.  With `false` it is not read, and the result's `var_poisson` is
+  `nothing`, which saves reading and scaling a full array when it is not needed.
 
 # Returns
 Every field of [`load_metadata`](@ref), read by the same code (among them `ny`, `nx` and `wcs`, beside those below),
@@ -88,7 +90,7 @@ and the pixels:
   `bkg_mask` convention of [`CrowdPhot.fit_all_stars_multipass`](@ref).
 - `err::Matrix{Float32}`: the total error array (times the area map with `scale_err`, unless `area = nothing`).
 - `var_poisson::Matrix{Float32}`: the Poisson variance array (times the area map squared with `scale_err`, unless
-  `area = nothing`).
+  `area = nothing`), or `nothing` with `var_poisson = false`.
 - `weight::Matrix{Float32}`: each pixel's inverse variance, `1 / err^2`, and 0 where the pixel is unusable: where
   `dq` is set, or the data or the error is not finite, or the error is not positive.  The weight the fitters take
   (`inv_var` of the single-image fitters, the `weight` of a `JointImage`).
@@ -127,7 +129,8 @@ lacks them (a synthetic file, say).
 """
 function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixels::Bool = false, ramp_weights::Symbol = :optimal,
                  uniform_jumps::Symbol = :clip, area::Union{Nothing, AbstractString, AbstractMatrix{<:Real}, Symbol} = :wcs, scale_err::Bool = true,
-                 mag_system::Symbol = :ab, abvegaoffset::Union{Nothing, AbstractString} = nothing, apcorr::Union{Nothing, AbstractString} = nothing)
+                 mag_system::Symbol = :ab, abvegaoffset::Union{Nothing, AbstractString} = nothing, apcorr::Union{Nothing, AbstractString} = nothing,
+                 var_poisson::Bool = true)
     ramp_weights in (:optimal, :uniform) || throw(ArgumentError("ramp_weights must be :optimal or :uniform, got :$ramp_weights"))
     mag_system === :st && throw(ArgumentError("Roman publishes no conversion to ST magnitudes (they need each filter's pivot wavelength), so mag_system = :st is not supported; :ab or :vega"))
     mag_system in (:ab, :vega) || throw(ArgumentError("mag_system must be :ab or :vega, got :$mag_system"))
@@ -140,13 +143,13 @@ function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixe
     md.band === nothing && throw(ArgumentError("$fname has no band (meta.instrument.optical_element), which every fit needs"))
     md.to_sky === nothing && throw(ArgumentError("$fname has no GWCS (meta.wcs), which every fit needs"))
     meta, wcs = md.meta, md.wcs
-    image_data = Matrix{Float32}(permutedims(afr["data"][]))
-    dq_raw = Matrix{UInt32}(permutedims(afr["dq"][]))
-    err = Matrix{Float32}(permutedims(afr["err"][]))
+    image_data = _plane(afr, "data", Float32)
+    dq_raw = _plane(afr, "dq", UInt32)
+    err = _plane(afr, "err", Float32)
     n_uniform = nothing
     if ramp_weights === :uniform
         haskey(afr, "dumo") || throw(ArgumentError("$fname has no \"dumo\" array, so ramp_weights = :uniform is unavailable"))
-        dumo = Matrix{Float32}(permutedims(afr["dumo"][]))
+        dumo = _plane(afr, "dumo", Float32)
         # romancal's flux step converts data, err and the variances to MJy/sr but not dumo, which stays in DN/s
         if _flux_step_complete(meta)
             p = get(meta, "photometry", nothing)
@@ -159,7 +162,7 @@ function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixe
         n_uniform = (; u.n_jump, u.n_replaced, u.n_saturated)
     end
     dq = BitMatrix(parse_dq_mask(dq_raw; flags = dq_flags))
-    var_poisson = Matrix{Float32}(permutedims(afr["var_poisson"][]))
+    vp = var_poisson ? _plane(afr, "var_poisson", Float32) : nothing
     n_bad = nothing
     if bad_pixels
         bad = bad_pixel_mask(image_data, err, dq_raw; flags = dq_flags)
@@ -173,7 +176,7 @@ function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixe
         image_data .*= pam
         if scale_err
             err .*= pam
-            var_poisson .*= pam .^ 2
+            vp === nothing || (vp .*= pam .^ 2)
         end
         _calibrated(meta) && (jy_per_unit = jansky_per_flux_unit(meta))
     end
@@ -190,9 +193,13 @@ function load_image(fname::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, bad_pixe
     flux_unit, msys, zeropoint, flux_scale = jy_per_unit === nothing ? (_flux_step_complete(meta) ? "MJy/sr" : "DN/s", "instrumental", 0.0, 1.0) :
                                              mag_system === :vega ? ("nJy", "Vega", 31.4 - abvega_offset(abvegaoffset, md.band), 1 / (jy_per_unit * 1e9)) :
                                              ("nJy", "AB", 31.4, 1 / (jy_per_unit * 1e9))
-    return merge(md, (; data = image_data, dq, err, var_poisson, weight, flux_unit, mag_system = msys, zeropoint, flux_scale, jy_per_unit, n_bad,
+    return merge(md, (; data = image_data, dq, err, var_poisson = vp, weight, flux_unit, mag_system = msys, zeropoint, flux_scale, jy_per_unit, n_bad,
                       n_uniform, apcorr))   # the metadata, and the pixels
 end
+
+# Array `k` of the file's tree in (y, x) order as a Matrix{T}, written once: permutedims! transposes the block's view
+# into it and converts the element type on the way (a Float16 err, say), with no intermediate copy.
+_plane(afr, k, ::Type{T}) where {T} = (A = afr[k][]; permutedims!(Matrix{T}(undef, reverse(size(A))), A, (2, 1)))
 
 # The loader's name before the common loader API (`load_image` in every loader module).
 function load_l2(fname::AbstractString; kwargs...)
@@ -207,7 +214,8 @@ function _wcs_area(wcs, meta, (ny, nx), fname)
     nominal = p isa AbstractDict ? get(p, "pixel_area", nothing) : nothing
     nominal isa Real && isfinite(nominal) && nominal > 0 || throw(ArgumentError("$fname has no meta.photometry.pixel_area to normalize the GWCS's pixel areas by, so area = :wcs (the default) is unavailable; pass area = nothing to read the file's arrays without a calibration"))
     A = GWCS.pixel_area(wcs, 1:nx, 1:ny; origin = 1, with_bounding_box = false)       # indexed [x, y]
-    return Matrix{Float32}(permutedims(A) ./ nominal)
+    # into the Float32 (y, x) map directly: no transposed and divided copies of the Float64 map
+    return Matrix{Float32}(undef, ny, nx) .= transpose(A) ./ nominal
 end
 
 # A CRDS area map, relative to its own nominal pixel area, rescaled to be relative to the L2 file's, which the
@@ -284,8 +292,14 @@ pixels that are not saturated.
 function uniform_delta(data, dumo, dq_raw, err; jumps::Symbol = :clip, nsigma::Real = 5, frac::Real = 0.2)
     jumps in (:clip, :keep, :data) || throw(ArgumentError("uniform_jumps must be :clip, :keep or :data, got :$jumps"))
     size(dumo) == size(data) == size(dq_raw) == size(err) || throw(DimensionMismatch("data, dumo, dq_raw and err must have the same size"))
-    delta = Float32[isfinite(x) ? x : 0.0f0 for x in dumo]
-    sky = median(Iterators.filter(isfinite, data))
+    # the data's median (the sky) first, with delta's memory as the scratch median! sorts in place: median of an iterator
+    # collects it into a growing vector (~0.3 GB for a 4088 x 4088 plane), here no allocation beyond delta itself
+    # (data of another type: a scratch of its own, so the median is of the values as they are)
+    delta = Array{Float32}(undef, size(dumo)); n = 0
+    scratch = eltype(data) === Float32 ? vec(delta) : Vector{eltype(data)}(undef, length(data))
+    for x in data; isfinite(x) && (n += 1; scratch[n] = x); end
+    sky = median!(view(scratch, 1:n))
+    for i in eachindex(delta, dumo); x = dumo[i]; delta[i] = isfinite(x) ? x : 0.0f0; end
     n_jump = n_replaced = n_saturated = 0
     for i in eachindex(delta)
         # a saturated pixel: dumo includes its saturated resultants, which only the optimal fit leaves out
@@ -343,7 +357,9 @@ The metadata of a Roman WFI Level 2 file, without reading its pixels:
 - `observer`: Roman's barycentric position in AU, on EME2000's axes (ICRS's within 0.03 arcsec), from
   `meta.ephemeris`, carried by its velocity from the ephemeris's time to `epoch` when both are given (the ephemeris's
   time is within seconds of the exposure, in which Roman moves under 1e-6 AU); `nothing` when the file has no ephemeris,
-  its position is not finite, or its frame is not EME2000 (with a warning naming the frame).
+  its position is not finite, its frame is not barycentric on ICRS's axes (`"EME2000"`, `"ICRS"`, `"J2000"`, or one of
+  them with the origin `"BCRS"`, as flight files write `"ICRS/BCRS"`), or its position is not within 0.9-1.1 AU of the
+  barycenter (each with a warning).
 
 [`load_image`](@ref) returns the same values, read by the same code.
 """
@@ -375,13 +391,21 @@ function _observer(meta, epoch, fname)
     pos = [get(e, "spatial_" * c, nothing) for c in ("x", "y", "z")]
     all(known, pos) || return nothing
     frame = String(string(get(e, "ephemeris_reference_frame", "EME2000")))
-    # a frame not known (simulated files write "?") gives no position, as a file without an ephemeris: only the
-    # astrometric fit needs it, and it falls back with its own warning
-    if !(uppercase(frame) in ("EME2000", "ICRS", "J2000"))
-        @warn "$fname: meta.ephemeris is in the frame $(repr(frame)), not EME2000: the file gives no observer position"
+    # the frame's axes and its origin, when it states one (flight files: "ICRS/BCRS"); a frame not known (simulated files
+    # write "?"), or another origin, gives no position, as a file without an ephemeris: only the astrometric fit needs
+    # it, and it falls back with its own warning
+    parts = split(uppercase(frame), '/')
+    if !(length(parts) <= 2 && parts[1] in ("EME2000", "ICRS", "J2000") && get(parts, 2, "BCRS") == "BCRS")
+        @warn "$fname: meta.ephemeris is in the frame $(repr(frame)), not barycentric on ICRS's axes (EME2000, ICRS or ICRS/BCRS): the file gives no observer position"
         return nothing
     end
     p = SVector{3, Float64}(pos...)
+    # Roman is about 0.01 AU from Earth: a position far from 1 AU is mislabeled (geocentric, say, or in other units)
+    r = sqrt(sum(abs2, p)) / AU_KM
+    if !(0.9 <= r <= 1.1)
+        @warn "$fname: meta.ephemeris places Roman $(round(r; sigdigits = 3)) AU from the barycenter, not near Earth's orbit: the file gives no observer position"
+        return nothing
+    end
     vel = [get(e, "velocity_" * c, nothing) for c in ("x", "y", "z")]
     t = get(e, "time", nothing)
     if isfinite(epoch) && known(t) && all(known, vel)

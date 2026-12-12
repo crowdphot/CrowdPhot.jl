@@ -1,6 +1,6 @@
 using CrowdPhot
 using CrowdPhot.Joint
-using CrowdPhot.PSF: CircularGaussianPRF
+using CrowdPhot.PSF: CircularGaussianPRF, ImagePSF
 using StableRNGs: StableRNG
 using Statistics: mean, std, median, quantile
 using Test
@@ -209,4 +209,91 @@ end
     @test median(du[m]) < 0.002 && quantile(du[m], 0.9) < 0.005 && median(d0[m]) > 0.05    # against 0.07 px at epoch 0
     @test_throws "the :epoch statistic needs every image's epoch" J._joint_statistics(host(S, zeros(length(S.model))), S.sc, S.θ, (:epoch,), JointLoopOptions(),
                                                                                        [Float64.(im.origin) for im in S.imgs0])
+end
+
+# A bright star whose extended PSF has a smooth halo and a spike along the image's rows; the fit's PSF is its central
+# 21 x 21 px, so beyond 10 px the spike is left out and is fitted as a chain of faint sources.  Two real stars: one on
+# the spike, much brighter than the spike there, and one off it.  `wings = false`: the image carries no wings.
+function spike_scene(; seed = 1, wings = true)
+    R = 70; n = 2R + 1
+    W = [exp(-hypot(i - R - 1, j - R - 1)^2 / (2 * 1.2^2)) / (2π * 1.2^2) + 1e-4 * (5 / max(hypot(i - R - 1, j - R - 1), 3))^2 +
+         (abs(j - R - 1) > 3 ? 3e-4 * 10 / abs(j - R - 1) * exp(-(i - R - 1)^2 / 2) / sqrt(2π) : 0.0) for i in 1:n, j in 1:n]
+    ext = ImagePSF(W); core = ImagePSF(W[(R - 9):(R + 11), (R - 9):(R + 11)])
+    frame = TanGrid(80.0, -69.0, 0.11, 220, 220)
+    N = 200; D = randn(StableRNG(seed), N, N)
+    function place!(A, y, x, f)
+        h = size(A, 1) ÷ 2
+        for j in axes(A, 2), i in axes(A, 1)
+            yy = y + i - h - 1; xx = x + j - h - 1
+            (1 <= yy <= N && 1 <= xx <= N) && (D[yy, xx] += f * A[i, j])
+        end
+    end
+    place!(W, 100, 100, 2e5); place!(core.data, 100, 60, 2000.0); place!(core.data, 140, 100, 300.0)
+    im = JointImage(D, ones(N, N), core, (y, x) -> grid_to_world(frame, y, x); band = :A, wings = wings ? ext : nothing)
+    return (; im, frame, ext, core)
+end
+nearest_row(c, u, v) = argmin(hypot.(c.u .- u, c.v .- v))
+# the sources along the spike, away from the star's table and from the real star on it
+spike_chain(c) = findall(i -> abs(c.u[i] - 100) < 1.5 && 15 < abs(c.v[i] - 100) < 69 && hypot(c.u[i] - 100, c.v[i] - 60) > 2, eachindex(c.u))
+
+@testset "spike_ratio: the wings' structure beyond the PSF's table against a source's own significance" begin
+    S = spike_scene()
+    c = fit_joint_multipass([S.im], S.frame; columns = (:spike_ratio,)).catalog
+    @test eltype(c.spike_ratio) == Float32
+    ch = spike_chain(c)
+    # the chain's sources are about as significant as the spike under them; real stars score low, the bright star 0
+    @test length(ch) >= 10 && 0.8 < median(c.spike_ratio[ch]) < 2 && minimum(c.spike_ratio[ch]) > 0.5
+    @test c.spike_ratio[nearest_row(c, 100, 60)] < 0.1
+    @test c.spike_ratio[nearest_row(c, 140, 100)] < 0.01 && c.spike_ratio[nearest_row(c, 100, 100)] < 0.01
+    # off by default; asked for, it needs wings somewhere, and on all of a band's images or none
+    @test !hasproperty(fit_joint_multipass([S.im], S.frame).catalog, :spike_ratio)
+    bare = spike_scene(; wings = false).im
+    @test_throws "columns :spike_ratio needs `wings` (an extended PSF, JointImage's `wings`) on the images of at least one band" fit_joint_multipass([bare], S.frame; columns = (:spike_ratio,))
+    @test_throws "band A has 1 of 2" fit_joint_multipass([S.im, bare], S.frame; columns = (:spike_ratio,))
+    @test_throws "`wings` must be an ImagePSF" JointImage(S.im.data, S.im.weight, S.core, S.im.to_sky; band = :A, wings = S.ext.data)
+    @test_throws "`wings` needs a tabulated `psf`" JointImage(S.im.data, S.im.weight, CircularGaussianPRF(y = 0, x = 0, fwhm = 2.8, flux = 1, bkg = 0),
+                                                              S.im.to_sky; band = :A, wings = S.ext)
+    @test J.cutout(S.im, 1:50, 1:50).wings === S.ext
+    # a bright star beyond an image's edge (60 px, past the fit's 40 px maps) still lights it: two windows of the field,
+    # the star in one, its spike's far part only in the other
+    c2 = fit_joint_multipass([J.cutout(S.im, 1:200, 81:200), J.cutout(S.im, 1:200, 1:40)], S.frame; columns = (:spike_ratio,)).catalog
+    fc = findall(i -> abs(c2.u[i] - 100) < 1.5 && 15 < c2.v[i] < 38 && hypot(c2.u[i] - 100, c2.v[i] - 60) > 2, eachindex(c2.u))
+    @test !isempty(fc) && all(>(0.5), c2.spike_ratio[fc])
+    # a table's offsets in native px, its axes' oversampling (x, y) apart
+    @test J._native(ImagePSF(ones(21, 41); oversampling = (2, 1)), 21, 41) == (10.0, 10.0)
+    # the sparse render's lists: per phase, the samples above the floor at their native offsets, largest first
+    A1 = zeros(5, 5); A1[3, 3] = 1.0; A1[4, 4] = 2.0
+    dys, dxs, vs = J._phase_lists(A1, ImagePSF(ones(5, 5)), 0.5)
+    @test vs == [[2.0, 1.0]] && dys == [Int32[1, 0]] && dxs == [Int32[1, 0]]
+    dys, dxs, vs = J._phase_lists(ones(5, 5), ImagePSF(ones(5, 5); oversampling = 2), 0.5)
+    # along each axis phase 0 reads samples 1, 3, 5 and phases ±1 (half a pixel either way) both read 2, 4
+    @test length(vs) == 9 && sum(length, vs) == (3 + 2 + 2)^2
+    @test all(p -> all(abs.(dys[p]) .<= 1) && all(abs.(dxs[p]) .<= 1), 1:9)
+    # a source's phase and anchor pick, for each pixel near it, the table's sample nearest that pixel: integer and
+    # fractional origins (an even-sized table's), odd and even oversampling
+    for os in (1, 2, 3, 4), oy in (31.0, 30.5, 30.8)
+        φ = oy - round(oy); h = os ÷ 2
+        @test all(range(10.0, 11.0; length = 97) .+ 1e-3) do y
+            p, py, _ = J._spike_phase(y, 5.0, Int32(os), Int32(1), φ, 0.0)
+            q = Int(p) - 1 - h
+            all(dy -> round(Int, oy) - q + os * dy == round(Int, oy + os * (py + dy - y)), -3:3)
+        end
+    end
+    # the structure is left out wherever the PSF's table reaches, a rectangle too: a feature 15 px along the rows of a
+    # 21 x 41 table is the fit's, not unmodeled
+    Wf = zeros(61, 61); Wf[31, 46] = 1.0; wf = ImagePSF(Wf)
+    @test J._psf_box(ImagePSF(ones(21, 41))) == (-10, 10, -20, 20)
+    @test J._spike_table(wf, J._psf_box(ImagePSF(ones(21, 41))))[31, 46] == 0 && J._spike_table(wf, J._psf_box(ImagePSF(ones(21, 21))))[31, 46] > 0
+    # a band without wings (another instrument's) is left out of the ratio, which the band with them still gives
+    imB = JointImage(bare.data, bare.weight, S.core, bare.to_sky; band = :B)
+    cm = fit_joint_multipass([S.im, imB], S.frame; columns = (:spike_ratio,)).catalog
+    @test 0.8 < median(cm.spike_ratio[spike_chain(cm)]) < 2 && cm.spike_ratio[nearest_row(cm, 140, 100)] < 0.01
+    # tiled, with band A on rows 1-120 only: tiles of band B alone fit without the statistic, their rows NaN, as are the
+    # sources beyond band A's rows (the star off the spike)
+    T = @test_logs (:warn, r"overlap = 30 frame px") match_mode = :any fit_joint_tiled([J.cutout(S.im, 1:120, 1:200), imB], S.frame; tile_size = 100,
+                                                                                       overlap = 30, columns = (:spike_ratio,))
+    @test all(t -> t.status === :ok, T.tiles) && any(t -> !isempty(t.images) && all(==(2), t.images), T.tiles)
+    ct = T.catalog
+    @test isnan(ct.spike_ratio[nearest_row(ct, 140, 100)]) && all(isnan, ct.spike_ratio[ct.u .> 125])
+    @test 0.8 < median(ct.spike_ratio[spike_chain(ct)]) < 2
 end

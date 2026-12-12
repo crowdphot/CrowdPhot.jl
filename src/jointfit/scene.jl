@@ -1,5 +1,5 @@
 """
-    JointImage(data, weight, psf, to_sky; band, flux_scale = 1, origin = (0, 0), epoch = NaN)
+    JointImage(data, weight, psf, to_sky; band, flux_scale = 1, origin = (0, 0), epoch = NaN, wings = nothing)
 
 One exposure (or a window of one, a cutout) of a joint fit, on the host.
 
@@ -21,8 +21,12 @@ One exposure (or a window of one, a cutout) of a joint fit, on the host.
   (the result's `maps`).  `(0, 0)` for a whole image; [`cutout`](@ref) makes windows.
 - `epoch`: the exposure's time, in any time scale the caller chooses (for example MJD), or `NaN` if unknown.  Only
   the catalog's optional `:epoch` statistic uses it.
+- `wings`: an extended model of the same PSF reaching beyond `psf`'s table (an `ImagePSF` in this image's pixel
+  frame, such as the one [`graft_psf`](@ref CrowdPhot.PSF.graft_psf) grafts on), or `nothing`.  The fit never renders
+  it: only the catalog's optional `:spike_ratio` statistic uses it, and `psf` must then be an `ImagePSF` or a
+  `GriddedPSFModel` of them.
 """
-struct JointImage{M <: AbstractMatrix, W <: AbstractMatrix, P, F}
+struct JointImage{M <: AbstractMatrix, W <: AbstractMatrix, P, F, G}
     data::M
     weight::W
     psf::P
@@ -31,15 +35,20 @@ struct JointImage{M <: AbstractMatrix, W <: AbstractMatrix, P, F}
     flux_scale::Float64
     origin::NTuple{2, Int}
     epoch::Float64
+    wings::G
 end
 
-function JointImage(data::AbstractMatrix, weight::AbstractMatrix, psf, to_sky; band, flux_scale::Real = 1, origin = (0, 0), epoch::Real = NaN)
+function JointImage(data::AbstractMatrix, weight::AbstractMatrix, psf, to_sky; band, flux_scale::Real = 1, origin = (0, 0), epoch::Real = NaN,
+        wings = nothing)
     Base.require_one_based_indexing(data, weight)
     size(data) == size(weight) || throw(DimensionMismatch("`data` and `weight` sizes differ: $(size(data)) vs $(size(weight))"))
     flux_scale > 0 || throw(ArgumentError("`flux_scale` must be positive"))
     (isnan(epoch) || isfinite(epoch)) || throw(ArgumentError("`epoch` must be finite, or NaN when unknown, got $epoch"))
     (length(origin) == 2 && all(o -> o isa Integer, origin)) || throw(ArgumentError("`origin` must be two integers (rows, columns), got $(repr(origin))"))
-    return JointImage(data, weight, psf, to_sky, Symbol(band), Float64(flux_scale), NTuple{2, Int}(Tuple(origin)), Float64(epoch))
+    wings === nothing || wings isa ImagePSF || throw(ArgumentError("`wings` must be an ImagePSF (one table) or nothing, got $(typeof(wings))"))
+    wings === nothing || psf isa ImagePSF || psf isa GriddedPSFModel{<:Any, <:ImagePSF} ||
+        throw(ArgumentError("`wings` needs a tabulated `psf` (an ImagePSF or a GriddedPSFModel of them), got $(typeof(psf))"))
+    return JointImage(data, weight, psf, to_sky, Symbol(band), Float64(flux_scale), NTuple{2, Int}(Tuple(origin)), Float64(epoch), wings)
 end
 
 """
@@ -47,13 +56,13 @@ end
 
 The window `rows × cols` of `im` (ranges of `im`'s own pixels, so cutouts of cutouts compose): `data` and
 `weight` are each read once as `[rows, cols]` (a parent may be a reader of part of a file), the `origin` is
-`im`'s plus the window's, and `psf`, `to_sky`, `band`, `flux_scale` and `epoch` are `im`'s.
+`im`'s plus the window's, and `psf`, `to_sky`, `band`, `flux_scale`, `epoch` and `wings` are `im`'s.
 """
 function cutout(im::JointImage, rows::AbstractUnitRange{<:Integer}, cols::AbstractUnitRange{<:Integer})
     rows, cols = UnitRange{Int}(rows), UnitRange{Int}(cols)     # an offset-indexed range would slice to offset axes
     (!isempty(rows) && !isempty(cols) && issubset(rows, axes(im.data, 1)) && issubset(cols, axes(im.data, 2))) ||
         throw(ArgumentError("cutout rows $rows, cols $cols must be non-empty and within the image's axes $(axes(im.data))"))
-    return JointImage(im.data[rows, cols], im.weight[rows, cols], im.psf, im.to_sky; im.band, im.flux_scale, im.epoch,
+    return JointImage(im.data[rows, cols], im.weight[rows, cols], im.psf, im.to_sky; im.band, im.flux_scale, im.epoch, im.wings,
                       origin = im.origin .+ (first(rows) - 1, first(cols) - 1))
 end
 

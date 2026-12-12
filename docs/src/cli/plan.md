@@ -33,7 +33,9 @@ split, and the files' formats in full.
   elsewhere.
 - **Each image's astrometric map**, when the run has an astrometric reference. `plan` uses the map `register` fitted
   or, if `register` hasn't run, the one `photometry image` wrote (`astrometry.toml`). An image with neither stops the
-  stage with an error that names it. Without an astrometric reference, each image's own WCS is used.
+  stage with an error that names it, unless `[plan].exclude` lists it: an excluded image is fitted in no tile, and
+  `plan` uses only its footprint, for the frame's pixel scale and the plan's list of excluded images, taken from its
+  file's WCS. Without an astrometric reference, each image's own WCS is used.
 - **`register`'s flux scales**, when the configuration sets `apply_flux_scales = true`. By default they are used when
   `register` has run, and otherwise every scale is 1, with a message.
 
@@ -177,6 +179,14 @@ list, any node can fit any cell. So each tile must fit every kind of backend in 
 budget, since a GPU's estimate is its device memory and the CPU's is the host's. `max_memory` gives one budget for
 every kind, or one per kind, `{gpu = "22GB", cpu = "56GB"}`, each for the smallest device of that kind the cells may
 be fitted on.
+
+The CPU's estimate covers the whole process, so its budget can be the memory a job is given. Besides the tile's fit,
+it counts the tile's products and the `spike_ratio` column's tables, the cell's images, which `photometry joint` loads
+whole and keeps for all of the cell's tiles (8 bytes per pixel, about 0.13 GB for each Roman detector image, plus its
+PSF), and 4 GB for Julia itself and the rest. A cell
+whose images alone exceed the budget cannot be fitted on the CPU within it, however it is tiled, and `plan` says so.
+A GPU's estimate counts only its own memory. The host memory of a GPU node is not budgeted, and on a machine whose
+GPU shares the host's memory (Apple silicon) the process needs room beyond the GPU's budget.
 
 `max_memory` is set by hand: the plan is often made on a login node, not the nodes that fit, and on a personal computer
 other programs share the memory. Without it every cell is one tile, and a deep cell can need more than a GPU holds
