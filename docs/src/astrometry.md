@@ -231,6 +231,15 @@ each solve, fitting the error model and clipping are alternated until a clipping
 what is left. A detection is clipped against its star's other detections and the reference, and a reference star
 against its star's detections. What is clipped stays out.
 
+**Dense and sparse.** Each star's position is eliminated from the fit, which leaves a system of equations in the
+images' coefficients alone, with a block for every pair of images that share a star. In a deep stack nearly every pair
+does, and the system is solved as one dense matrix. In a mosaic most pairs don't, and with `solver = :sparse` (chosen by
+`:auto` for a group of 64 images or more whose median star is in under a tenth of them) only those blocks are stored.
+The constraints that tie images to the group (each image without a term of the common part takes the mean of those
+with it, and above the common order each term's coefficients sum to zero) then become a few extra equations around
+the images' own coefficients, which CHOLMOD factors. The solution and its covariance are the same to rounding. The
+covariance is computed only for the image pairs that share stars, which is all the outputs read.
+
 ### [The common part](@id register_common)
 
 Every exposure from one detector shares its distortion model (for

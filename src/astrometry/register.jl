@@ -22,7 +22,7 @@ const SINGULAR_TOL = 1e-10
 """
     RegisterOptions(; common_max_order = nothing, crossmatch_rad = 0.1, max_solves = 8, exclude = String[],
                     band_check = true, epoch_check = true, epoch_gap = 30.0, proper_motions = true,
-                    max_stars_per_image = nothing)
+                    max_stars_per_image = nothing, solver = :auto)
 
 `register`'s own options, the keys of the configuration's `[register]` table (docs/src/cli/register.md): the highest
 order tried for the part common to all images (`nothing`: the fit's `max_order`), the radius (arcsec) within which
@@ -30,7 +30,9 @@ detections in different images are the same star, the most solves of each fit, t
 solve (each fitted afterwards against the others), the band and epoch checks, the gap (days) between consecutive
 exposures that starts a new epoch, whether stars' motions are fitted when the images span two or more epochs (the
 run-wide `fit_proper_motions`), and the most detections each image brings to the solve (`nothing`: all of them;
-[`capped_stars`](@ref CrowdPhot.Astrometry.capped_stars) chooses the stars).
+[`capped_stars`](@ref CrowdPhot.Astrometry.capped_stars) chooses the stars), and how each group's equations are solved:
+`:dense`, `:sparse` (only the image pairs that share stars, for a mosaic), or `:auto`, sparse for a group of 64 images
+or more whose median star is in under a tenth of them.
 """
 Base.@kwdef struct RegisterOptions
     common_max_order::Union{Nothing, Int} = nothing
@@ -42,6 +44,7 @@ Base.@kwdef struct RegisterOptions
     epoch_gap::Float64 = 30.0
     proper_motions::Bool = true
     max_stars_per_image::Union{Nothing, Int} = nothing
+    solver::Symbol = :auto
 end
 
 function Joint.check_options(r::RegisterOptions)
@@ -50,6 +53,7 @@ function Joint.check_options(r::RegisterOptions)
     r.crossmatch_rad > 0 || throw(ArgumentError("crossmatch_rad must be positive, not $(r.crossmatch_rad)"))
     r.max_solves >= 1 || throw(ArgumentError("max_solves must be at least 1, not $(r.max_solves)"))
     r.epoch_gap > 0 || throw(ArgumentError("epoch_gap must be positive (days), not $(r.epoch_gap)"))
+    r.solver in (:auto, :dense, :sparse) || throw(ArgumentError("solver must be \"auto\", \"dense\" or \"sparse\", not $(repr(r.solver))"))
     r.max_stars_per_image === nothing || r.max_stars_per_image >= 1 ||
         throw(ArgumentError("max_stars_per_image must be at least 1, not $(r.max_stars_per_image)"))
     return nothing
@@ -242,10 +246,11 @@ y_s = L_sᵀ (Σ HᵢᵀWᵢvᵢ + W_g g + Λ_s m_s), L_s L_sᵀ = S_s⁻¹.  On
 images, are summed in fixed chunks, each one BLAS update on its images' rows (in the caller's BLAS threads), so that the
 sums do not depend on the number of threads.
 """
-function normal_equations(R, E, W, Wg, active, gactive, stars, grp; out = nothing)
+function normal_equations(R, E, W, Wg, active, gactive, stars, grp; out = nothing, sparse::Bool = false)
     nt = R.nt; P = 2nt * length(E); nx = _nxi(R, grp); Pt = P + nx       # the images' coefficients, then the populations' means
     loc = zeros(Int, length(R.names)); for (k, e) in enumerate(E); loc[e] = k; end
-    N = view(out === nothing || size(out, 1) < Pt ? Matrix{Float64}(undef, Pt, Pt) : out, 1:Pt, 1:Pt); fill!(N, 0.0); b = zeros(Pt)
+    N = sparse ? BlockSum(nt, length(E), nx) : view(out === nothing || size(out, 1) < Pt ? Matrix{Float64}(undef, Pt, Pt) : out, 1:Pt, 1:Pt)
+    sparse || fill!(N, 0.0); b = zeros(Pt)
     incl = falses(length(R.img)); use = Int[]
     for s in stars
         m = count(i -> active[i] && loc[R.img[i]] > 0, R.members[s]) + (R.ref[s] > 0 && gactive[s])
@@ -255,8 +260,9 @@ function normal_equations(R, E, W, Wg, active, gactive, stars, grp; out = nothin
     end
     byimg = [Int[] for _ in E]
     for i in eachindex(R.img); incl[i] && push!(byimg[loc[R.img[i]]], i); end
+    sparse && for k in eachindex(E); _block!(N, k, k, nt); end             # made before the threads write them
     Threads.@threads for k in eachindex(E)
-        o = (k - 1) * 2nt
+        o = (k - 1) * 2nt; Nk = _block!(N, k, k, nt)                       # the image's own block (upper triangle)
         for i in byimg[k]
             JW = R.J[i]' * W[i]; M = JW * R.J[i]; w = JW * R.v[i]; X = _basis(R, i)
             @inbounds for c in 1:nt
@@ -264,27 +270,28 @@ function normal_equations(R, E, W, Wg, active, gactive, stars, grp; out = nothin
                 b[o + c] -= w[1] * xc; b[o + nt + c] -= w[2] * xc
                 for r in 1:c
                     t = X[r] * xc
-                    N[o + r, o + c] += M[1, 1] * t; N[o + nt + r, o + nt + c] += M[2, 2] * t
+                    Nk[r, c] += M[1, 1] * t; Nk[nt + r, nt + c] += M[2, 2] * t
                 end
                 for r in 1:nt
-                    N[o + r, o + nt + c] += M[1, 2] * X[r] * xc
+                    Nk[r, nt + c] += M[1, 2] * X[r] * xc
                 end
             end
         end
     end
     # the means' own block: each star's prior, Σₖ rₖ Σₖ⁻¹ on its population's mean (in star order)
+    Nξξ = _corner(N, P, nx)
     for s in use
         Q = _Qmat(R, s)
-        for a in 1:nx, c in a:nx; N[P + a, P + c] += Q[a, c]; end
+        for a in 1:nx, c in a:nx; Nξξ[a, c] += Q[a, c]; end
     end
-    isempty(use) && (LinearAlgebra.copytri!(N, 'U'); return N, b)
+    isempty(use) && return _finish(N), b
     sets = [sort!(unique!([loc[R.img[i]] for i in R.members[s] if incl[i]])) for s in use]
     order, bounds = _set_chunks(sets)
     Dn = size(eltype(R.Λ), 1)
     cmax = maximum(length, bounds); Kb = zeros(Pt, Dn * cmax); zb = zeros(Dn * cmax); off = zeros(Int, length(E)); mark = falses(length(E))
     # the scratch of a chunk that touches only some of the images: the size of the largest such chunk's system
     nimg(c) = (fill!(mark, false); for q in c, k in sets[order[q]]; mark[k] = true; end; count(mark))
-    psub = maximum((n_ for n_ in (nimg(c) for c in bounds) if n_ < length(E)); init = 0)
+    psub = maximum((n_ for n_ in (nimg(c) for c in bounds) if sparse || n_ < length(E)); init = 0)   # sparse: every chunk scattered
     Nc = psub == 0 ? nothing : zeros(2nt * psub + nx, 2nt * psub + nx)
     for c in bounds
         fill!(mark, false)
@@ -297,7 +304,7 @@ function normal_equations(R, E, W, Wg, active, gactive, stars, grp; out = nothin
             _schur_star!(Kc, zb, col, R, use[order[c[col]]], W, Wg, incl, gactive, off, loc, nt, Pc, nx)
         end
         zc = view(zb, 1:m2)
-        if length(Ec) == length(E)
+        if !sparse && length(Ec) == length(E)
             BLAS.syrk!('U', 'N', -1.0, Kc, 1.0, N); mul!(b, Kc, zc, 1.0, 1.0)
         else
             Ncv = view(Nc, 1:(Pc + nx), 1:(Pc + nx)); BLAS.syrk!('U', 'N', -1.0, Kc, 0.0, Ncv); bc = Kc * zc
@@ -308,18 +315,69 @@ function normal_equations(R, E, W, Wg, active, gactive, stars, grp; out = nothin
                 r1 = (k1 - 1) * 2nt .+ (1:2nt); l1 = (m1 - 1) * 2nt .+ (1:2nt)
                 view(b, r1) .+= view(bc, l1)
                 for m2_ in m1:length(Ec)
-                    view(N, r1, (Ec[m2_] - 1) * 2nt .+ (1:2nt)) .+= view(Ncv, l1, (m2_ - 1) * 2nt .+ (1:2nt))
+                    _block!(N, k1, Ec[m2_], nt) .+= view(Ncv, l1, (m2_ - 1) * 2nt .+ (1:2nt))
                 end
-                nx > 0 && (view(N, r1, ξr) .+= view(Ncv, l1, ξl))
+                nx > 0 && (_border(N, k1, nt, P, nx) .+= view(Ncv, l1, ξl))
             end
             if nx > 0
-                view(b, ξr) .+= view(bc, ξl); view(N, ξr, ξr) .+= view(Ncv, ξl, ξl)
+                view(b, ξr) .+= view(bc, ξl); Nξξ .+= view(Ncv, ξl, ξl)
             end
         end
     end
-    LinearAlgebra.copytri!(N, 'U')
-    return N, b
+    return _finish(N), b
 end
+
+# A group's normal matrix as it is summed, for the sparse solve: the 2nt x 2nt blocks of the image pairs that share
+# stars (k1 <= k2; a diagonal block's upper triangle), and the populations' means as a dense border (the images' rows,
+# then the means' own block, its upper triangle).
+struct BlockSum
+    nt::Int
+    ne::Int
+    nx::Int
+    blocks::Dict{Tuple{Int, Int}, Matrix{Float64}}
+    border::Matrix{Float64}
+    corner::Matrix{Float64}
+end
+BlockSum(nt, ne, nx) = BlockSum(nt, ne, nx, Dict{Tuple{Int, Int}, Matrix{Float64}}(), zeros(2nt * ne, nx), zeros(nx, nx))
+# Images k1 <= k2's block, as something to add into: the dense matrix's view, or the sum's (made when first asked for);
+# image k's rows of the means' columns; the means' own block.
+_block!(N::AbstractMatrix, k1, k2, nt) = view(N, (k1 - 1) * 2nt .+ (1:2nt), (k2 - 1) * 2nt .+ (1:2nt))
+_block!(N::BlockSum, k1, k2, nt) = get!(() -> zeros(2nt, 2nt), N.blocks, (k1, k2))
+_border(N::AbstractMatrix, k, nt, P, nx) = view(N, (k - 1) * 2nt .+ (1:2nt), (P + 1):(P + nx))
+_border(N::BlockSum, k, nt, P, nx) = view(N.border, (k - 1) * 2nt .+ (1:2nt), :)
+_corner(N::AbstractMatrix, P, nx) = view(N, (P + 1):(P + nx), (P + 1):(P + nx))
+_corner(N::BlockSum, P, nx) = N.corner
+_finish(N::AbstractMatrix) = LinearAlgebra.copytri!(N, 'U')
+# The sum as a full symmetric sparse matrix, column by column: each image's columns hold its blocks with the images it
+# shares stars with (a diagonal block from its upper triangle) and its rows of the means; the means' columns are dense.
+function _finish(N::BlockSum)
+    w = 2N.nt; P = w * N.ne; Pt = P + N.nx
+    nbr = [Int[] for _ in 1:N.ne]
+    for (k1, k2) in keys(N.blocks); push!(nbr[k2], k1); k1 == k2 || push!(nbr[k1], k2); end
+    foreach(sort!, nbr)
+    colptr = Vector{Int}(undef, Pt + 1); colptr[1] = 1
+    for k in 1:N.ne, l in 1:w; c = (k - 1) * w + l; colptr[c + 1] = colptr[c] + w * length(nbr[k]) + N.nx; end
+    for a in 1:N.nx; c = P + a; colptr[c + 1] = colptr[c] + Pt; end
+    rowval = Vector{Int}(undef, colptr[end] - 1); nzval = Vector{Float64}(undef, colptr[end] - 1)
+    for k in 1:N.ne, l in 1:w
+        c = (k - 1) * w + l; q = colptr[c]
+        for k1 in nbr[k]
+            B = k1 <= k ? N.blocks[(k1, k)] : N.blocks[(k, k1)]
+            for r in 1:w
+                rowval[q] = (k1 - 1) * w + r
+                nzval[q] = k1 < k ? B[r, l] : k1 > k ? B[l, r] : (r <= l ? B[r, l] : B[l, r]); q += 1
+            end
+        end
+        for a in 1:N.nx; rowval[q] = P + a; nzval[q] = N.border[c, a]; q += 1; end
+    end
+    for a in 1:N.nx
+        q = colptr[P + a]
+        for r in 1:P; rowval[q] = r; nzval[q] = N.border[r, a]; q += 1; end
+        for a2 in 1:N.nx; rowval[q] = P + a2; nzval[q] = a2 <= a ? N.corner[a2, a] : N.corner[a, a2]; q += 1; end
+    end
+    return SparseArrays.SparseMatrixCSC(Pt, Pt, colptr, rowval, nzval)
+end
+
 
 # The stars ordered by their image sets `sets` (each the sorted places of a star's images in its group), in chunks: a
 # set with SCHUR_MINSET stars in chunks of its own, the rest together in chunks of SCHUR_CHUNK.  Returns the stars'
@@ -417,6 +475,7 @@ place among the group's, its term's order), or `nothing` when that coefficient i
 population's mean).  `work`, a matrix at least the system's size, holds the reduced system (overwritten), so that
 repeated solves need not allocate it.
 """
+solve_group(N::SparseArrays.SparseMatrixCSC, b, nt, ks, kc; cov::Bool = false, work = nothing, weak = nothing) = solve_group_sparse(N, b, nt, ks, kc; cov, weak)
 function solve_group(N, b, nt, ks, kc; cov::Bool = false, work = nothing, weak = nothing)
     ne = length(ks); K = findfirst(k -> nterms(k) == nt, 0:MAX_ORDER) - 1; to = term_orders(K)
     P = 2nt * ne; Pt = length(b); nx = Pt - P                  # with stars' motions, the populations' means last
@@ -474,6 +533,324 @@ function solve_group(N, b, nt, ks, kc; cov::Bool = false, work = nothing, weak =
     end
     return (; Θ, ξ, Σ)
 end
+
+# Whether a group's normal equations are summed and solved sparse (`solve_group_sparse`): `solver` :sparse or :dense, or
+# with :auto when the group has SPARSE_MIN_IMAGES images or more and its median star is in under SPARSE_DEPTH of them, a
+# mosaic, where most image pairs share no star (in a deep stack, where most stars are in most images, it is dense).
+const SPARSE_MIN_IMAGES = 64
+const SPARSE_DEPTH = 0.1
+function _sparse_group(R, E, stars, solver)
+    solver === :auto || return solver === :sparse
+    (length(E) >= SPARSE_MIN_IMAGES && !isempty(stars)) || return false
+    return median([length(R.members[s]) for s in stars]) < SPARSE_DEPTH * length(E)
+end
+
+"""
+The solve of `solve_group` (the same constraints, the same solution to rounding) for a group's normal equations `N` as
+a sparse matrix: images couple only through the stars they share, so in a mosaic most image pairs have no block.
+`solve_group`'s elimination of the constraints would make the system dense (above the common order each term's last
+image takes minus the others' sum; below it, a term's tied images take the mean of every image that has it), so here
+they are a small dense border instead.  The unknowns are each image's own coefficients (`z`, the sparse interior,
+factored by CHOLMOD), one common coefficient per term up to `kc` that some image lacks (`c`, which the images without
+their own term take), for each term with a constraint one common shift of the images that have their own (each one's
+coefficient is its own plus the shift; the last one, solve_group's pivot, has none of its own, so that a shift only
+the constraint fixes stays out of the interior), and the populations' means (`ξ`).  The constraints: each such common coefficient
+is the mean of the images that have their own (when any has), and above `kc` each term's coefficients sum to zero over
+the images that have it.  The interior is eliminated and the border solved densely.  Returns what `solve_group` does;
+`nothing` when the interior (by its relative pivots, as `solve_group`'s) or the border (`_border_ok`) is singular, with
+`weak` set to the image to lower as `solve_group` would find it (for the border, the first image with its own term
+in the failing direction).
+"""
+function solve_group_sparse(N::SparseArrays.SparseMatrixCSC, b, nt, ks, kc; cov::Bool = false, weak = nothing)
+    weak === nothing || (weak[] = nothing)
+    ne = length(ks); K = findfirst(k -> nterms(k) == nt, 0:MAX_ORDER) - 1; to = term_orders(K)
+    P = 2nt * ne; Pt = length(b); nx = Pt - P
+    var(k, a, j) = (k - 1) * 2nt + (a - 1) * nt + j
+    # a constrained term's last own image is pinned out of the interior (solve_group's pivot for a zero sum), and its own
+    # images' common shift is a border unknown: so the interior holds only what the data can see.  That shift may be
+    # fixed only by the constraint: above kc by the zero sum alone, at or below by the tied images' data through the
+    # mean.  The interior is then positive definite whenever the constrained problem is
+    constrained(j) = any(k -> to[j] <= ks[k], 1:ne) && (to[j] > kc || any(k -> to[j] > ks[k], 1:ne))
+    pinned = Set(var(maximum(k for k in 1:ne if to[j] <= ks[k]), a, j) for a in 1:2, j in 1:nt if constrained(j))
+    own = [var(k, a, j) for k in 1:ne for a in 1:2 for j in 1:nt if to[j] <= ks[k] && var(k, a, j) ∉ pinned]
+    no = length(own); opos = zeros(Int, Pt); opos[own] = 1:no
+    # the border's unknowns (common coefficients and common shifts, then the means) as columns of θ (Qy), and the
+    # constraints' rows on [z; border] (Cz on z, Cy on the border)
+    QI = Int[]; QJ = Int[]; nc = 0; yown = Vector{Int}[]; yorder = Int[]             # each common unknown's own images, term order
+    CzI = Int[]; CzJ = Int[]; CzV = Float64[]; CyI = Int[]; CyJ = Int[]; CyV = Float64[]; nλ = 0
+    for a in 1:2, j in 1:nt
+        ownk = [k for k in 1:ne if to[j] <= ks[k]]
+        if to[j] > kc
+            isempty(ownk) && continue
+            # the common shift g of every own image's coefficient (the pinned one's is g alone); zero sum: Σ z + n g = 0
+            nc += 1; for k in ownk; push!(QI, var(k, a, j)); push!(QJ, nc); end; push!(yown, ownk); push!(yorder, to[j])
+            nλ += 1
+            for k in ownk[1:(end - 1)]; push!(CzI, nλ); push!(CzJ, opos[var(k, a, j)]); push!(CzV, 1.0); end
+            push!(CyI, nλ); push!(CyJ, nc); push!(CyV, length(ownk))
+        else
+            tied = [k for k in 1:ne if to[j] > ks[k]]
+            isempty(tied) && continue
+            nc += 1; for k in tied; push!(QI, var(k, a, j)); push!(QJ, nc); end; push!(yown, ownk); push!(yorder, to[j])
+            if !isempty(ownk)
+                # the own images' common shift g (the pinned one's coefficient is g alone); the tied images' coefficient c
+                # is their mean: Σ z + n g - n c = 0
+                ci = nc; nc += 1; for k in ownk; push!(QI, var(k, a, j)); push!(QJ, nc); end; push!(yown, ownk); push!(yorder, to[j])
+                nλ += 1
+                for k in ownk[1:(end - 1)]; push!(CzI, nλ); push!(CzJ, opos[var(k, a, j)]); push!(CzV, 1.0); end
+                push!(CyI, nλ); push!(CyJ, nc); push!(CyV, length(ownk)); push!(CyI, nλ); push!(CyJ, ci); push!(CyV, -length(ownk))
+            end
+        end
+    end
+    for a in 1:nx; push!(QI, P + a); push!(QJ, nc + a); end
+    ny = nc + nx
+    Qy = SparseArrays.sparse(QI, QJ, ones(length(QI)), Pt, ny)
+    Cz = SparseArrays.sparse(CzI, CzJ, CzV, nλ, no); Cy = SparseArrays.sparse(CyI, CyJ, CyV, nλ, ny)
+    Hoo = N[own, own]; Hoy = Matrix(N[own, :] * Qy); Hyy = Matrix(Qy' * N * Qy)
+    go = b[own]; gy = Qy' * b
+    F = cholesky(Symmetric(Hoo); check = false)
+    # each interior coefficient's information, and for one without any (seen only through the constraints) the median
+    # of the others', so that the scale-free tests have a scale for it
+    dh = diag(Hoo); dpos = filter(>(0), dh); dz = [d > 0 ? d : (isempty(dpos) ? 1.0 : median(dpos)) for d in dh]
+    # the relative pivots in CHOLMOD's order (its L's diagonal against the permuted diagonal)
+    rp = issuccess(F) ? (dg = diag(F); dh = diag(Hoo)[F.p]; [dh[i] > 0 ? abs2(dg[i]) / dh[i] : 0.0 for i in 1:no]) : Float64[]
+    reg = false; nullmodes = Int[]
+    if !issuccess(F) || any(<=(SINGULAR_TOL), rp)
+        # the interior holds directions its data can't see.  When the constraints fix every one (a subset of a term's
+        # images moving together, fixed by the zero sum or the mean through the others), the interior is regularized
+        # for the factorization and the solves refined against the exact system; else the problem is singular, and the
+        # unfixed direction's largest coefficient is the image to lower
+        nm = _interior_null(Hoo, Cz, dz)
+        if nm.singular
+            if weak !== nothing && no > 0
+                c = own[nm.worst]; weak[] = ((c - 1) ÷ 2nt + 1, to[(c - 1) % nt + 1])
+            end
+            return nothing
+        end
+        F = nm.F; reg = true; nullmodes = nm.modes
+    end
+    # the interior eliminated: X = Hoo⁻¹ [Hoy Czᵀ]; the border's KKT system on (y, λ)
+    X = F \ hcat(Hoy, Matrix(Cz'))
+    B = Matrix(hcat(Hoy, Matrix(Cz'))')                             # [Hyo; Cz]
+    M = [Hyy Matrix(Cy'); Matrix(Cy) zeros(nλ, nλ)] .- B * X
+    ok, culprit = _border_ok(M, Hyy, Cz, Cy, dz, ny, nλ)
+    if !ok
+        # a common shift or a common coefficient of the images that have their own term: that term's first own image,
+        # where solve_group's elimination finds such a dependence; a common coefficient no image has, or a mean: none
+        weak === nothing || (weak[] = 1 <= culprit <= nc && !isempty(yown[culprit]) ? (first(yown[culprit]), yorder[culprit]) : nothing)
+        return nothing
+    end
+    Mf = lu(ny + nλ == 0 ? zeros(1, 1) .+ 1.0 : M)
+    S = KKTSolve(F, own, Qy, X, B, Mf, ny, nλ, Pt, reg, Hoo, Hoy, Hyy, Cz, Cy)
+    if !isempty(nullmodes)
+        # the coefficients the constraints fixed: each must be determined, Σᵢᵢ Nᵢᵢ = 1 / (1 - R²) below 1 / SINGULAR_TOL
+        # (R² the share of its information the other unknowns explain: solve_group's relative pivot, taken last)
+        V = zeros(Pt, length(nullmodes)); for (m, i) in enumerate(nullmodes); V[own[i], m] = 1.0; end
+        convm = Ref(true); Z = _kkt_apply(S, V; converged = convm)
+        for (m, i) in enumerate(nullmodes)
+            if !convm[] || !(Z[own[i], m] * dz[i] < 1 / SINGULAR_TOL)
+                weak === nothing || (c = own[i]; weak[] = ((c - 1) ÷ 2nt + 1, to[(c - 1) % nt + 1]))
+                return nothing
+            end
+        end
+    end
+    conv = Ref(true)
+    θ = vec(_kkt_apply(S, reshape(vcat(go, gy), :, 1); rhs_in_x = true, converged = conv))
+    if !conv[]                                            # a weak direction too near the constraint-fixed ones: singular
+        weak === nothing || isempty(nullmodes) || (c = own[first(nullmodes)]; weak[] = ((c - 1) ÷ 2nt + 1, to[(c - 1) % nt + 1]))
+        return nothing
+    end
+    Σ = nothing
+    if cov || S.reg
+        # a covariance column that doesn't converge (a weak direction at the limit): singular, as the solution would be.
+        # Checked after a regularized factor even when not asked for (the rare case where refinement runs), so that a
+        # solve calls a system singular whether or not it computes the covariance, and the back-off sees it
+        convc = Ref(true); Σ = SparseCov(S, N, nt, ne, nx; converged = convc)
+        if !convc[]
+            weak === nothing || isempty(nullmodes) || (c = own[first(nullmodes)]; weak[] = ((c - 1) ÷ 2nt + 1, to[(c - 1) % nt + 1]))
+            return nothing
+        end
+    end
+    return (; Θ = reshape(θ[1:P], 2nt, ne), ξ = θ[(P + 1):Pt], Σ = cov ? Σ : nothing)
+end
+
+# Whether a sparse solve's border system M (on its unknowns y, then the constraints' multipliers λ) is nonsingular, in
+# the constrained sense: it must have ny positive and nλ negative eigenvalues (the constrained problem positive
+# definite), each at least SINGULAR_TOL in a scale-free form.  Scaled by sizes from before the interior was eliminated,
+# so that an unknown whose information cancels in the elimination shows as a small eigenvalue: a border unknown by its
+# own information (Hyy's diagonal), or a common shift without any (fixed by its zero sum alone) by its constraint's
+# coefficient; a constraint by its row's size in the scaled unknowns (the interior's by their information, `dz`).
+# Returns whether it is, and when not the border unknown the failing direction (the eigenvalue nearest zero) is most of.
+function _border_ok(M, Hyy, Cz, Cy, dz, ny, nλ)
+    ny + nλ == 0 && return true, 0
+    sy = [(h = Hyy[i, i]; h > 0 ? 1 / sqrt(h) : (c = maximum(abs, view(Cy, :, i); init = 0.0); c > 0 ? 1 / c : 1.0)) for i in 1:ny]
+    sλ = [(r = sum((Cz[l, k]^2 / dz[k] for k in SparseArrays.findnz(Cz[l, :])[1]); init = 0.0) + sum((Cy[l, i] * sy[i])^2 for i in 1:ny; init = 0.0);
+           r > 0 ? 1 / sqrt(r) : 1.0) for l in 1:nλ]
+    d = vcat(sy, sλ); Ms = d .* M .* d'
+    E = LinearAlgebra.eigen(Symmetric((Ms .+ Ms') ./ 2))
+    (count(>(SINGULAR_TOL), E.values) == ny && count(<(-SINGULAR_TOL), E.values) == nλ) && return true, 0
+    v = E.vectors[:, argmin(abs.(E.values))]
+    return false, ny == 0 ? 0 : argmax(abs.(view(v, 1:ny)))
+end
+
+# The sparse solve's elimination, kept to apply the constrained inverse again (for the covariance): CHOLMOD's factor of
+# the interior, the interior's positions in θ, the border's columns of θ (Qy), X = Hoo⁻¹ [Hoy Czᵀ], B = [Hyo; Cz], and
+# the border's KKT system's factorization.
+struct KKTSolve{TF}
+    F::TF
+    own::Vector{Int}
+    Qy::SparseArrays.SparseMatrixCSC{Float64, Int}
+    X::Matrix{Float64}
+    B::Matrix{Float64}
+    Mf::LinearAlgebra.LU{Float64, Matrix{Float64}, Vector{Int}}
+    ny::Int
+    nλ::Int
+    Pt::Int
+    reg::Bool                                       # F is of the interior regularized: the solves are refined with these
+    Hoo::SparseArrays.SparseMatrixCSC{Float64, Int}
+    Hoy::Matrix{Float64}
+    Hyy::Matrix{Float64}
+    Cz::SparseArrays.SparseMatrixCSC{Float64, Int}
+    Cy::SparseArrays.SparseMatrixCSC{Float64, Int}
+end
+# GMRES on K x = rhs from x0, right-preconditioned by P (functions applying K and P⁻¹ to a vector), with modified
+# Gram-Schmidt.  Each cycle runs until its residual estimate is 1e-14 of the right-hand side's size or stops falling.
+# The error is measured by the preconditioned residual, the correction one more step would make, against the solution's
+# size (the raw residual hides an error along a direction the system barely responds to).  Cycles continue until it
+# reaches rounding or stops falling; the solution is accepted when it is then at most `xtol`, what rounding allows at
+# the singularity threshold (about 1e-16 times its condition number, 1 / SINGULAR_TOL), as the dense solve's accuracy.
+# Returns x and whether it converged.
+function _gmres(K, P, rhs, x0; xtol = 1e-6, maxit = 40, cycles = 6)
+    x = copy(x0); scale = max(norm(rhs), floatmin()); prev = Inf
+    for _ in 1:cycles
+        r = rhs .- K(x); err = norm(P(r)) / max(norm(x), floatmin())
+        (err <= 1e-15 || err >= 0.5 * prev) && break
+        prev = err
+        β = norm(r); Vs = [r ./ β]; Zs = Vector{Float64}[]; H = zeros(maxit + 1, maxit); y = Float64[]; last = Inf
+        for j in 1:maxit
+            zj = P(Vs[j]); push!(Zs, zj); w = K(zj)
+            for i in 1:j; H[i, j] = dot(Vs[i], w); w .-= H[i, j] .* Vs[i]; end
+            H[j + 1, j] = norm(w)
+            e = zeros(j + 1); e[1] = β; y = H[1:(j + 1), 1:j] \ e
+            res = norm(e .- H[1:(j + 1), 1:j] * y)
+            (res <= 1e-14 * scale || res >= 0.999 * last || H[j + 1, j] <= floatmin()) && break
+            last = res; push!(Vs, w ./ H[j + 1, j])
+        end
+        x = x .+ sum(Zs[i] .* y[i] for i in eachindex(y))
+    end
+    return x, norm(P(rhs .- K(x))) <= xtol * max(norm(x), floatmin())
+end
+
+# The KKT system with the interior as factored, on right-hand sides (ro, ry, rλ): the interior eliminated, the border
+# solved; returns z and [y; λ].
+function _kkt_x(S::KKTSolve, ro, ry, rλ)
+    w = S.F \ ro
+    yl = S.ny + S.nλ == 0 ? zeros(0, size(ro, 2)) : S.Mf \ (vcat(ry, rλ) .- S.B * w)
+    return w .- S.X * yl, yl
+end
+
+# The interior's directions its data can't see, and whether the constraints fix them: on the interior scaled to unit
+# diagonal, a few steps of inverse iteration through its factor regularized by 1e-10 find the modes whose curvature is
+# below SINGULAR_TOL; the constraints fix them when, scaled the same way, they see each one (their projection's smallest
+# singular value at least √SINGULAR_TOL).  Returns the regularized factor (of the interior plus 1e-10 times its
+# diagonal), whether it is singular, and when it is the interior position of the unfixed direction's largest coefficient.
+# `dz` is each coefficient's information (a reference for one without any).
+function _interior_null(Hoo, Cz, dz; ε = 1e-10)
+    no = size(Hoo, 1); sc = 1 ./ sqrt.(dz)
+    Ds = LinearAlgebra.Diagonal(sc); Hs = Ds * Hoo * Ds
+    Fe = cholesky(Symmetric(Hs + ε * LinearAlgebra.I); check = false)
+    issuccess(Fe) || return (; singular = true, worst = 1, F = nothing, modes = Int[])
+    # as many search directions as pivots that are small on the unit diagonal's scale (a coefficient without data has
+    # pivot ε there; overcounting only adds directions), and a few more
+    k = count(<=(1e-6), abs2.(diag(Fe))); V = Matrix(LinearAlgebra.qr(randn(Random.Xoshiro(1), no, min(no, k + 4))).Q)
+    for _ in 1:4; V = Matrix(LinearAlgebra.qr(Fe \ V).Q); end
+    E = LinearAlgebra.eigen(Symmetric(V' * (Hs * V))); nul = findall(<=(SINGULAR_TOL), E.values)
+    F = cholesky(Symmetric(Hoo + ε * LinearAlgebra.Diagonal(dz)))
+    isempty(nul) && return (; singular = false, worst = 0, F, modes = Int[])
+    Vn = V * E.vectors[:, nul]
+    modes = unique!([argmax(abs.(view(Vn, :, m))) for m in axes(Vn, 2)])     # each mode's largest coefficient
+    Cs = Cz * Ds; rn = [max(norm(Cs[l, :]), floatmin()) for l in axes(Cs, 1)]
+    P = size(Cs, 1) == 0 ? zeros(0, length(nul)) : (Cs * Vn) ./ rn
+    sv = size(P, 1) >= length(nul) ? LinearAlgebra.svd(P) : nothing
+    (sv !== nothing && minimum(sv.S) >= sqrt(SINGULAR_TOL)) && return (; singular = false, worst = 0, F, modes)
+    u = sv === nothing ? Vn[:, 1] : Vn * sv.V[:, end]                  # the direction the constraints see least
+    return (; singular = true, worst = argmax(abs.(u)), F, modes)
+end
+
+# The constrained inverse applied to the columns V: Q K⁻¹ Qᵀ V, with K the KKT system on x = [z; c; ξ] and Q taking x to θ
+# (`rhs_in_x`: V is Qᵀ V already, rows `own` then the border's).  For the solution, V is the right-hand side; for the
+# covariance, columns of the identity (Cov θ = Q K⁻¹ Qᵀ, the same as `solve_group`'s T (Tᵀ N T)⁻¹ Tᵀ).
+function _kkt_apply(S::KKTSolve, V; rhs_in_x::Bool = false, converged::Union{Nothing, Base.RefValue{Bool}} = nothing)
+    no = length(S.own); m = size(V, 2)
+    ro = rhs_in_x ? V[1:no, :] : V[S.own, :]; ry = rhs_in_x ? V[(no + 1):end, :] : S.Qy' * V
+    z, yl = _kkt_x(S, ro, ry, zeros(S.nλ, m))
+    if S.reg
+        # the exact system solved by GMRES preconditioned with the regularized one (the regularization moves only
+        # directions the constraints fix, and a weak direction near them: the preconditioned system's eigenvalues are 1
+        # but for one per such mode, so it converges in about as many steps); one that doesn't converge is reported
+        nl = S.ny + S.nλ
+        function Kx(x)
+            zz = view(x, 1:no); y = view(x, (no + 1):(no + S.ny)); λ = view(x, (no + S.ny + 1):(no + nl))
+            return vcat(S.Hoo * zz .+ S.Hoy * y .+ S.Cz' * λ, S.Hoy' * zz .+ S.Hyy * y .+ S.Cy' * λ, S.Cz * zz .+ S.Cy * y)
+        end
+        function Px(r)
+            a, c = _kkt_x(S, reshape(r[1:no], :, 1), reshape(r[(no + 1):(no + S.ny)], :, 1), reshape(r[(no + S.ny + 1):end], :, 1))
+            return vec(vcat(a, c))
+        end
+        for col in 1:m
+            rhs = vcat(view(ro, :, col), view(ry, :, col), zeros(S.nλ))
+            x, ok = _gmres(Kx, Px, rhs, vcat(view(z, :, col), view(yl, :, col)))
+            ok || (converged === nothing ? error("register: a sparse solve's refinement did not converge") : (converged[] = false))
+            z[:, col] = view(x, 1:no); yl[:, col] = view(x, (no + 1):(no + nl))
+        end
+    end
+    Θ = zeros(S.Pt, m); Θ[S.own, :] = z
+    S.ny > 0 && (Θ .+= S.Qy * view(yl, 1:S.ny, :))
+    return Θ
+end
+
+"""
+A group's covariance from the sparse solve, as much of it as the outputs read: the 2nt x 2nt blocks of the image pairs
+the normal equations have a block for (every pair that shares a star among them), each image's rows of the
+populations' means, and the means' own block, computed in batches of images through the kept elimination.  `_covmul`
+applies the whole covariance to a few columns.
+"""
+struct SparseCov{TS}
+    S::TS
+    nt::Int
+    ne::Int
+    nx::Int
+    blocks::Dict{Tuple{Int, Int}, Matrix{Float64}}     # (e, f), e <= f
+    border::Matrix{Float64}                             # P x nx
+    corner::Matrix{Float64}                             # nx x nx
+end
+function SparseCov(S, N, nt, ne, nx; batch = 64, converged = nothing)
+    w = 2nt; P = w * ne; Pt = P + nx
+    nbr = [unique!(sort!([(N.rowval[q] - 1) ÷ w + 1 for q in N.colptr[(k - 1) * w + 1]:(N.colptr[(k - 1) * w + 2] - 1) if N.rowval[q] <= P])) for k in 1:ne]
+    blocks = Dict{Tuple{Int, Int}, Matrix{Float64}}(); border = zeros(P, nx); corner = zeros(nx, nx)
+    for ks in Iterators.partition(1:ne, batch)
+        V = zeros(Pt, w * length(ks))
+        for (m, k) in enumerate(ks), l in 1:w; V[(k - 1) * w + l, (m - 1) * w + l] = 1.0; end
+        Z = _kkt_apply(S, V; converged)                             # Σ's columns of these images
+        for (m, k) in enumerate(ks)
+            cols = (m - 1) * w .+ (1:w)
+            for f in nbr[k]; f >= k && (blocks[(k, f)] = Matrix(Z[(f - 1) * w .+ (1:w), cols]')); end   # Σ_kf = (Σ_fk)ᵀ
+            nx > 0 && (border[(k - 1) * w .+ (1:w), :] = Z[(P + 1):Pt, cols]')
+        end
+    end
+    if nx > 0
+        V = zeros(Pt, nx); for a in 1:nx; V[P + a, a] = 1.0; end
+        corner .= _kkt_apply(S, V; converged)[(P + 1):Pt, :]
+    end
+    return SparseCov(S, nt, ne, nx, blocks, border, corner)
+end
+# What the outputs read of a group's covariance, dense or sparse: image q's block, the image pair (e, f)'s, image e's
+# rows of the means, the whole applied to columns V, and its size.
+_covblock(Σ::AbstractMatrix, e, f, nt) = Σ[(e - 1) * 2nt .+ (1:2nt), (f - 1) * 2nt .+ (1:2nt)]
+_covblock(Σ::SparseCov, e, f, nt) = e <= f ? Σ.blocks[(e, f)] : Matrix(Σ.blocks[(f, e)]')
+_covmul(Σ::AbstractMatrix, V) = Σ * V
+_covmul(Σ::SparseCov, V) = _kkt_apply(Σ.S, V)
+_covsize(Σ::AbstractMatrix) = size(Σ, 1)
+_covsize(Σ::SparseCov) = 2Σ.nt * Σ.ne + Σ.nx
 
 # -------------------------------------------------------------------------------------------------- the error model
 
@@ -826,9 +1203,9 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
     # `normals` (each group's normal equations at s0's weights, when given) stand in for the first solve's; the last
     # solve's are kept (with `keep_normals`) while no re-linearization has followed them, and with `cov` its systems,
     # for the covariance once the fit is done
-    Ns = normals; last = Vector{Union{Nothing, Tuple{NView, Vector{Float64}}}}(nothing, length(sets.groups))
+    Ns = normals; last = Vector{Union{Nothing, Tuple{AbstractMatrix{Float64}, Vector{Float64}}}}(nothing, length(sets.groups))
     # each group's buffers, reused by every solve: its normal matrix (the given one's, once solved) and its reduced system
-    nbuf = Union{Nothing, Matrix{Float64}}[Ns === nothing ? nothing : parent(Ns[k][1]) for k in eachindex(sets.groups)]
+    nbuf = Union{Nothing, Matrix{Float64}}[Ns === nothing || sets.sparse[k] ? nothing : parent(Ns[k][1]) for k in eachindex(sets.groups)]
     wbuf = Vector{Union{Nothing, Matrix{Float64}}}(nothing, length(sets.groups))
     while true
         solves += 1
@@ -838,8 +1215,10 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
         ξs = Vector{Vector{Float64}}(undef, length(sets.groups))
         kq = fixable_orders(R, kmax, active, gactive, gimg)
         for (k, E) in enumerate(sets.groups)
-            N, b = Ns === nothing ? normal_equations(R, E, W, Wg, active, gactive, sets.stars[k], k; out = nbuf[k]) : Ns[k]
-            nbuf[k] = parent(N); (wbuf[k] === nothing || size(wbuf[k], 1) < size(N, 1)) && (wbuf[k] = similar(parent(N)))
+            N, b = Ns === nothing ? normal_equations(R, E, W, Wg, active, gactive, sets.stars[k], k; out = nbuf[k], sparse = sets.sparse[k]) : Ns[k]
+            if !sets.sparse[k]                                     # the dense solve's buffers (a sparse one allocates its own)
+                nbuf[k] = parent(N); (wbuf[k] === nothing || size(wbuf[k], 1) < size(N, 1)) && (wbuf[k] = similar(parent(N)))
+            end
             sol = solve_group(N, b, R.nt, kq[E], kc; work = wbuf[k], weak)
             # singular (images tied to the rest by too few stars, say): the image whose own coefficient made it so is taken
             # below that term's order, for this solve and those after, until it is not
@@ -1209,23 +1588,30 @@ function choose_orders(R, sets, base, o, kcmax; fixed_order = nothing, normals =
     # per fold, what the held-out systems can fix: the own orders' keep the fold's reference stars, the common order's don't
     fcaps(refs) = [min.(fixable_orders(R, fill(K, ne), base.active, base.gactive, gimg; drop = s -> R.sfold[s] == f && (refs || R.ref[s] == 0)), caps) for f in 0:(FOLDS - 1)]
     ocaps = fcaps(false); ccaps = fcaps(true)
-    Ns = normals === nothing ? [normal_equations(R, E, W, Wg, base.active, base.gactive, sets.stars[k], k) for (k, E) in enumerate(sets.groups)] : normals
+    Ns = normals === nothing ? [normal_equations(R, E, W, Wg, base.active, base.gactive, sets.stars[k], k; sparse = sets.sparse[k]) for (k, E) in enumerate(sets.groups)] : normals
     prior = R.pstate
     # one pass: per fold, per group, the system less the fold's stars (with `refs`, its reference stars too) in a buffer,
     # solved for the candidates the basis `blocks(f, E)` nests; per candidate the folds' increments and means
-    function pass(ncand, blocks, refs)
+    # (a sparse group solves each candidate's orders, `orders(f, E)`, on its own: a prefix of a fill-reducing
+    # factorization is no candidate's)
+    function pass(ncand, blocks, orders, refs)
         Θc = [[zeros(2nt, ne) for _ in 1:FOLDS] for _ in 1:ncand]
         ξc = [[Vector{Vector{Float64}}(undef, length(sets.groups)) for _ in 1:FOLDS] for _ in 1:ncand]
         ok = trues(ncand)
         for (k, E) in enumerate(sets.groups)
-            Pt = length(Ns[k][2]); P = 2nt * length(E)
-            Nbuf = Matrix{Float64}(undef, Pt, Pt); B = Matrix{Float64}(undef, Pt, Pt)
+            Pt = length(Ns[k][2]); P = 2nt * length(E); sp = sets.sparse[k]
+            Nbuf = sp ? nothing : Matrix{Float64}(undef, Pt, Pt); B = sp ? nothing : Matrix{Float64}(undef, Pt, Pt)
             for f in 0:(FOLDS - 1)
                 stars = filter(s -> R.sfold[s] == f && (refs || R.ref[s] == 0), sets.stars[k])
-                Nf, bf = normal_equations(R, E, W, Wg, base.active, base.gactive, stars, k; out = Nbuf)
-                Nf .= Ns[k][1] .- Nf; bf .= Ns[k][2] .- bf
-                T, ends = _nested_basis(Pt, P, blocks(f, E))
-                for (c, θ) in enumerate(_nested_solve!(Nf, bf, T, ends, B))
+                Nf, bf = normal_equations(R, E, W, Wg, base.active, base.gactive, stars, k; out = Nbuf, sparse = sp)
+                sols = if sp
+                    Nf = Ns[k][1] - Nf; bf = Ns[k][2] - bf
+                    [(sol = solve_group(Nf, bf, nt, kso, kco); sol === nothing ? nothing : vcat(vec(sol.Θ), sol.ξ)) for (kso, kco) in orders(f, E)]
+                else
+                    Nf .= Ns[k][1] .- Nf; bf .= Ns[k][2] .- bf
+                    _nested_solve!(Nf, bf, _nested_basis(Pt, P, blocks(f, E))..., B)
+                end
+                for (c, θ) in enumerate(sols)
                     θ === nothing && (ok[c] = false; continue)
                     Θc[c][f + 1][:, E] = reshape(θ[1:P], 2nt, length(E)); ξc[c][f + 1][k] = θ[(P + 1):Pt]
                 end
@@ -1252,7 +1638,8 @@ function choose_orders(R, sets, base, o, kcmax; fixed_order = nothing, normals =
     clip2 = o.clip^2
     if fixed_order === nothing
         own_blocks(f, E) = _own_blocks(nt, K, ocaps[f + 1][E])
-        ok, Θc, ξc = pass(K + 1, own_blocks, false)
+        own_orders(f, E) = [(min.(k, ocaps[f + 1][E]), 0) for k in 0:K]       # the same solutions, as solve_group's orders
+        ok, Θc, ξc = pass(K + 1, own_blocks, own_orders, false)
         L = [fill(NaN, length(cdet[e]), K + 1) for e in 1:ne]; cand = copy(ok)
         for k in 0:K
             ok[k + 1] || continue
@@ -1286,7 +1673,8 @@ function choose_orders(R, sets, base, o, kcmax; fixed_order = nothing, normals =
     Lc = fill(NaN, length(rs), length(kcs)); candc = trues(length(kcs))
     if length(kcs) > 1
         common_blocks(f, E) = _common_blocks(nt, K, [min(ks[e], ccaps[f + 1][e]) for e in E], kcs)
-        okc, Θc, ξc = pass(length(kcs), common_blocks, true)
+        common_orders(f, E) = [([min(ks[e], ccaps[f + 1][e]) for e in E], kc) for kc in kcs]
+        okc, Θc, ξc = pass(length(kcs), common_blocks, common_orders, true)
         candc .= okc
         for (c, kc) in enumerate(kcs)
             okc[c] || continue
@@ -1582,7 +1970,8 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
 
     # 5. the groups, each anchored
     active0 = [!excluded[R.img[i]] && R.star[i] > 0 for i in eachindex(R.img)]
-    sets = merge(image_groups(R, .!excluded, active0, trues(length(R.members))), (; active0))
+    sets = image_groups(R, .!excluded, active0, trues(length(R.members)))
+    sets = merge(sets, (; active0, sparse = [_sparse_group(R, E, sets.stars[k], ro.solver) for (k, E) in enumerate(sets.groups)]))
     # the stars' first priors: without motions none; with them, each group's two populations from its reference stars'
     # motions (Gaia's), every star's probabilities their shares
     ns = length(R.members)
@@ -1784,7 +2173,7 @@ end
 
 # The increments of the images `inset` solved alone, with `fit`'s weights, active sets and orders (no iterations): NaN
 # for an image whose group (among `inset`) has no reference match or is singular, with the reason.
-function subset_solve(R, inset, fit, W, Wg)
+function subset_solve(R, inset, fit, W, Wg, solver)
     Θ = fill(NaN, 2R.nt, length(R.names)); why = String[]
     sets = image_groups(R, inset, fit.active, fit.gactive)
     for (k, E) in enumerate(sets.groups)
@@ -1792,7 +2181,7 @@ function subset_solve(R, inset, fit, W, Wg)
             push!(why, "$(join(R.names[E], ", ")): no reference match"); continue
         end
         isempty(sets.stars[k]) && (push!(why, "$(join(R.names[E], ", ")): no stars"); continue)
-        N, b = normal_equations(R, E, W, Wg, fit.active, fit.gactive, sets.stars[k], R.sgroup[first(sets.stars[k])])
+        N, b = normal_equations(R, E, W, Wg, fit.active, fit.gactive, sets.stars[k], R.sgroup[first(sets.stars[k])]; sparse = _sparse_group(R, E, sets.stars[k], solver))
         sol = solve_group(N, b, R.nt, fit.ks[E], fit.kc)
         sol === nothing ? push!(why, "$(join(R.names[E], ", ")): singular") : (Θ[:, E] = sol.Θ)
     end
@@ -1810,7 +2199,7 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
     ne = length(R.names); nt = R.nt; n = length(R.img); mpx = 1000.0
     Σblock = Vector{Union{Nothing, Matrix{Float64}}}(nothing, ne)
     for (k, E) in enumerate(sets.groups), (q, e) in enumerate(E)
-        r = (q - 1) * 2nt .+ (1:2nt); Σblock[e] = fit.Σ[k][r, r]
+        Σblock[e] = _covblock(fit.Σ[k], q, q, nt)
     end
     Bs = [_grid_basis(R, e) for e in 1:ne]
     # the increment at the detector's center (the constant term, the basis being 1 there), over the detector, and its errors
@@ -1823,15 +2212,15 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
     err_rel = fill((NaN, NaN), ne); err_common = fill((NaN, NaN), ne)
     pc = nterms(fit.kc)
     for (k, E) in enumerate(sets.groups)
-        A = zeros(2pc, size(fit.Σ[k], 1))                  # the mean coefficients, cy then cx, from the group's (not its population means)
+        A = zeros(2pc, _covsize(fit.Σ[k]))                 # the mean coefficients, cy then cx, from the group's (not its population means)
         for (q, e) in enumerate(E), a in 1:2, j in 1:pc
             A[(a - 1) * pc + j, (q - 1) * 2nt + (a - 1) * nt + j] = 1 / length(E)
         end
-        SA = fit.Σ[k] * A'; V = A * SA                      # Cov(θ, mean) and the mean's covariance
+        SA = _covmul(fit.Σ[k], Matrix(A')); V = A * SA      # Cov(θ, mean) and the mean's covariance
         for (q, e) in enumerate(E)
             v = map(1:2) do a
-                rows = (q - 1) * 2nt + (a - 1) * nt .+ (1:nt); ca = (a - 1) * pc .+ (1:pc)
-                Σaa = fit.Σ[k][rows, rows]; Saa = SA[rows, ca]; Vaa = V[ca, ca]
+                rows = (q - 1) * 2nt + (a - 1) * nt .+ (1:nt); ca = (a - 1) * pc .+ (1:pc); ra = (a - 1) * nt .+ (1:nt)
+                Σaa = Σblock[e][ra, ra]; Saa = SA[rows, ca]; Vaa = V[ca, ca]
                 rel = mean(dot(Bs[e][g, :], Σaa, Bs[e][g, :]) - 2dot(Bs[e][g, :], Saa, Bs[e][g, 1:pc]) + dot(Bs[e][g, 1:pc], Vaa, Bs[e][g, 1:pc]) for g in 1:GRID^2)
                 com = mean(dot(Bs[e][g, 1:pc], Vaa, Bs[e][g, 1:pc]) for g in 1:GRID^2)
                 (rel, com)
@@ -1862,7 +2251,7 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
     function check(labels)
         out = fill((NaN, NaN), ne)
         for l in unique(labels[.!R.excluded])
-            Θs, why = subset_solve(R, [labels[e] == l && !R.excluded[e] for e in 1:ne], fit, W, Wg)
+            Θs, why = subset_solve(R, [labels[e] == l && !R.excluded[e] for e in 1:ne], fit, W, Wg, ro.solver)
             isempty(why) || (notes[string(l)] = why)
             for e in 1:ne
                 (labels[e] == l && !R.excluded[e] && isfinite(Θs[1, e])) || continue
@@ -1968,9 +2357,10 @@ function star_covariances(R::Registration{D}, sets, fit, st, W) where {D}
     Vx = copy(st.Vx); nt = R.nt
     for (k, E) in enumerate(sets.groups)
         loc = zeros(Int, length(R.names)); for (q, e) in enumerate(E); loc[e] = q; end
-        Σθ = fit.Σ[k]; Pt = size(Σθ, 1); P = 2nt * length(E); nx = Pt - P
+        Σθ = fit.Σ[k]; Pt = _covsize(Σθ); P = 2nt * length(E); nx = Pt - P
         stars = [s for s in sets.stars[k] if isfinite(st.x[s][1])]
         isempty(stars) && continue
+        Σθ isa SparseCov && (_star_covariances_sparse!(Vx, R, Σθ, stars, loc, fit, W); continue)
         ssets = [sort!(unique!([loc[R.img[i]] for i in R.members[s] if fit.active[i] && loc[R.img[i]] > 0])) for s in stars]
         order, bounds = _set_chunks(ssets)
         cmax = maximum(length, bounds); Yb = zeros(Pt, D * cmax); Zb = similar(Yb)
@@ -2003,6 +2393,59 @@ function star_covariances(R::Registration{D}, sets, fit, st, W) where {D}
                 Q = SMatrix{D, D, Float64, D * D}(view(Y, :, r)' * view(Z, :, r))
                 Vx[s] = Vx[s] + Vx[s] * Q * Vx[s]
             end
+        end
+    end
+    return Vx
+end
+
+# star_covariances for a group whose covariance is sparse: each star's Q = Σ_{e,f} M_eᵀ Σ_ef M_f over its images (and the
+# populations' means), from the blocks of the image pairs it is seen in, which share it (each pair once: Σ_fe = Σ_efᵀ).
+# Per-thread buffers, so that a star allocates nothing: a mosaic has millions.
+function _star_covariances_sparse!(Vx, R::Registration{D}, Σθ, stars, loc, fit, W) where {D}
+    nt = R.nt; nx = Σθ.nx; w = 2nt
+    mmax = maximum(s -> length(R.members[s]), stars; init = 1)
+    parts = collect(Iterators.partition(stars, max(1, cld(length(stars), 4 * Threads.nthreads()))))
+    Threads.@threads for part in parts
+        imgs = Vector{Int}(undef, mmax); Y = zeros(w, D * mmax); T = zeros(w, D); Q = zeros(D, D); Yx = zeros(nx, D)
+        for s in part
+            m = 0; fill!(Y, 0.0)
+            for i in R.members[s]
+                (fit.active[i] && loc[R.img[i]] > 0) || continue
+                q = loc[R.img[i]]; G = R.J[i]' * W[i] * _H(R, i); X = _basis(R, i)
+                k = findfirst(==(q), view(imgs, 1:m)); k === nothing && (m += 1; imgs[m] = q; k = m)
+                c0 = (k - 1) * D
+                @inbounds for ax in 1:2, j in 1:nt, d in 1:D; Y[(ax - 1) * nt + j, c0 + d] += X[j] * G[ax, d]; end
+            end
+            fill!(Q, 0.0)
+            for a in 1:m, b in a:m
+                Ya = view(Y, :, (a - 1) * D .+ (1:D)); Yb = view(Y, :, (b - 1) * D .+ (1:D))
+                qa, qb = imgs[a], imgs[b]
+                # T = Σ_ab Y_b (Σ_ab = Σ_baᵀ when stored the other way), then Q += Y_aᵀ T and its transpose for a ≠ b: loops,
+                # not BLAS, whose calls on blocks this small inside the threads cost more than the arithmetic
+                Bk = qa <= qb ? Σθ.blocks[(qa, qb)] : Σθ.blocks[(qb, qa)]; tr_ = qa > qb
+                @inbounds for d in 1:D, r in 1:w
+                    acc = 0.0
+                    if tr_
+                        for c in 1:w; acc += Bk[c, r] * Yb[c, d]; end
+                    else
+                        for c in 1:w; acc += Bk[r, c] * Yb[c, d]; end
+                    end
+                    T[r, d] = acc
+                end
+                @inbounds for d2 in 1:D, d1 in 1:D
+                    acc = 0.0; for r in 1:w; acc += Ya[r, d1] * T[r, d2]; end
+                    Q[d1, d2] += acc; a == b || (Q[d2, d1] += acc)
+                end
+            end
+            if nx > 0                                          # the star's prior on the populations' means
+                Cs = _Cmat(R, s); for a in 1:nx, d in 1:D; Yx[a, d] = Cs[d, a]; end
+                for a in 1:m
+                    Ya = view(Y, :, (a - 1) * D .+ (1:D)); Bx = Ya' * view(Σθ.border, (imgs[a] - 1) * w .+ (1:w), :) * Yx
+                    Q .+= Bx .+ Bx'
+                end
+                Q .+= Yx' * Σθ.corner * Yx
+            end
+            Vx[s] = Vx[s] + Vx[s] * SMatrix{D, D, Float64, D * D}(Q) * Vx[s]
         end
     end
     return Vx

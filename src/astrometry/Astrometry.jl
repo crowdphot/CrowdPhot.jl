@@ -12,8 +12,9 @@ import ..Joint
 import ..Sky
 using ..Joint: TanGrid, world_to_grid, grid_to_world, PolyMap, ImageFootprint, pairs_within, cross_pairs, nearest_within
 import KernelAbstractions as KA
+import Random
 import LinearAlgebra
-using LinearAlgebra: BLAS, LAPACK, cholesky, cholesky!, diag, dot, det, eigen, inv, logdet, mul!, norm, tr, Symmetric, UpperTriangular, issuccess
+using LinearAlgebra: BLAS, LAPACK, cholesky, cholesky!, cond, diag, dot, det, eigen, inv, logdet, lu, mul!, norm, tr, Symmetric, UpperTriangular, issuccess
 import SparseArrays
 import SOFA
 import SpecialFunctions
