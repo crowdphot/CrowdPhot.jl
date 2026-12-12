@@ -25,9 +25,9 @@ using SHA: sha256
 import Tables
 import TOML
 
-# The process's BLAS threads: the count BLAS started with, which `main` keeps before setting one thread for the whole
-# process (the stages parallelize with Julia's threads); a step that runs alone in its process and needs BLAS's own
-# threads (`register`'s factorizations) restores it for its call with `with_blas_threads`.
+# The BLAS threads for a step that runs alone in its process (`register`'s factorizations), which uses them for its
+# call with `with_blas_threads`; `main` sets them, then BLAS to one thread for the whole process, since the stages
+# parallelize with Julia's threads.  Julia's default-pool threads, or BLAS's starting count when a variable sets it.
 const STARTUP_BLAS_THREADS = Ref(1)
 
 function with_blas_threads(f, n)
