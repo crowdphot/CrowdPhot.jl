@@ -44,6 +44,34 @@ The image's starting PSF is chosen by the stage that fits it, `[photometry.image
 on to 45 px (`extended`, `extent`). Its cutoff for the band prior is
 its filter's, from Roman's aperture, its pixel scale, and the filter's short-wavelength edge ([Roman tools](@ref roman)).
 
+### [Roman's extended PSF](@id cli_roman_extended)
+
+These are keys of `[photometry.image.psf]` ([The starting PSF](@ref cli_starting_psf)). A CRDS ePSF file's nodes hold
+the PSF within about 12 px (the newer, empirical ones taper to zero beyond); its extended PSF, one model of the whole
+detector, reaches hundreds of pixels. With `extended` (the default) the reader grafts it onto every node out to
+`extent`, so that a bright star's far wings and spikes are in its model, not left in the data where they raise the
+background and are detected as sources ([`crds_gridded_epsf`](@ref CrowdPhot.Roman.crds_gridded_epsf)). Sources are
+rendered that far only when bright enough for it (`model_rad = "auto"`), and the PSF's flux calibration, within 12 px,
+is unaffected. A PSF file given as `file` gets the image's CRDS ePSF's extended PSF grafted on too, so the CRDS ePSF is
+then read as well ([`graft_extended`](@ref CrowdPhot.Roman.graft_extended)): an STDPSF file (J. Anderson's ePSFs,
+empirical cores reaching about 12.5 px from the star) as a CRDS file's empirical nodes are (kept within 7.5 px, blended
+linearly into the extended PSF out to 12.5 px, the extended PSF scaled to each node's light within 12 px), and an STPSF
+grid, a whole optical model, as an older CRDS file's nodes are: its table kept as it is to half a pixel inside its edge,
+the extended PSF scaled to the same light within that square, blended in over the last half pixel, and alone from the
+table's edge out to `extent` (a grid that reaches `extent` is left as it is). A CRDS file given as `file` gets its own
+extended PSF. The bootstrap grafts the same extended PSF onto the ePSF it builds ([`wings`](@ref cli_bootstrap)), which
+needs the bootstrap's `oversampling` to be the CRDS file's, 4. `extended = false` keeps the nodes as the file stores
+them, as romancal uses them, and a bootstrap's ePSF ends at its `size`.
+
+The extended PSFs of some CRDS files are stored rotated by 180 degrees against their nodes. CrowdPhot decides which from
+the file's description or, when that names no STPSF version, by comparing the two ([`crds_epsf_orientation`](@ref
+CrowdPhot.Roman.crds_epsf_orientation)). When the comparison is unclear, the image fails with an error naming the file,
+and `extended_orientation` decides it, for example `extended_orientation = {"roman_wfi_epsf_0354.asdf" = "rotated"}`. An
+entry applies wherever that file's extended PSF is read: the start, the wings of the bootstrap or of a PSF file, and
+`spike_ratio`'s, in `photometry image` and in `photometry joint`. Each entry is an input of the images that read its
+file, so changing it makes only those images stale. An entry for a file that no image reads is not used, with a warning,
+so a run cut down to some of its images keeps its configuration.
+
 **`spike_ratio`: supported.** With `spike_ratio` among a stage's `columns`, the image also carries its CRDS ePSF's whole
 extended PSF, for the IPC and pixel integration that `[photometry.image.psf]` chooses. The catalog's `spike_ratio` uses
 it to flag the chains of faint sources along bright stars' diffraction spikes beyond the grafted extent

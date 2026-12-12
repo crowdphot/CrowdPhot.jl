@@ -193,6 +193,7 @@ skycell_core
 ```@docs
 crds_gridded_epsf
 crds_extended_epsf
+graft_extended
 crds_epsf_orientation
 is_crds_epsf
 band_limit
