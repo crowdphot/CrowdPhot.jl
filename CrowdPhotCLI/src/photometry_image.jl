@@ -6,7 +6,7 @@
 
 const IMAGE_STAGE_KEYS = ("products", "columns", "backend", "precision", "psf", "loop", "fit", "detection", "psf_refine", "astrometry")
 const PSF_START_KEYS = ("file", "format", "model", "broaden", "band_limit", "spectral_type", "defocus", "ipc", "pixel_integration",
-                        "extended", "extent", "bootstrap", "refine")
+                        "extended", "extent", "extended_orientation", "bootstrap", "refine")
 # Keys of [photometry.image.psf] that moved, and where to
 const PSF_MOVED = Dict("oversampling" => "the model's table (model = {..., oversampling}) or [photometry.image.psf.bootstrap]",
                        "size" => "the model's table (model = {..., size}) or [photometry.image.psf.bootstrap]",
@@ -36,8 +36,8 @@ const BOOTSTRAP_OWNED = Dict("gauge" => "the bootstrap chooses it (:equal_split 
 
 # `[photometry.image.psf]`: the start (a PSF file, an analytic `model`, or the loader's default: Roman's CRDS ePSF, with
 # its choices, or WFC3/IR's STDPSF), `broaden`, `band_limit`, and `[photometry.image.psf.bootstrap]` (present: build the ePSF from the stars).
-# `file` and `broaden` are not among the recorded options: each image's own file and σ are among its inputs, so that a
-# change makes stale only the images it changes.  `[photometry.image.psf.refine]` is `fitting_options`'.
+# `file`, `broaden` and `extended_orientation` are not among the recorded options: each image's own file, σ and
+# orientations are among its inputs, so that a change makes stale only the images it changes.  `[photometry.image.psf.refine]` is `fitting_options`'.
 function psf_start_settings(cfg::Config)
     tn = "photometry.image.psf"
     t = subtable(cfg, tn)
@@ -67,6 +67,17 @@ function psf_start_settings(cfg::Config)
          ipc = setting(t, tn, "ipc", Bool; default = true), pixel_integration = integration, extended = setting(t, tn, "extended", Bool; default = true),
          extent)
     rec = Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
+    # extended_orientation: a CRDS ePSF file's extended PSF's orientation by the file's name, for a file whose orientation
+    # CrowdPhot.Roman.crds_epsf_orientation's rules cannot decide (#68: roman_wfi_epsf_0354.asdf, WFI18 F062)
+    eo = Dict{String, Symbol}()
+    if t !== nothing && haskey(t, "extended_orientation")
+        v, k = t["extended_orientation"], keyname(tn, "extended_orientation")
+        v isa AbstractDict || cli_error("$k must be a table of CRDS ePSF file names, {\"roman_wfi_epsf_0354.asdf\" = \"rotated\"}, not $(repr(v))")
+        for (f, o) in v
+            o in ("stored", "rotated") || cli_error("$k: $(repr(f)) must be \"stored\" or \"rotated\", not $(repr(o))")
+            eo[f] = Symbol(o)
+        end
+    end
     format === nothing || (rec["format"] = format)
     model, model_rec = psf_model_setting(t, tn)
     model === nothing || (rec["model"] = model_rec)
@@ -78,7 +89,7 @@ function psf_start_settings(cfg::Config)
     band_prior = rt !== nothing && setting(rt, "$tn.refine", "band_prior", Bool; default = false)
     band_prior && band_limit === nothing &&
         cli_error("[$tn.refine].band_prior = true applies the PSF's cutoff, and [$tn].band_limit = \"none\" turns it off")
-    return merge(s, (; file, format, model, broaden = broaden_setting(t, tn), band_limit, bootstrap, band_prior)), rec
+    return merge(s, (; file, format, model, broaden = broaden_setting(t, tn), band_limit, bootstrap, band_prior, extended_orientation = eo)), rec
 end
 
 # `model = {profile, ...}`: the profile with its shape (CrowdPhot's analytic PSF types take a FWHM), tabulated as an
@@ -319,8 +330,8 @@ function resolve_images!(s)
     # a Roman image's metadata is read only for its band or detector (a path or a table by band that needs them), or for
     # its epoch, when `columns` asks for `epoch`
     roman_meta = f isa AbstractDict || (f isa String && occursin(r"\{(band|detector)\}", f)) || p.broaden isa AbstractDict || p.band_limit isa AbstractDict ||
-                 p.band_prior || "epoch" in s.columns
-    bands, absent, formats = Set{String}(), String[], Dict{String, String}()
+                 p.band_prior || "epoch" in s.columns || !isempty(p.extended_orientation)
+    bands, absent, formats, oriented = Set{String}(), String[], Dict{String, String}(), Set{String}()
     for im in s.images
         isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
         loader = s.loader == "auto" ? string(CrowdPhot.image_loader(im.path)) : s.loader
@@ -375,7 +386,18 @@ function resolve_images!(s)
         end
         b = p.broaden
         σ = b === nothing ? (0.0, 0.0) : b isa AbstractDict ? get(b, md.band, (0.0, 0.0)) : b
-        r = (; loader, psf, files, broaden = σ)
+        # extended_orientation's entries for the CRDS ePSF files the image reads: a CRDS file as its PSF file, and its CRDS
+        # ePSF when the fit reads it (image_stage_run's condition: the start, the bootstrap's wings, or spike_ratio's)
+        orientations = Pair{String, Symbol}[]
+        if !isempty(p.extended_orientation)
+            names = psf !== nothing && psf.format == "roman" ? [basename(psf.path)] : String[]
+            loader == "roman" && ((p.model === nothing && psf === nothing) || (p.bootstrap !== nothing && p.extended) || "spike_ratio" in s.columns) &&
+                push!(names, basename(roman_references(s.roman, md.meta, ["epsf"])[2]["epsf"]))
+            for n in unique!(names)
+                haskey(p.extended_orientation, n) && (push!(orientations, n => p.extended_orientation[n]); push!(oriented, n))
+            end
+        end
+        r = (; loader, psf, files, broaden = σ, orientations)
         if generic
             bp = image_plane(g.bad_pixels, im, md)
             em = g.errors.source === :map ? image_plane(g.errors.map, im, md) : nothing
@@ -393,6 +415,8 @@ function resolve_images!(s)
         extra = sort!(collect(setdiff(keys(v), bands)))
         isempty(extra) || cli_error("[photometry.image.psf].$k: no image of the run is in band $(join(extra, ", ")) (the run's bands: $(join(sort!(collect(bands)), ", ")))")
     end
+    extra = sort!(collect(setdiff(keys(p.extended_orientation), oriented)))
+    isempty(extra) || cli_error("[photometry.image.psf].extended_orientation: no image of the run reads $(join(extra, ", "))")
     isempty(absent) || cli_error("$(length(absent)) file$(length(absent) > 1 ? "s are" : " is") not found:\n  " * join(absent, "\n  "))
     return out
 end
@@ -423,6 +447,9 @@ function image_stage_inputs(ctx, u)
     end
     # the image's σ of broaden, as a value: changing broaden makes stale only the images whose σ it changes
     r.broaden == (0.0, 0.0) || (inputs["psf broaden"] = "σy $(r.broaden[1]), σx $(r.broaden[2])")
+    for (n, o) in r.orientations
+        inputs["psf extended_orientation $n"] = string(o)
+    end
     a = ctx.settings.astrometry
     return a === nothing ? inputs : merge(inputs, reference_input(a))
 end
@@ -597,7 +624,8 @@ function image_stage_run(ctx, u, dir)
     detector = get(img, :detector, nothing)
     # spike_ratio's wings: the CRDS ePSF's extended PSF (resolve_images! has checked the image is Roman's)
     ext = "spike_ratio" in s.columns ?
-          CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = p.ipc ? "psf" : "psf_noipc", pixel_integration = Symbol(p.pixel_integration)) : nothing
+          CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = p.ipc ? "psf" : "psf_noipc", pixel_integration = Symbol(p.pixel_integration),
+                                             extended_orientation = get(p.extended_orientation, basename(refs["epsf"]), :auto)) : nothing
     ji = CrowdPhot.Joint.JointImage(img.data, img.weight, psf, img.to_sky; band = img.band, img.flux_scale, img.epoch, wings = ext)
     frame = CrowdPhot.Joint.TanGrid([ji])
     dev = device!(ctx)
@@ -610,7 +638,8 @@ function image_stage_run(ctx, u, dir)
     if p.bootstrap !== nothing
         # a Roman image's bootstrap with extended: the CRDS ePSF's extended PSF as its wings, at the bootstrap's oversampling
         wings = roman && p.extended ? CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = p.ipc ? "psf" : "psf_noipc",
-                                                                         pixel_integration = Symbol(p.pixel_integration)) : nothing
+                                                                         pixel_integration = Symbol(p.pixel_integration),
+                                                                         extended_orientation = get(p.extended_orientation, basename(refs["epsf"]), :auto)) : nothing
         wings === nothing || wings.oversampling == (p.bootstrap.kw.oversampling, p.bootstrap.kw.oversampling) ||
             cli_error("image $(im.name): [photometry.image.psf].extended grafts the CRDS extended PSF ($(basename(refs["epsf"])), oversampling " *
                       "$(wings.oversampling[1])) onto the bootstrap's ePSF, of oversampling $(p.bootstrap.kw.oversampling): set " *

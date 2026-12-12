@@ -45,16 +45,19 @@ function plan_input_changes(ctx, rec, plans)
     fh(f) = isfile(f) ? get!(() -> file_hash(f), hashes, f) : "(missing)"
     # a CRDS ePSF's choice of its PSFs, and of spike_ratio's wings, as [photometry.image.psf] gives them now
     p0 = first(psf_start_settings(ctx.cfg))
-    choice = toml_hash(psf_choice(p0)); wchoice = toml_hash(wings_choice(p0))
     now = Dict{String, Any}()
     for k in keys(old)
         if startswith(k, "image ")
             n = k[7:end]
             now[k] = haskey(s.images, n) ? image_hash(rd, s.images[n]) : "(not in [images].list)"
         elseif startswith(k, "psf choice ")
-            now[k] = choice
+            c = get(cal, k[12:end], nothing)
+            now[k] = c === nothing ? old[k] : toml_hash(psf_choice(p0, basename(c["psf"])))
         elseif startswith(k, "wings choice ")
-            now[k] = wchoice
+            c = get(cal, k[14:end], nothing)
+            # a plan made before wings_epsf was recorded: current while extended_orientation is empty, else made again
+            now[k] = c === nothing ? old[k] : haskey(c, "wings_epsf") ? toml_hash(wings_choice(p0, c["wings_epsf"])) :
+                     isempty(p0.extended_orientation) ? toml_hash(wings_choice(p0, "")) : "(the plan records no wings_epsf)"
         elseif k == "register images"
             now[k] = fh(joinpath(rd, "register", "images.parquet"))
         else
@@ -159,9 +162,13 @@ function joint_image(ctx, entry, cal; wings::Bool = false)
         _, refs = roman_references(s.roman, md.meta, wings ? ["epsf"] : String[])
         if wings                                         # which of the file's PSFs: the plan's choice (plan_resolve!)
             c = cal["wings_choice"]
-            k = (refs["epsf"], c["ipc"], c["pixel_integration"])
+            haskey(cal, "wings_epsf") && cal["wings_epsf"] != basename(refs["epsf"]) &&
+                cli_error("image $(entry.name): CRDS gives the ePSF $(basename(refs["epsf"])), and the plan recorded $(cal["wings_epsf"]); rerun plan")
+            o = Symbol(get(c, "extended_orientation", "auto"))
+            k = (refs["epsf"], c["ipc"], c["pixel_integration"], o)
             ext = get!(get!(() -> Dict{Any, Any}(), s.cache, :wings), k) do
-                CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = c["ipc"] ? "psf" : "psf_noipc", pixel_integration = Symbol(c["pixel_integration"]))
+                CrowdPhot.Roman.crds_extended_epsf(refs["epsf"]; psf_subtype = c["ipc"] ? "psf" : "psf_noipc", pixel_integration = Symbol(c["pixel_integration"]),
+                                                   extended_orientation = o)
             end
         end
         load_roman_image(s.roman, path, refs)
@@ -177,7 +184,8 @@ function joint_image(ctx, entry, cal; wings::Bool = false)
     psf_path = joinpath(rd, cal["psf"])
     format = cal["psf_format"]
     choice = format == "roman" ? (c = cal["psf_choice"]; (; spectral_type = c["spectral_type"], defocus = c["defocus"], ipc = c["ipc"],
-                                                          pixel_integration = c["pixel_integration"], extended = c["extended"], extent = c["extent"])) : nothing
+                                                          pixel_integration = c["pixel_integration"], extended = c["extended"], extent = c["extent"],
+                                                          extended_orientation = Dict(basename(psf_path) => Symbol(get(c, "extended_orientation", "auto"))))) : nothing
     psf = read_psf_file(psf_path, format, choice; border = loader == "roman" ? CrowdPhot.Roman.REFERENCE_BORDER : 0)
     offset = get(img, :detector_offset, (0, 0))
     psf = shift_nodes(psf, .-offset)                   # a PSF file's nodes are on the full frame, a subarray's pixels fewer by its offset

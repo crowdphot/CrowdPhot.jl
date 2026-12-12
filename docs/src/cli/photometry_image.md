@@ -264,6 +264,7 @@ with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
 | `pixel_integration` | `"exact"` | Roman, an older CRDS file whose stamps are optical PSFs: the pixel response integrated `"exact"`ly, or as `"box"`, which reproduces romancal |
 | `extended` | `true` | Roman: the CRDS file's extended PSF grafted onto its nodes (the CRDS start, or a CRDS file as `file`) and onto the bootstrap's ePSF, so bright stars are subtracted out to their far wings and spikes (below) |
 | `extent` | `45` | with `extended`, how far the grafted PSF reaches (native px; the older CRDS files' nodes reached 45) |
+| `extended_orientation` | none | Roman: a table from a CRDS ePSF file's name to its extended PSF's orientation, `"stored"` or `"rotated"` (by 180 degrees), for a file whose orientation CrowdPhot cannot decide (below) |
 
 Set at most one of `file` and `model`. With neither, an image starts from its loader's default PSF, which its
 loader's page ([Loaders](@ref cli_loaders)) describes (for Roman, the keys marked Roman choose which
@@ -279,6 +280,15 @@ far only when bright enough for it (`model_rad = "auto"`), and the PSF's flux ca
 unaffected. The bootstrap of a Roman image grafts the same extended PSF onto the ePSF it builds (`wings`, below),
 which needs the bootstrap's `oversampling` to be the CRDS file's, 4. `extended = false` keeps the nodes as the file
 stores them, as romancal uses them, and a bootstrap's ePSF ends at its `size`.
+
+The extended PSFs of some CRDS files are stored rotated by 180 degrees against their nodes. CrowdPhot decides which
+from the file's description or, when that names no STPSF version, by comparing the two
+([`crds_epsf_orientation`](@ref CrowdPhot.Roman.crds_epsf_orientation)). When the comparison is unclear, the image
+fails with an error naming the file, and `extended_orientation` decides it, for example
+`extended_orientation = {"roman_wfi_epsf_0354.asdf" = "rotated"}`. An entry applies wherever that file's extended PSF
+is read: the start, the bootstrap's wings, and `spike_ratio`'s, in this stage and in `photometry joint`. Each entry is
+an input of the images that read its file, so changing it makes only those images stale. An entry for a file that no
+image reads is an error.
 
 **A table by band** need not name every band: an image whose band it lacks starts from its loader's default, and the
 stage says so for each such image. A key that names none of the run's bands is an error, so a misspelled band is not

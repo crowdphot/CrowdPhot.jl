@@ -128,12 +128,15 @@ function plan_settings(cfg::Config)
 end
 
 # The plan's path for image `im`'s PSF, from `[plan].psf` and the image's metadata `md`.
-# A CRDS ePSF file's choice of its PSFs from [photometry.image.psf] (`psf_start_settings`'s): which slice, and whether
-# its extended PSF is grafted on and how far, as the plan records it and `photometry joint` reads the file again
-psf_choice(p) = Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
-                                  "pixel_integration" => string(p.pixel_integration), "extended" => p.extended, "extent" => p.extent)
-# Which of a CRDS ePSF file's extended PSFs are spike_ratio's wings, from the same settings
-wings_choice(p) = Dict{String, Any}("ipc" => p.ipc, "pixel_integration" => string(p.pixel_integration))
+# A CRDS ePSF file's choice of its PSFs from [photometry.image.psf] (`psf_start_settings`'s): which slice, whether its
+# extended PSF is grafted on and how far, and its orientation when extended_orientation has an entry for the file
+# `name`, as the plan records it and `photometry joint` reads the file again
+psf_choice(p, name) = Dict{String, Any}("spectral_type" => p.spectral_type, "defocus" => p.defocus, "ipc" => p.ipc,
+                                        "pixel_integration" => string(p.pixel_integration), "extended" => p.extended, "extent" => p.extent,
+                                        orientation_entry(p, name)...)
+# Which of the CRDS ePSF file `name`'s extended PSFs are spike_ratio's wings, from the same settings
+wings_choice(p, name) = Dict{String, Any}("ipc" => p.ipc, "pixel_integration" => string(p.pixel_integration), orientation_entry(p, name)...)
+orientation_entry(p, name) = haskey(p.extended_orientation, name) ? ("extended_orientation" => string(p.extended_orientation[name]),) : ()
 
 function plan_psf_path(ctx, im, md)
     p = replace(ctx.settings.psf, "{name}" => im.name)
@@ -202,12 +205,14 @@ function plan_resolve!(ctx)
                                 "psf_format" => get!(() -> psf_file_format(psf), fhash, "format " * psf), "map_source" => source)
         # a CRDS ePSF file holds several PSFs: the choice of [photometry.image.psf] is part of what the fit reads
         if cal["psf_format"] == "roman"
-            cal["psf_choice"] = psf_choice(first(psf_start_settings(ctx.cfg)))
+            cal["psf_choice"] = psf_choice(first(psf_start_settings(ctx.cfg)), basename(psf))
             inputs["psf choice $(im.name)"] = toml_hash(cal["psf_choice"])
         end
         # spike_ratio's wings, a Roman image's CRDS ePSF's extended PSF, whatever PSF file the fit reads: which of its PSFs
         if "spike_ratio" in s.columns && loader === :roman
-            cal["wings_choice"] = wings_choice(first(psf_start_settings(ctx.cfg)))
+            # the image's CRDS ePSF, whose orientation entry is the wings', recorded for the plan's staleness check
+            cal["wings_epsf"] = basename(roman_references(first(roman_loader_settings(ctx.cfg)), md.meta, ["epsf"])[2]["epsf"])
+            cal["wings_choice"] = wings_choice(first(psf_start_settings(ctx.cfg)), cal["wings_epsf"])
             inputs["wings choice $(im.name)"] = toml_hash(cal["wings_choice"])
         end
         if mfile !== nothing
