@@ -2,7 +2,7 @@ using CrowdPhot
 using CrowdPhot.Astrometry
 using CrowdPhot.Astrometry: map_frame, friends_of_friends, V2
 using CrowdPhot.Joint: TanGrid, grid_to_world, world_to_grid
-using LinearAlgebra: BLAS, I, diag, norm
+using LinearAlgebra: BLAS, I, Symmetric, cholesky, diag, issuccess, norm
 using Statistics: median
 using StableRNGs: StableRNG
 using Test
@@ -277,6 +277,55 @@ end
     far = merge(m.images[3], (; name = "far", to_sky = (y, x) -> m.images[3].to_sky(y + 5000, x)))
     @test_throws r"can't be tied to the reference: \{far\}" register_images(m.catalogs, [m.images[1], m.images[2], far], m.gaia; maps = [m.maps[1], m.maps[2], nothing],
                                                                             options = AstrometryOptions(snr_min = 20.0))
+end
+
+@testset "Register: an image whose few stars lie in a strip of its detector" begin
+    # NGC 300 (program 1089): a few F062 images on sparse detectors, their stars bunched in part of the detector, passed
+    # the old per-image rank test at high orders; against images with thousands of stars the base fit then looked
+    # singular, and register failed.  Image 7 keeps 30 stars, with 5x the others' errors, in a strip 15% of its height
+    A = CrowdPhot.Astrometry
+    m = mosaic(; ne = 7, n = 20000)
+    c = m.catalogs[7]; keep = findall(y -> 10 <= y <= 70, c.y)[1:30]
+    cats = copy(m.catalogs); cats[7] = merge(map(v -> v[keep], c), (; y_err = fill(0.05, 30), x_err = fill(0.05, 30)))
+    r = register_images(cats, m.images, m.gaia; maps = m.maps)
+    @test r.report.own_orders[7] <= 3
+    @test maxerr(r, merge(m, (; catalogs = cats))) < 0.05
+    # the relative pivots don't depend on the coefficients' scales: two well-conditioned blocks a factor 1e12 apart in
+    # weight are solvable, a dependent column is not
+    rng = StableRNG(3); B1 = randn(rng, 4, 8); B2 = randn(rng, 4, 8)
+    N = zeros(8, 8); N[1:4, 1:4] = 1e8 * B1 * B1'; N[5:8, 5:8] = 1e-4 * B2 * B2'
+    @test A._relpivot(cholesky(Symmetric(N)).U, diag(N)) > A.SINGULAR_TOL
+    X = randn(rng, 3, 8); X = [X; X[1:1, :] + X[2:2, :]]; S = X * X' + 1e-14I
+    F = cholesky(Symmetric(S); check = false)
+    @test !issuccess(F) || A._relpivot(F.U, diag(S)) < A.SINGULAR_TOL
+    # a singular group reports the first image coefficient that makes it so, even when the factorization fails later, at
+    # a population's mean without information: image 1's order-1 term, nearly its constant
+    M = randn(rng, 13, 40); N = M * M'
+    N[2, :] .= 0.5 .* N[1, :]; N[:, 2] .= 0.5 .* N[:, 1]; N[2, 2] = 0.25 * N[1, 1] * (1 + 1e-13); N[13, :] .= 0; N[:, 13] .= 0
+    w = Ref{Union{Nothing, Tuple{Int, Int}}}(nothing)
+    @test A.solve_group(N, randn(rng, 13), 3, [1, 1], 1; weak = w) === nothing && w[] == (1, 1)
+end
+
+@testset "Register: an image whose stars are all clipped" begin
+    # NGC 300 again: clipping took every shared star from images that had a few, and the next solve was singular.  Image
+    # 7's 6 stars are each 0.5 px off: all are clipped, and it takes the group's common part alone, with a warning
+    m = mosaic(; ne = 7); c = m.catalogs[7]; rng = StableRNG(9)
+    c7 = map(v -> v[round.(Int, range(1, length(c.y); length = 6))], c)
+    cats = copy(m.catalogs); cats[7] = merge(c7, (; y = c7.y .+ 0.5 .* randn(rng, 6), x = c7.x .+ 0.5 .* randn(rng, 6)))
+    r = register_images(cats, m.images, m.gaia; maps = m.maps)
+    @test r.report.own_orders == [1, 1, 1, 1, 1, 1, -1] && r.report.orders[7] == r.report.common_order
+    @test any(w -> occursin("image img7: after clipping, none of its stars ties it to the reference", w), r.report.warnings)
+    @test maximum(maximum(hypot((r.maps[e](y, x) .- m.truth[e](y, x))...) for (y, x) in zip(m.catalogs[e].y, m.catalogs[e].x)) for e in 1:6) < 0.02
+    # a pair of images joined to the rest by two stars, which clipping takes (both 0.5 px off in the pair), and by six
+    # stars only the pair sees: tied too weakly at first (the back-off), then cut off with no reference star of its own
+    rng = StableRNG(11); c = m.catalogs[7]; br = findall(>(23.0), c.mag_F158)[1:2]
+    yb = c.y[br] .+ 0.5 .* randn(rng, 2); xb = c.x[br] .+ 0.5 .* randn(rng, 2)
+    yp = 50 .+ 300 .* rand(rng, 6); xp = 50 .+ 300 .* rand(rng, 6); f = fill(10^(-0.4 * (22 - 30)), 6)
+    pair() = (; y = [yb; yp] .+ 0.01 .* randn(rng, 8), x = [xb; xp] .+ 0.01 .* randn(rng, 8), y_err = fill(0.01, 8), x_err = fill(0.01, 8), xy_cov = zeros(8),
+              flux_F158 = [c.flux_F158[br]; f], flux_err_F158 = [c.flux_err_F158[br]; f ./ 1000], mag_F158 = [c.mag_F158[br]; fill(22.0, 6)])
+    r = register_images([m.catalogs[1:6]; pair(); pair()], [m.images; merge(m.images[7], (; name = "img8"))], m.gaia; maps = [m.maps; m.maps[7]])
+    @test r.report.own_orders[7:8] == [-1, -1] && count(w -> occursin("none of its stars ties it to the reference", w), r.report.warnings) == 2
+    @test maximum(maximum(hypot((r.maps[e](y, x) .- m.truth[e](y, x))...) for (y, x) in zip(m.catalogs[e].y, m.catalogs[e].x)) for e in 1:6) < 0.02
 end
 
 @testset "Register: nested held-out solves" begin

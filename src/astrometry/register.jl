@@ -10,6 +10,13 @@ const SCHUR_CHUNK = 512          # stars per Schur update
 const SCHUR_MINSET = 256         # an image set with this many stars gets chunks of its own
 const STAR_CHUNK = 256           # stars per part of a threaded sum: fixed, so that the sums do not depend on the threads
 const GRID = 17                  # points per side of the detector grid the maps are compared on
+# Each coefficient's relative pivot, the share of its information that the coefficients before it don't explain
+# (`_relpivot`): an order is solvable for an image when each term keeps at least SOLVABLE_TOL beyond the lower terms
+# (stars bunched in a strip or corner of the detector can't fix the higher terms), and a solve is singular below
+# SINGULAR_TOL.  Unlike a ratio of pivots, it doesn't depend on the coefficients' scales, so that one lightly weighted
+# image can't make a whole group look singular (NGC 300: a few F062 images on sparse detectors did)
+const SOLVABLE_TOL = 1e-6
+const SINGULAR_TOL = 1e-10
 
 """
     RegisterOptions(; common_max_order = nothing, crossmatch_rad = 0.1, max_solves = 8, exclude = String[],
@@ -113,6 +120,8 @@ _H(R::Registration{4}, i) = (τ = R.tau[i]; SMatrix{2, 4, Float64, 8}(1, 0, 0, 1
 # The position block of a star's unknowns, where the reference's floor goes.
 _posblock(::Registration{2}) = I2
 _posblock(::Registration{4}) = SMatrix{4, 4, Float64, 16}(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+# The least relative pivot of the first m coefficients: U is the Cholesky factor of A, and dA the diagonal of A.
+_relpivot(U, dA, m = length(dA)) = minimum((dA[i] > 0 ? abs2(U[i, i]) / dA[i] : 0.0 for i in 1:m); init = Inf)
 # L with L Lᵀ = S⁻¹, for the symmetric positive definite S (upper triangular: the inverse of S's Cholesky factor U).
 _chol_inv(S::SMatrix) = typeof(S)(inv(cholesky(Symmetric(S)).U))
 # S's inverse, or `nothing` when S is not positive definite.
@@ -380,10 +389,12 @@ coefficients sum to zero over the images that have it (the last one's is minus t
 common to the images stays what their maps made it: only the reference constrains it, and only up to `kc`.  Returns
 the increments (2nt x images, zero above each image's order), the populations' means `ξ` (the unknowns after the
 images', with stars' motions), and with `cov` the covariance of them all (the increments on the same layout, the means
-last); `nothing` when singular.  `work`, a matrix at least the system's size, holds the reduced system
-(overwritten), so that repeated solves need not allocate it.
+last); `nothing` when singular, and then with `weak` (a `Ref`) the first coefficient that makes it so, as (the image's
+place among the group's, its term's order), or `nothing` when that coefficient is not an image's own (a common one, a
+population's mean).  `work`, a matrix at least the system's size, holds the reduced system (overwritten), so that
+repeated solves need not allocate it.
 """
-function solve_group(N, b, nt, ks, kc; cov::Bool = false, work = nothing)
+function solve_group(N, b, nt, ks, kc; cov::Bool = false, work = nothing, weak = nothing)
     ne = length(ks); K = findfirst(k -> nterms(k) == nt, 0:MAX_ORDER) - 1; to = term_orders(K)
     P = 2nt * ne; Pt = length(b); nx = Pt - P                  # with stars' motions, the populations' means last
     var(k, a, j) = (k - 1) * 2nt + (a - 1) * nt + j
@@ -417,8 +428,18 @@ function solve_group(N, b, nt, ks, kc; cov::Bool = false, work = nothing)
         mul!(Nr, Nfp, G, 1.0, 1.0); mul!(Nr, G', Nfp', 1.0, 1.0); mul!(Nr, G', NppG, 1.0, 1.0)
         br .+= G' * b[piv]
     end
+    dA = diag(Nr)                                                       # before the factorization overwrites it
     F = cholesky!(Symmetric(Nr); check = false)
-    (issuccess(F) && minimum(abs2, diag(F.U)) > 1e-13 * maximum(abs2, diag(F.U))) || return nothing
+    if !(issuccess(F) && _relpivot(F.U, dA) > SINGULAR_TOL)
+        if weak !== nothing
+            # the first relative pivot below SINGULAR_TOL among those factored, else the column the factorization failed at
+            done = issuccess(F) ? f : F.info - 1
+            i = something(findfirst(i -> !(dA[i] > 0 && abs2(F.U[i, i]) / dA[i] > SINGULAR_TOL), 1:done), F.info)
+            c = free[i]; q = (c - 1) ÷ 2nt + 1; o = to[(c - 1) % nt + 1]
+            weak[] = c <= P && o <= ks[q] ? (q, o) : nothing
+        end
+        return nothing
+    end
     φ = F \ br
     θ = zeros(Pt); θ[free] = φ; isempty(piv) || (θ[piv] = G * φ)
     Θ = reshape(θ[1:P], 2nt, ne); ξ = θ[(P + 1):Pt]
@@ -666,13 +687,14 @@ function image_groups(R, inset, active, gactive)
 end
 
 # The highest order (up to K) image e's increment can be solved for from its detections `dets`: at least as many as
-# the order's terms, and its design not rank-deficient (stars on a line, say); -1 with none.
+# the order's terms, spread so that each term keeps SOLVABLE_TOL of its information beyond the lower terms (not on a
+# line, nor bunched in a strip or a corner); -1 with none.
 function solvable_order(R, dets, K)
     for k in K:-1:0
         p = nterms(k); length(dets) >= p || continue
-        Xk = view(R.X, 1:p, dets); G = Symmetric(Xk * Xk')
-        F = cholesky(G; check = false)
-        issuccess(F) && minimum(abs2, diag(F.U)) > 1e-13 * maximum(abs2, diag(F.U)) && return k
+        Xk = view(R.X, 1:p, dets); G = Xk * Xk'
+        F = cholesky(Symmetric(G); check = false)
+        issuccess(F) && _relpivot(F.U, diag(G)) > SOLVABLE_TOL && return k
     end
     return -1
 end
@@ -689,6 +711,43 @@ function constraining(R, active, gactive; skip_fold = -1)
     return out
 end
 
+# Each image's highest order, up to `ks`, that the active stars can fix (those `drop(s)` leaves out): what its
+# own stars fix (`solvable_order`), and in a part of its group that clipping or the fold cut off from the rest (images
+# joined only by stars among themselves), no more than that part's reference stars fix, since nothing else fixes all its
+# images moving alike.  -1 when none fix it: the image then takes its group's common part alone.  The part with the most
+# reference stars is the group's own, whose common part the reference fixes up to the common order; above that order
+# the zero-sum constraint ties every part to it.  `gimg` is each image's group (0 for an excluded image).
+function fixable_orders(R, ks, active, gactive, gimg; drop = s -> false)
+    ne = length(R.names); parent = collect(1:ne)
+    root(i) = (while parent[i] != i; parent[i] = parent[parent[i]]; i = parent[i]; end; i)
+    dets = [Int[] for _ in 1:ne]; refd = [Int[] for _ in 1:ne]          # each image's constraining detections, those of reference stars
+    for (s, m) in enumerate(R.members)
+        drop(s) && continue
+        hasg = R.ref[s] > 0 && gactive[s]
+        count(i -> active[i], m) + hasg >= 2 || continue
+        e0 = 0
+        for i in m
+            active[i] || continue
+            e = R.img[i]; push!(dets[e], i); hasg && push!(refd[e], i)
+            e0 == 0 ? (e0 = e) : ((a, b) = (root(e0), root(e)); a == b || (parent[max(a, b)] = min(a, b)))
+        end
+    end
+    k = [gimg[e] == 0 || ks[e] < 0 ? ks[e] : solvable_order(R, dets[e], ks[e]) for e in 1:ne]
+    parts = Dict{Tuple{Int, Int}, Vector{Int}}()                         # (group, root) => its images
+    for e in 1:ne; gimg[e] > 0 && k[e] >= 0 && push!(get!(() -> Int[], parts, (gimg[e], root(e))), e); end
+    nref(E) = sum(e -> length(refd[e]), E)
+    for g in unique(first.(keys(parts)))
+        ps = [E for ((gg, _), E) in parts if gg == g]; length(ps) > 1 || continue
+        main = argmax(E -> (nref(E), length(E)), ps)
+        for E in ps
+            E === main && continue
+            r = solvable_order(R, reduce(vcat, (refd[e] for e in E)), R.K)
+            for e in E; k[e] = min(k[e], r); end
+        end
+    end
+    return k
+end
+
 # ------------------------------------------------------------------------------------------------------- the fit
 
 """
@@ -696,7 +755,10 @@ The iterated fit at the orders `ks` (per image) with the common part above `kc` 
 solve's exact positions, the error model (`fit_error_terms`) and clipping (`clip_pass`) alternate until a pass drops at
 most `clip_tol` of the detections still in, and of the reference stars (at least one).  Repeat until a solve's passes
 change the active sets that little and the error terms by under 3 % (or 0.2 mpx; the scale 2 %), then solve once more
-at the settled weights, up to `max_solves` solves.  After each solve, a linearization farther than LINEARIZATION_TOL
+at the settled weights, up to `max_solves` solves.  Each solve takes each image at its order in `ks` or, where clipping
+has left too few stars to fix that, the highest they can (`fixable_orders`); a solve that is still singular takes the
+image whose own coefficient made it so below that term's order, and solves again.  The fit returns the orders of its
+last solve as `ks`.  After each solve, a linearization farther than LINEARIZATION_TOL
 from the exact positions is redone there and the solve repeated.  With stars' motions, the populations of the motions
 (`motion_prior!`) are fitted again after each solve, and they too must settle (`prior_change`).  `fixed` (floors, kg,
 vg, active, gactive, prior) only solves; `start` begins there instead of at 5 mpx floors with nothing clipped.
@@ -716,7 +778,9 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
     terms = (; detection_floor = o.detection_floor, scale = o.reference_scale && !fewref, floor = o.reference_floor && !fewref)
     κ = trunc_kappa(o.clip); ng0 = count(>(0), R.ref)
     few(a, g, na, gn) = count(a .& .!na) <= o.clip_tol * count(a) && count(g .& .!gn) <= max(1, o.clip_tol * ng0)
-    solves = 0; relin = 0; Θ = copy(R.Θlin); u = nothing; lerr = 0.0; prev = nothing; em = get(s0, :error_model, :held)
+    solves = 0; relin = 0; Θ = copy(R.Θlin); u = nothing; lerr = 0.0; prev = nothing; em = get(s0, :error_model, :held); kq = ks
+    gimg = zeros(Int, ne); for (g, E) in enumerate(sets.groups), e in E; gimg[e] = g; end
+    kmax = copy(ks); weak = Ref{Union{Nothing, Tuple{Int, Int}}}(nothing)      # the orders, lowered where a solve was singular
     # `normals` (each group's normal equations at s0's weights, when given) stand in for the first solve's; the last
     # solve's are kept (with `keep_normals`) while no re-linearization has followed them, and with `cov` its systems,
     # for the covariance once the fit is done
@@ -730,11 +794,18 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
         W, Wg = _weights(R, floors, kg, vg)
         Θ = copy(R.Θlin)                                                 # the excluded images stay where they are
         ξs = Vector{Vector{Float64}}(undef, length(sets.groups))
+        kq = fixable_orders(R, kmax, active, gactive, gimg)
         for (k, E) in enumerate(sets.groups)
             N, b = Ns === nothing ? normal_equations(R, E, W, Wg, active, gactive, sets.stars[k], k; out = nbuf[k]) : Ns[k]
             nbuf[k] = parent(N); (wbuf[k] === nothing || size(wbuf[k], 1) < size(N, 1)) && (wbuf[k] = similar(parent(N)))
-            sol = solve_group(N, b, R.nt, ks[E], kc; work = wbuf[k])
-            sol === nothing && return nothing
+            sol = solve_group(N, b, R.nt, kq[E], kc; work = wbuf[k], weak)
+            # singular (images tied to the rest by too few stars, say): the image whose own coefficient made it so is taken
+            # below that term's order, for this solve and those after, until it is not
+            while sol === nothing
+                weak[] === nothing && return nothing
+                e = E[weak[][1]]; kq[e] = kmax[e] = weak[][2] - 1
+                sol = solve_group(N, b, R.nt, kq[E], kc; work = wbuf[k], weak)
+            end
             Θ[:, E] = sol.Θ; ξs[k] = sol.ξ
             last[k] = keep_normals || cov ? (N, b) : nothing
         end
@@ -773,9 +844,9 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
     end
     set_prior!(R, prior)
     # the covariance of the last solve (its systems as solved, at the linearization they were built at)
-    Σs = cov ? [solve_group(N, b, R.nt, ks[E], kc; cov = true).Σ for ((N, b), E) in zip(last, sets.groups)] : Vector{Any}(nothing, length(sets.groups))
+    Σs = cov ? [solve_group(N, b, R.nt, kq[E], kc; cov = true).Σ for ((N, b), E) in zip(last, sets.groups)] : Vector{Any}(nothing, length(sets.groups))
     normals = keep_normals && all(!isnothing, last) ? last : nothing
-    return (; Θ, Σ = Σs, ks, kc, floors, kg, vg, active, gactive, u, solves, relin, lin_error = lerr, error_model = em, prior, normals)
+    return (; Θ, Σ = Σs, ks = kq, kc, floors, kg, vg, active, gactive, u, solves, relin, lin_error = lerr, error_model = em, prior, normals)
 end
 
 # ------------------------------------------------------------------------------------------------------ stars' motions
@@ -1065,11 +1136,11 @@ function _nested_solve!(N, b, T, ends, B)
     TN = view(N, 1:F, 1:Pt); permutedims!(TN, NT, (2, 1))
     A = view(B, 1:F, 1:F); mul!(A, TN, T)                      # Tᵀ N T, in B's corner (N T is no longer needed)
     bt = T' * b
+    dA = diag(A)                                               # before the factorization overwrites it
     _, info = LAPACK.potrf!('U', A)
-    d = abs2.(diag(A))
     return map(ends) do m
         m == 0 && return zeros(Pt)
-        ((info == 0 || m < info) && minimum(view(d, 1:m)) > 1e-13 * maximum(view(d, 1:m))) || return nothing
+        ((info == 0 || m < info) && _relpivot(A, dA, m) > SINGULAR_TOL) || return nothing
         U = UpperTriangular(view(A, 1:m, 1:m))
         T[:, 1:m] * (U \ (U' \ bt[1:m]))
     end
@@ -1086,10 +1157,14 @@ at a time, each group's system less the fold's stars solved for every candidate 
 (`_nested_solve!`); the held-out stars are scored with the solve's maps and its populations' means.  `normals`, each
 group's normal equations over all its stars at the base fit, when the base fit kept them.
 """
-function choose_orders(R, sets, base, caps, o, kcmax; fixed_order = nothing, normals = nothing, warn! = msg -> nothing)
+function choose_orders(R, sets, base, o, kcmax; fixed_order = nothing, normals = nothing, warn! = msg -> nothing)
     ne = length(R.names); K = R.K; nt = R.nt; to = term_orders(K)
     W, Wg = _weights(R, base.floors, base.kg, base.vg)
-    fcaps = [let c = constraining(R, base.active, base.gactive; skip_fold = f); [solvable_order(R, c[e], K) for e in 1:ne] end for f in 0:(FOLDS - 1)]
+    caps = base.ks                                      # the orders the base fit's stars, after its clipping, can fix
+    gimg = zeros(Int, ne); for (g, E) in enumerate(sets.groups), e in E; gimg[e] = g; end
+    # per fold, what the held-out systems can fix: the own orders' keep the fold's reference stars, the common order's don't
+    fcaps(refs) = [min.(fixable_orders(R, fill(K, ne), base.active, base.gactive, gimg; drop = s -> R.sfold[s] == f && (refs || R.ref[s] == 0)), caps) for f in 0:(FOLDS - 1)]
+    ocaps = fcaps(false); ccaps = fcaps(true)
     Ns = normals === nothing ? [normal_equations(R, E, W, Wg, base.active, base.gactive, sets.stars[k], k) for (k, E) in enumerate(sets.groups)] : normals
     prior = R.pstate
     # one pass: per fold, per group, the system less the fold's stars (with `refs`, its reference stars too) in a buffer,
@@ -1132,7 +1207,7 @@ function choose_orders(R, sets, base, caps, o, kcmax; fixed_order = nothing, nor
     cdet = constraining(R, base.active, base.gactive)
     clip2 = o.clip^2
     if fixed_order === nothing
-        own_blocks(f, E) = _own_blocks(nt, K, fcaps[f + 1][E])
+        own_blocks(f, E) = _own_blocks(nt, K, ocaps[f + 1][E])
         ok, Θc, ξc = pass(K + 1, own_blocks, false)
         L = [fill(NaN, length(cdet[e]), K + 1) for e in 1:ne]; cand = copy(ok)
         for k in 0:K
@@ -1152,6 +1227,7 @@ function choose_orders(R, sets, base, caps, o, kcmax; fixed_order = nothing, nor
         end
         how = [R.excluded[e] ? :excluded : picks[e].order === nothing ? :fallback : :auto for e in 1:ne]
         for e in findall(==(:fallback), how)
+            caps[e] < 0 && continue                     # nothing ties it to the reference: warned of after the final fit
             warn!("image $(R.names[e]): no order could be scored on its held-out detections: its own order 0, not chosen by held-out stars")
         end
         ks = [R.excluded[e] ? 0 : min(something(picks[e].order, 0), caps[e]) for e in 1:ne]
@@ -1165,7 +1241,7 @@ function choose_orders(R, sets, base, caps, o, kcmax; fixed_order = nothing, nor
     rs = [s for s in eachindex(R.members) if R.ref[s] > 0 && base.gactive[s]]
     Lc = fill(NaN, length(rs), length(kcs)); candc = trues(length(kcs))
     if length(kcs) > 1
-        common_blocks(f, E) = _common_blocks(nt, K, [min(ks[e], fcaps[f + 1][e]) for e in E], kcs)
+        common_blocks(f, E) = _common_blocks(nt, K, [min(ks[e], ccaps[f + 1][e]) for e in E], kcs)
         okc, Θc, ξc = pass(length(kcs), common_blocks, true)
         candc .= okc
         for (c, kc) in enumerate(kcs)
@@ -1450,12 +1526,23 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
         throw(ArgumentError(nr < FEW_STARS ? "the registration is singular: its frame rests on $nr reference star$(nr == 1 ? "" : "s"), too few to fix it (a lower snr_min, a fainter g_max or a smaller isolation finds more)" :
                                              "the registration is singular at the images' highest orders: too few stars or reference matches"))
     end
-    ch = choose_orders(R, sets, base, caps, o, kcmax; fixed_order, normals = base.normals, warn!)
+    ch = choose_orders(R, sets, base, o, kcmax; fixed_order, normals = base.normals, warn!)
     # the final fit: its first solve from the base fit's normal equations (the same weights; they hold every order)
     fit = (ch.ks == ks0 && ch.kc == kcmax) ? registration_fit(R, sets, ch.ks, ch.kc, o, ro, held; fixed = base, cov = true, normals = base.normals) :
           registration_fit(R, sets, ch.ks, ch.kc, o, ro, held; start = base, cov = true, normals = base.normals, warn!)
     base = merge(base, (; normals = nothing))
     fit === nothing && throw(ArgumentError("the registration is singular at the chosen orders"))
+    # images whose stars clipping left unable to fix their order: each solve took them lower (`fixable_orders`)
+    for e in findall(<(0), fit.ks)
+        excluded[e] && continue
+        warn!("image $(names[e]): after clipping, none of its stars ties it to the reference, directly or through other images, so its own stars " *
+              "don't measure its increment, and it takes the group's common part alone, on top of " *
+              (maps[e] === nothing ? "its file WCS: it has no map from photometry image, so it is not registered. Leave it out of the run ([images].list), or loosen the star cuts" :
+                                     "its map from photometry image"))
+    end
+    low = fixed_order === nothing ? Int[] : [e for e in 1:ne if !excluded[e] && 0 <= fit.ks[e] < fixed_order]
+    isempty(low) || warn!("order $fixed_order is fixed, but clipping left $(length(low)) image$(length(low) == 1 ? "" : "s") too few stars for it, solved at lower orders: " *
+                          join(("$(names[e]) ($(fit.ks[e]))" for e in low[1:min(end, 10)]), ", ") * (length(low) > 10 ? ", ..." : ""))
 
     # 7. the excluded images, each against its stars' positions from the solve and the reference
     W, Wg = _weights(R, fit.floors, fit.kg, fit.vg)

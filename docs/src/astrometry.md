@@ -205,7 +205,14 @@ by its position covariance from the catalog (`x_err`, `y_err`, `xy_cov`), and ea
 
 Each image's increment gets its own polynomial order, chosen by [the rule every astrometric fit
 uses](@ref cli_astrometry_order) from 0 to `max_order`, unless `order` fixes it. A first fit, with each image at
-`max_order` (or the highest order it can be solved for), settles the error model and the clipping. Then each candidate
+`max_order` (or the highest order it can be solved for), settles the error model and the clipping. An image can be
+solved for an order when it has at least as many stars shared with other images or the reference as the order has
+terms, spread over enough of the detector that each term adds information the lower ones don't. Stars on a line, or
+bunched in one corner or a narrow strip, can't fix the higher terms. Clipping can take away some of an image's stars
+after its order was chosen. Each solve then takes it at the highest order its remaining stars can fix. Images that
+clipping cuts off from the rest of their group, joined only by stars among themselves, can move together by anything
+their own reference stars don't fix, so they take at most the order those fix. An image that nothing ties to the
+reference any more takes the group's common part alone, with a warning. Then each candidate
 order is solved and scored on how well it fits held-out stars, and each image takes its order by that rule. Reference
 stars are never held out in this step, since they anchor every solve. The final fit uses the chosen orders: each
 image's own, and the order of the common part, which is chosen in the same way ([below](@ref register_common)).

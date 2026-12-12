@@ -156,7 +156,8 @@ function register_run(ctx, u, dir)
     rec = Dict{String, Any}(
         "exclude" => s.register.exclude, (s.exclude_file === nothing ? () : ("exclude_file" => s.exclude_file,))...,
         "orders" => Dict{String, Any}(names[e] => rp.orders[e] for e in 1:n),
-        # each image's own order (chosen by its held-out detections), below the final one where the common order is higher
+        # each image's own order (chosen by its held-out detections), below the final one where the common order is higher;
+        # -1 for an image clipping left with no star to fix one (it takes the common part alone)
         "own_orders" => Dict{String, Any}(names[e] => rp.own_orders[e] for e in 1:n),
         "order_choice" => Dict{String, Any}(names[e] => string(rp.order_choice[e]) for e in 1:n),
         "heldout_loss" => Dict{String, Any}(names[e] => rp.cv[e] for e in 1:n if !all(isnan, rp.cv[e])),
