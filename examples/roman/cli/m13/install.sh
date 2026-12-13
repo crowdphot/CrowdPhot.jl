@@ -67,7 +67,8 @@ STATUS="$(mktemp -d)"; trap 'rm -rf "$STATUS"' EXIT
 lane() { { "$2" 2>&1; echo $? > "$STATUS/$1"; } | while IFS= read -r line; do printf '[%s] %s\n' "$1" "$line"; done; }
 
 echo "== $(date -u) installing the M13 example's software, from $REPO at $(git -C "$REPO" rev-parse --short HEAD)"
-lane julia julia_lane & lane python python_lane & wait
+# the lanes by PID: a bare `wait` (bash 5.1 and later) also waits for the log's tee, which runs until the script ends
+lane julia julia_lane & pj=$!; lane python python_lane & pp=$!; wait "$pj" "$pp"
 
 ok=yes
 for l in julia python; do
