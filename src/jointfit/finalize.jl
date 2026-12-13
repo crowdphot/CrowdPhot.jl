@@ -6,7 +6,8 @@
 # principal submatrix of the Gauss-Newton H with a last.  The Cholesky factor's last block
 # gives a's Schur complement, whose inverse is a's covariance with those neighbors
 # marginalized.  `k = 0` is the own block only.  H sums every image's information, so a band's
-# flux error is the joint (all-exposure) error of that band.  Host side, threaded over sources,
+# flux error is the joint (all-exposure) error of that band.  The factoring is host side (the
+# neighbors and blocks are gathered where H is: `marginal_covariances`), threaded over sources,
 # with a hand-written Cholesky: at these sizes (L <= (k+1)P, median ~40) it is as fast as LAPACK
 # per matrix, and LAPACK called from many threads stopped scaling past ~4 tasks even with one
 # BLAS thread (51 ms with 17 BLAS threads, 11 ms with 1, 2 ms hand-written; 6326 sources, 18 threads).
@@ -27,21 +28,24 @@ end
 HostH(lin::Linearization) = HostH(Array(lin.Hd), Array(lin.Ho), Array(lin.D), Array(lin.hdiag), Array(lin.pat.ptr), Array(lin.pat.nbr),
                                   Array(lin.pat.cptr), Array(lin.pat.cslot), Array(lin.pat.row))
 
-# The slot of H[a, b]: `(q, swap)`, q = 0 for the own block (a == b), -1 where the pair has no slot, else its `Ho` slot,
-# whose rows are b's parameters when `swap`.  Type-stable, unlike `hblock`'s view, transposed view or `nothing`, which
-# boxed one allocation per lookup in `marginal_covariances` (45 per source at k = 8: 1.7 GB in a 729k-source tile)
-function _hslot(h::HostH, a, b)
+# The slot of H[a, b] in the pattern (`ptr`, `nbr`: rows sorted): `(q, swap)`, q = 0 for the own block (a == b), -1 where
+# the pair has no slot, else its `Ho` slot, whose rows are b's parameters when `swap`.  A bisection that kernels can run.
+@inline function _slot(ptr, nbr, a, b)
     a == b && return (0, false)
     i, j = minmax(a, b)
-    r = h.ptr[i]:(h.ptr[i + 1] - 1)
-    k = searchsortedfirst(view(h.nbr, r), j)
-    (k <= length(r) && h.nbr[r[k]] == j) || return (-1, false)
-    return (Int(r[k]), a > b)
+    lo = Int(ptr[i]); hi = Int(ptr[i + 1]) - 1
+    while lo <= hi
+        mid = (lo + hi) >>> 1
+        v = nbr[mid]
+        v == j && return (mid, a > b)
+        v < j ? (lo = mid + 1) : (hi = mid - 1)
+    end
+    return (-1, false)
 end
 
 "Equilibrated block H[a, b] (rows a's parameters), or `nothing` if the pair has no slot."
 function hblock(h::HostH, a, b)
-    q, swap = _hslot(h, a, b)
+    q, swap = _slot(h.ptr, h.nbr, a, b)
     q == 0 && return view(h.Hd, :, :, a)
     q < 0 && return nothing
     B = view(h.Ho, :, :, q)
@@ -49,79 +53,142 @@ function hblock(h::HostH, a, b)
 end
 
 """
-    marginal_covariances(h::HostH; k = 8) -> Array (P x P x N)
+    marginal_covariances(lin::Linearization; k = 8, batch_bytes = 2^28) -> Array (P x P x N)
+    marginal_covariances(h::HostH; k = 8, batch_bytes = 2^28)
 
 Covariance of every source's parameters with the `k` most strongly coupled neighbors
 marginalized: `Σ[:, :, a]` is source `a`'s block (NaN in the rows and columns of parameters
-without data).  The blocks are factored in at least Float64 whatever the element type of `h`:
-in Float32, nearly singular blocks of close blends gave errors off by up to ~10⁴ (host-side
-work, so the precision costs nothing measurable).
+without data).  The blocks are factored in at least Float64 whatever the element type of H:
+in Float32, nearly singular blocks of close blends gave errors off by up to ~10⁴.
+
+Where H is (the device, or the host for a `HostH`), each source's neighbors are chosen and the blocks
+of its submatrix gathered, in H's type, in batches of at most `batch_bytes` of blocks; the host factors
+each batch.  The host so holds one batch, never H (whose host copy was most of a 729k-source tile's
+memory peak), and the Float64 work stays on the host, which every backend has (Metal has no Float64).
 """
-function marginal_covariances(h::HostH{T}; k::Integer = 8) where {T}
-    F = promote_type(T, Float64)
-    P, N = size(h.D)
+marginal_covariances(lin::Linearization; k::Integer = 8, batch_bytes::Integer = 2^28) =
+    _marginal_covariances(KA.get_backend(lin.Ho), lin.Hd, lin.Ho, lin.D, lin.hdiag, lin.pat; k, batch_bytes)
+marginal_covariances(h::HostH; k::Integer = 8, batch_bytes::Integer = 2^28) = _marginal_covariances(KA.CPU(), h.Hd, h.Ho, h.D, h.hdiag, h; k, batch_bytes)
+
+# Insert neighbor j with score s into column i of the descending top-k lists (nb, sc) holding cnt entries.
+@inline function _topk_push!(nb, sc, i, cnt, k, j, s)
+    (s > 0 && (cnt < k || (k > 0 && s > sc[k, i]))) || return cnt
+    pos = cnt < k ? (cnt += 1) : k
+    while pos > 1 && sc[pos - 1, i] < s
+        sc[pos, i] = sc[pos - 1, i]; nb[pos, i] = nb[pos - 1, i]; pos -= 1
+    end
+    sc[pos, i] = s; nb[pos, i] = j
+    return cnt
+end
+
+# Source a = a0 + i's k most strongly coupled neighbors over its active parameters (Frobenius norm of the coupling
+# block's active rows), descending, rows' slots then columns', ties to the earlier: `nb[:, i]`, `cnt[i]` of them
+# (-1 for a source without active parameters).
+@kernel function topk_kernel!(nb, sc, cnt, @Const(Ho), @Const(hdiag), @Const(ptr), @Const(nbr), @Const(cptr), @Const(cslot), @Const(row), a0, k)
+    i = @index(Global)
+    a = a0 + i; P = size(hdiag, 1); T = eltype(sc)
+    m = 0
+    for p in 1:P; hdiag[p, a] > 0 && (m += 1); end
+    n = 0
+    if m > 0
+        for q in ptr[a]:(ptr[a + 1] - Int32(1))
+            s = zero(T)
+            for c in 1:P, t in 1:P; hdiag[t, a] > 0 && (s += abs2(Ho[t, c, q])); end
+            n = _topk_push!(nb, sc, i, n, k, nbr[q], s)
+        end
+        for t2 in cptr[a]:(cptr[a + 1] - Int32(1))
+            q = cslot[t2]
+            s = zero(T)
+            for t in 1:P, r in 1:P; hdiag[t, a] > 0 && (s += abs2(Ho[r, t, q])); end
+            n = _topk_push!(nb, sc, i, n, k, row[q], s)
+        end
+    end
+    cnt[i] = m > 0 ? Int32(n) : Int32(-1)
+end
+
+# Block t of source a = a0 + i's submatrix, the pair (ib <= jb) of its sources (its neighbors, then a), into
+# G[:, :, t, i]: H[s_ib, s_jb] whole (rows s_ib's parameters), zeros where the pair has no slot.
+@kernel function gather_kernel!(G, @Const(nb), @Const(cnt), @Const(Hd), @Const(Ho), @Const(ptr), @Const(nbr), a0)
+    g = @index(Global)
+    nblk = size(G, 3); P = size(G, 1)
+    i = (g - 1) ÷ nblk + 1; t = (g - 1) % nblk + 1
+    jb = 1
+    while jb * (jb + 1) ÷ 2 < t; jb += 1; end
+    ib = t - jb * (jb - 1) ÷ 2
+    nsrc = Int(cnt[i]) + 1
+    if nsrc >= 1 && jb <= nsrc
+        a = a0 + i
+        sa = ib == nsrc ? a : Int(nb[ib, i]); sb = jb == nsrc ? a : Int(nb[jb, i])
+        q, swap = _slot(ptr, nbr, sa, sb)
+        for c in 1:P, r in 1:P
+            G[r, c, t, i] = q == 0 ? Hd[r, c, sa] : q < 0 ? zero(eltype(G)) : swap ? Ho[c, r, q] : Ho[r, c, q]
+        end
+    end
+end
+
+function _marginal_covariances(be, Hd, Ho, D, hdiag, pat; k::Integer, batch_bytes::Integer)
+    T = eltype(Ho); F = promote_type(T, Float64)
+    P, N = size(D)
     Σ = fill(F(NaN), P, P, N)
-    Lmax = (k + 1) * P
-    # per-task buffers; column k + 1 of `act` holds a's active parameters
-    chunks = collect(Iterators.partition(1:N, max(1, cld(N, 8 * Threads.nthreads()))))
-    Threads.@sync for ch in chunks
-        Threads.@spawn begin
-            M = Matrix{F}(undef, Lmax, Lmax); V = Matrix{F}(undef, P, P)
-            nb = zeros(Int, k); sc = zeros(T, k)
-            srcs = zeros(Int, k + 1); act = zeros(Int, P, k + 1); na = zeros(Int, k + 1); off = zeros(Int, k + 2)
-            for a in ch
-                m = 0
-                for p in 1:P; h.hdiag[p, a] > 0 && (act[m += 1, k + 1] = p); end
-                m == 0 && continue
-                # the k neighbors most strongly coupled over a's active parameters, descending
-                cnt = 0
-                for q in h.ptr[a]:(h.ptr[a + 1] - 1)
-                    s = zero(T); for c in 1:P, t in 1:m; s += abs2(h.Ho[act[t, k + 1], c, q]); end
-                    cnt = _topk_insert!(nb, sc, cnt, k, h.nbr[q], s)
-                end
-                for t2 in h.cptr[a]:(h.cptr[a + 1] - 1)
-                    q = h.cslot[t2]
-                    s = zero(T); for t in 1:m, r in 1:P; s += abs2(h.Ho[r, act[t, k + 1], q]); end
-                    cnt = _topk_insert!(nb, sc, cnt, k, h.row[q], s)
-                end
-                # blocks: the neighbors, then a last
-                nsrc = cnt + 1
-                for ib in 1:cnt
-                    b = nb[ib]; c = 0
-                    for p in 1:P; h.hdiag[p, b] > 0 && (act[c += 1, ib] = p); end
-                    srcs[ib] = b; na[ib] = c
-                end
-                srcs[nsrc] = a; na[nsrc] = m
-                for t in 1:m; act[t, nsrc] = act[t, k + 1]; end
-                off[1] = 0; for ib in 1:nsrc; off[ib + 1] = off[ib] + na[ib]; end
-                L = off[nsrc + 1]
-                fill!(view(M, 1:L, 1:L), zero(F))
-                for jb in 1:nsrc, ib in 1:jb
-                    q, swap = _hslot(h, srcs[ib], srcs[jb])
-                    q < 0 && continue
-                    for c in 1:na[jb], r in 1:na[ib]
-                        pr, pc = act[r, ib], act[c, jb]
-                        M[off[ib] + r, off[jb] + c] = q == 0 ? h.Hd[pr, pc, srcs[ib]] : swap ? h.Ho[pc, pr, q] : h.Ho[pr, pc, q]
+    N == 0 && return Σ
+    Dh, hd = Array(D), Array(hdiag)
+    nblk = (k + 1) * (k + 2) ÷ 2; Lmax = (k + 1) * P
+    bs = clamp(batch_bytes ÷ (P * P * nblk * sizeof(T)), 1, N)
+    G = KA.allocate(be, T, P, P, nblk, bs); nb = KA.zeros(be, Int32, k, bs); sc = KA.zeros(be, T, k, bs); cnt = KA.allocate(be, Int32, bs)
+    # the host's copies of a batch (the arrays themselves on the CPU)
+    Gh, nbh, cnth = is_cpu(be) ? (G, nb, cnt) : (Array(G), Array(nb), Array(cnt))
+    tidx(ib, jb) = jb * (jb - 1) ÷ 2 + ib
+    for a0 in 0:bs:(N - 1)
+        n = min(bs, N - a0)
+        launch!(topk_kernel!, be, n, nb, sc, cnt, Ho, hdiag, pat.ptr, pat.nbr, pat.cptr, pat.cslot, pat.row, a0, k)
+        launch!(gather_kernel!, be, n * nblk, G, nb, cnt, Hd, Ho, pat.ptr, pat.nbr, a0)
+        if is_cpu(be)
+            KA.synchronize(be)
+        else
+            copyto!(Gh, G); copyto!(nbh, nb); copyto!(cnth, cnt)
+        end
+        chunks = collect(Iterators.partition(1:n, max(1, cld(n, 8 * Threads.nthreads()))))
+        Threads.@sync for ch in chunks
+            Threads.@spawn begin
+                M = Matrix{F}(undef, Lmax, Lmax); V = Matrix{F}(undef, P, P)
+                srcs = zeros(Int, k + 1); act = zeros(Int, P, k + 1); na = zeros(Int, k + 1); off = zeros(Int, k + 2)
+                for i in ch
+                    cnth[i] < 0 && continue
+                    a = a0 + i; nsrc = Int(cnth[i]) + 1
+                    for ib in 1:nsrc
+                        b = ib == nsrc ? a : Int(nbh[ib, i]); c = 0
+                        for p in 1:P; hd[p, b] > 0 && (act[c += 1, ib] = p); end
+                        srcs[ib] = b; na[ib] = c
                     end
-                end
-                tr_ = zero(F); for i in 1:L; tr_ += M[i, i]; end
-                for i in 1:L; M[i, i] += F(1e-12) * tr_; end
-                # a's covariance is (UᵀU)⁻¹ = VVᵀ for U the last m x m block of the factor and V = U⁻¹
-                o = L - m
-                if !_chol_upper!(M, L)
-                    o = 0                              # own block, as the single-image fitter falls back
-                    for c in 1:m, r in 1:m; M[r, c] = h.Hd[act[r, nsrc], act[c, nsrc], a]; end
-                    _chol_upper!(M, m) || continue
-                end
-                for c in 1:m, r in m:-1:1              # V = U⁻¹ by back substitution
-                    t = r == c ? one(F) : zero(F)
-                    for i in (r + 1):m; t -= M[o + r, o + i] * V[i, c]; end
-                    V[r, c] = t / M[o + r, o + r]
-                end
-                for t in 1:m, t2 in 1:t
-                    s = zero(F); for j in t:m; s += V[t, j] * V[t2, j]; end   # V is upper triangular
-                    p, p2 = act[t, nsrc], act[t2, nsrc]
-                    Σ[p, p2, a] = Σ[p2, p, a] = s / (F(h.D[p, a]) * F(h.D[p2, a]))   # in F: a Float32 product loses digits
+                    m = na[nsrc]
+                    off[1] = 0; for ib in 1:nsrc; off[ib + 1] = off[ib] + na[ib]; end
+                    L = off[nsrc + 1]
+                    for jb in 1:nsrc, ib in 1:jb
+                        t = tidx(ib, jb)
+                        for c in 1:na[jb], r in 1:na[ib]
+                            M[off[ib] + r, off[jb] + c] = Gh[act[r, ib], act[c, jb], t, i]
+                        end
+                    end
+                    tr_ = zero(F); for j in 1:L; tr_ += M[j, j]; end
+                    for j in 1:L; M[j, j] += F(1e-12) * tr_; end
+                    # a's covariance is (UᵀU)⁻¹ = VVᵀ for U the last m x m block of the factor and V = U⁻¹
+                    o = L - m
+                    if !_chol_upper!(M, L)
+                        o = 0                              # own block, as the single-image fitter falls back
+                        t = tidx(nsrc, nsrc)
+                        for c in 1:m, r in 1:m; M[r, c] = Gh[act[r, nsrc], act[c, nsrc], t, i]; end
+                        _chol_upper!(M, m) || continue
+                    end
+                    for c in 1:m, r in m:-1:1              # V = U⁻¹ by back substitution
+                        v = r == c ? one(F) : zero(F)
+                        for j in (r + 1):m; v -= M[o + r, o + j] * V[j, c]; end
+                        V[r, c] = v / M[o + r, o + r]
+                    end
+                    for t in 1:m, t2 in 1:t
+                        s = zero(F); for j in t:m; s += V[t, j] * V[t2, j]; end   # V is upper triangular
+                        p, p2 = act[t, nsrc], act[t2, nsrc]
+                        Σ[p, p2, a] = Σ[p2, p, a] = s / (F(Dh[p, a]) * F(Dh[p2, a]))   # in F: a Float32 product loses digits
+                    end
                 end
             end
         end
@@ -138,16 +205,6 @@ end
 marginal_errors(h::HostH; k::Integer = 8) = marginal_errors(marginal_covariances(h; k))
 marginal_errors(Σ::AbstractArray{<:Real, 3}) = [isnan(Σ[p, p, a]) ? Σ[p, p, a] : sqrt(max(Σ[p, p, a], zero(eltype(Σ)))) for p in axes(Σ, 1), a in axes(Σ, 3)]
 
-# Insert neighbor j with score s into the descending top-k lists (nb, sc) holding cnt entries.
-function _topk_insert!(nb, sc, cnt, k, j, s)
-    (s > 0 && (cnt < k || (k > 0 && s > sc[k]))) || return cnt
-    pos = cnt < k ? (cnt += 1) : k
-    while pos > 1 && sc[pos - 1] < s
-        sc[pos] = sc[pos - 1]; nb[pos] = nb[pos - 1]; pos -= 1
-    end
-    sc[pos] = s; nb[pos] = j
-    return cnt
-end
 
 # Upper Cholesky of M[1:L, 1:L] in place (M = UᵀU); false if not positive definite.
 function _chol_upper!(M, L)

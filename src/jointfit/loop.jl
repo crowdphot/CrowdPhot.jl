@@ -864,10 +864,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         if fixed !== nothing && !o.background_covariance
             fx = to_device(be, UInt8, fixed); fix_positions!(lin, fx, be); KA.synchronize(be); KA.unsafe_free!(fx)
         end
-        Σ = marginal_covariances(HostH(lin); k = o.error_neighbors)
-        # the covariances and the statistics leave GBs of host garbage (a 66-image cell: 9.6 and 4.6 GB): collected
-        # at once, they do not stack, which held that cell's peak to 24.5 GB from 32.4 GB, over a GPU node's 31 GB
-        GC.gc()
+        Σ = marginal_covariances(lin; k = o.error_neighbors)
         fp = lin.fp                       # work.model is the model at θh, on this footprint
         if o.background_covariance
             # θh's positions and fluxes and Σ updated in place; the sources moved, so the final model is rendered again
@@ -887,6 +884,8 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         if any(k -> _OPTIONAL_STATS[k].group ∉ (:bkgcov, :spike), request)
             q = _joint_statistics(_statistics_host(st, fp, request), sc, θh, request, o, st.offs; epochs = [im.epoch for im in st.images])
             merge!(stats, q.stats); forced = q.forced; t_statistics = q.t
+            # the statistics' host copies are GBs of garbage now (4.6 GB in a 66-image cell): collected at once, so
+            # that what follows does not stack on them
             GC.gc()
         end
         :spike_ratio in request && (t_statistics += @elapsed (stats[:spike_ratio] = _spike_ratio(st, θh, σ, o)))
