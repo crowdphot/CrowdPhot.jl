@@ -79,11 +79,13 @@ function profiled(f, what)
     return r
 end
 
+const MEMLOG_T = Ref(time())   # the last memlog's time: each line gives the seconds since
 function memlog(what)
     haskey(ENV, "CROWDPHOT_MEMLOG") || return nothing
     gb(x) = round(x / 1e9; digits = 2)
     rss = Sys.islinux() ? gb(parse(Int, split(read("/proc/self/statm", String))[2]) * ccall(:getpagesize, Cint, ())) : "?"
-    @info "  memory, $what: live heap $(gb(Base.gc_live_bytes())) GB, resident $rss GB, peak $(gb(Sys.maxrss())) GB"
+    t = time(); dt = round(t - MEMLOG_T[]; digits = 1); MEMLOG_T[] = t
+    @info "  memory, $what (+$dt s): live heap $(gb(Base.gc_live_bytes())) GB, resident $rss GB, peak $(gb(Sys.maxrss())) GB"
     return nothing
 end
 include("loop.jl")

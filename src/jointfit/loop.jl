@@ -870,7 +870,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         if fixed !== nothing && !o.background_covariance
             fx = to_device(be, UInt8, fixed); fix_positions!(lin, fx, be); KA.synchronize(be); KA.unsafe_free!(fx)
         end
-        Σ = marginal_covariances(HostH(lin); k = o.error_neighbors)
+        Σ = profiled(() -> marginal_covariances(HostH(lin); k = o.error_neighbors), "covariances")
         memlog("covariances")
         # the covariances and the statistics leave GBs of host garbage (a 66-image cell: 9.6 and 4.6 GB): collected
         # at once, they do not stack, which held that cell's peak to 24.5 GB from 32.4 GB, over a GPU node's 31 GB
@@ -879,7 +879,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         fp = lin.fp                       # work.model is the model at θh, on this footprint
         if o.background_covariance
             # θh's positions and fluxes and Σ updated in place; the sources moved, so the final model is rendered again
-            (; stats, summary) = _bkgcov!(θh, Σ, st, lin, θd, o)
+            (; stats, summary) = profiled(() -> _bkgcov!(θh, Σ, st, lin, θd, o), "bkgcov")
             bkgcov = summary
             fixed === nothing || for s in axes(θh, 2); fixed[s] && (θh[1:2, s] .= view(fixuv, :, s)); end
             KA.unsafe_free!(θd)                    # _bkgcov! returned host results: synchronized
@@ -901,7 +901,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
             GC.gc()
         end
         memlog("statistics done")
-        :spike_ratio in request && (t_statistics += @elapsed (stats[:spike_ratio] = _spike_ratio(st, θh, σ, o)))
+        :spike_ratio in request && (t_statistics += @elapsed (stats[:spike_ratio] = profiled(() -> _spike_ratio(st, θh, σ, o), "spike_ratio")))
         memlog("spike_ratio done")
         fp === lin.fp || foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
         free!(lin); KA.unsafe_free!(θd)
@@ -916,7 +916,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
                  perband(:flux, permutedims(θh[3:end, :])), perband(:flux_err, permutedims(σ[3:end, :])), (; significance = joint),
                  perband(:significance, sb), (; nimg, pass_number = born), irow === nothing ? (;) : (; initial_row = irow))
     :flux_forced in request && forced === nothing && (forced = _empty_forced(:position_steps in request))
-    prods = _products(st, θh, products, coadd_options, product_eltype; rendered)
+    prods = profiled(() -> _products(st, θh, products, coadd_options, product_eltype; rendered), "products")
     memlog("products made")
     return (_build_catalog(sc.bands, request, core, stats), prods, ok, why, bkgcov, forced, t_statistics)
 end
