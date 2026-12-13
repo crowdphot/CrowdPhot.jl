@@ -12,5 +12,8 @@ Manifest.toml
 /examples/**/run
 /examples/**/figures
 /examples/**/mosaic
+# install.sh's log, and its Python virtual environment off the Roman Research Nexus
+/examples/**/install.log
+/examples/**/.venv
 # Python bytecode, from running the examples' scripts
 __pycache__/

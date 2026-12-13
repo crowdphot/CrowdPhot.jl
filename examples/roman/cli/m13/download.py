@@ -7,8 +7,7 @@ Needs astroquery 0.4.11 or later (`pip install "astroquery>=0.4.11"`). Files alr
 and each file is written to a temporary name and renamed when complete, so an interrupted download is never mistaken
 for a finished one: run the script again to resume.
 
-Until the data are public, MAST serves them only to an authenticated session: set the environment variable
-MAST_API_TOKEN to a token from https://auth.mast.stsci.edu/token. Without it, the script downloads anonymously.
+Set MAST_API_TOKEN for an authenticated session (optional).
 """
 import argparse
 import os
@@ -61,8 +60,6 @@ def main():
     token = os.environ.get("MAST_API_TOKEN")
     if token:
         missions.login(token=token)
-    else:
-        print("MAST_API_TOKEN is not set: downloading anonymously, which works only once the data are public")
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         errors = list(pool.map(lambda n: download_one(missions, n, os.path.join(args.dest, n)), todo))

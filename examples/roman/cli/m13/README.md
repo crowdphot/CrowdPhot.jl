@@ -8,6 +8,7 @@ joint`.
 | File | What it is |
 |:--|:--|
 | `images.txt` | the 18 images, as MAST names them |
+| `install.sh` | installs everything the example needs and downloads the images |
 | `download.py` | downloads them from MAST into `data/` |
 | `config.toml` | the run's configuration: every stage reads it |
 | `00_gaia_regions.py` | a DS9 region file of the Gaia DR3 stars, moved to the images' epoch, to overplot on the images and coadds |
@@ -17,26 +18,33 @@ joint`.
 | `m13_isochrone.csv` | M13's isochrones in the Roman bands, which `03_joint_catalog.py` draws |
 | `04_joint_mosaic.py` | the joint fit's cell coadds joined into one mosaic per band |
 
-## Getting the data
+## Installing
 
-The images are Roman L2 files (`_cal.asdf`), about 200 MB each, 3.5 GB in all. `download.py` fetches them with
-astroquery (0.4.11 or later). The example's Python scripts need six packages, which one command installs:
+One command installs everything the example needs and downloads its images:
 
 ```
-pip install "astroquery>=0.4.11" asdf matplotlib numpy pandas pyarrow
-python download.py
+git clone --branch roman-rally-2026-12 https://github.com/crowdphot/CrowdPhot.jl && bash CrowdPhot.jl/examples/roman/cli/m13/install.sh
 ```
 
-With [uv](https://docs.astral.sh/uv/), `uv run --with "astroquery>=0.4.11" download.py` runs a script with its packages,
-without installing them first.
+`install.sh`:
 
-Until the data are public, MAST serves them only to an authenticated session: set `MAST_API_TOKEN` to a token from
-<https://auth.mast.stsci.edu/token> first. Files already downloaded are skipped, so running the script again resumes an
-interrupted download.
+- installs Julia (with Juliaup) and the command line, `crowdphot`;
+- makes a Python environment with the packages the example's scripts need: on the Roman Research Nexus, a `crowdphot`
+  environment, also offered as the "CrowdPhot" notebook kernel; elsewhere, `.venv` in this folder;
+- downloads the 18 images from MAST into `data/`: Roman L2 files (`_cal.asdf`), about 200 MB each, 3.5 GB in all.
+
+It takes 20 to 40 minutes, shows its progress (also kept in `install.log`, in this folder), and ends by saying whether
+everything is ready or which part failed. Ctrl-C stops it. On the Roman Research Nexus, keep its terminal open until it
+finishes: closing it stops the installation. Steps already done are skipped, so running it again resumes, including an
+interrupted download. From a clone you already have, run `bash install.sh` in this folder. To install by hand instead,
+follow `install.sh`'s steps, or CrowdPhot's documentation, "Installing".
+
+In every new terminal, activate the Python environment before running the example's Python scripts:
+`source kernel-activate crowdphot` on the Roman Research Nexus, `source .venv/bin/activate` elsewhere.
 
 ## Running it
 
-Install the command line (CrowdPhot's documentation, "Command-Line Interface", "Installing"), then, from this folder:
+From this folder (`examples/roman/cli/m13` in the clone):
 
 ```
 crowdphot check config.toml                 # reads the whole configuration and reports every problem
@@ -73,7 +81,7 @@ their coadds.
 ## Looking at the results
 
 The numbered Python scripts make figures from a stage's outputs, into `figures/`; the number says after which stage to
-run each:
+run each, in a terminal where the Python environment is active ([Installing](#installing)).
 
 ```
 python 00_gaia_regions.py                            # after query: figures/gaia_dr3.reg
