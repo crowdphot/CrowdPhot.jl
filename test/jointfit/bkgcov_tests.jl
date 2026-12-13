@@ -63,6 +63,19 @@ const QDEF = (:chisq, :npix, :crowding, :flux_chi2, :shift_chi2, :spread_model, 
     @test sch[end].T === Int8 && sch[end].empty === Int8(-1)
 end
 
+@testset "the solve's small products match plain ones, at every remainder of their unrolling" begin
+    rng = StableRNG(11)
+    for T in (Float32, Float64), m in (1, 5, 8), nq in (1, 3, 4, 7, 9), nc in (1, 2, 3, 6, 7)
+        A = randn(rng, T, m, nq); B = randn(rng, T, nq, nc); C0 = randn(rng, T, m, nc); X = randn(rng, T, m, nc); tol = 50eps(T) * nq
+        @test J._bc_mul!(copy(C0), A, B) ≈ A * B rtol = tol
+        @test J._bc_mul!(copy(C0), A, B, -one(T), one(T)) ≈ C0 - A * B rtol = tol
+        @test J._bc_tmul!(zeros(T, nq, nc), A, X) ≈ A' * X rtol = tol
+    end
+    # views into larger buffers, as the solve passes them
+    K = randn(rng, Float32, 20, 20); Z = randn(rng, Float32, 20, 6)
+    @test J._bc_mul!(view(zeros(Float32, 20, 9), 1:13, 2:4), view(K, 1:13, 1:13), view(Z, 1:13, 1:3)) ≈ K[1:13, 1:13] * Z[1:13, 1:3] rtol = 1e-5
+end
+
 @testset "Krylov solve: full GLS when exhausted, certified otherwise" begin
     rng = StableRNG(7)
     H = 4; P = 5; nb = 60

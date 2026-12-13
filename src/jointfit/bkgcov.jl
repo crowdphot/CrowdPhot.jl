@@ -478,21 +478,54 @@ function _bc_tn!(Y, w::BCWork, Z)
     return Y
 end
 
-# Small products in plain loops (many tasks issuing tiny BLAS calls contend): C = A B, C = A'B, C += A B.
-function _bc_mul!(C, A, B)
-    fill!(C, zero(eltype(C)))
-    # A swept once: each of its columns updates every column of C while it is in cache
-    @inbounds for q in axes(A, 2), j in axes(B, 2)
-        bq = B[q, j]
-        @simd for p in axes(A, 1); C[p, j] += A[p, q] * bq; end
+# Small products in plain loops (many tasks issuing tiny BLAS calls contend), each load serving several multiply-adds:
+# a loop that loads and stores C per multiply-add runs at a fraction of the core's speed (2-2.6x slower on Kn T̃'Q).
+# C = α A B + β C, β 0 or 1: four columns of A and two of C per vectorized pass over the rows
+function _bc_mul!(C, A, B, α = one(eltype(C)), β = zero(eltype(C)))
+    m, nq = size(A); nc = size(B, 2)
+    iszero(β) && fill!(C, zero(eltype(C)))
+    q = 1
+    @inbounds while q + 3 <= nq
+        j = 1
+        while j + 1 <= nc
+            b11 = α * B[q, j]; b21 = α * B[q + 1, j]; b31 = α * B[q + 2, j]; b41 = α * B[q + 3, j]
+            b12 = α * B[q, j + 1]; b22 = α * B[q + 1, j + 1]; b32 = α * B[q + 2, j + 1]; b42 = α * B[q + 3, j + 1]
+            @simd for p in 1:m
+                a1 = A[p, q]; a2 = A[p, q + 1]; a3 = A[p, q + 2]; a4 = A[p, q + 3]
+                C[p, j] = muladd(a4, b41, muladd(a3, b31, muladd(a2, b21, muladd(a1, b11, C[p, j]))))
+                C[p, j + 1] = muladd(a4, b42, muladd(a3, b32, muladd(a2, b22, muladd(a1, b12, C[p, j + 1]))))
+            end
+            j += 2
+        end
+        if j == nc
+            b1 = α * B[q, j]; b2 = α * B[q + 1, j]; b3 = α * B[q + 2, j]; b4 = α * B[q + 3, j]
+            @simd for p in 1:m
+                C[p, j] = muladd(A[p, q + 3], b4, muladd(A[p, q + 2], b3, muladd(A[p, q + 1], b2, muladd(A[p, q], b1, C[p, j]))))
+            end
+        end
+        q += 4
+    end
+    @inbounds for qq in q:nq, j in 1:nc
+        b = α * B[qq, j]; @simd for p in 1:m; C[p, j] = muladd(A[p, qq], b, C[p, j]); end
     end
     return C
 end
+# C = A'B: a 2 x 2 block of C per vectorized pass over the rows
 function _bc_tmul!(C, A, B)
-    @inbounds for j in axes(B, 2), i in axes(A, 2)
-        acc = zero(eltype(C))
-        @simd for p in axes(A, 1); acc += A[p, i] * B[p, j]; end
-        C[i, j] = acc
+    n = size(A, 1); ni = size(A, 2); nj = size(B, 2); T = eltype(C)
+    @inbounds for j in 1:2:nj, i in 1:2:ni
+        if i < ni && j < nj
+            s11 = s21 = s12 = s22 = zero(T)
+            @simd for p in 1:n
+                x1 = A[p, i]; x2 = A[p, i + 1]; y1 = B[p, j]; y2 = B[p, j + 1]
+                s11 = muladd(x1, y1, s11); s21 = muladd(x2, y1, s21); s12 = muladd(x1, y2, s12); s22 = muladd(x2, y2, s22)
+            end
+            C[i, j] = s11; C[i + 1, j] = s21; C[i, j + 1] = s12; C[i + 1, j + 1] = s22
+        else
+            for jj in j:min(j + 1, nj), ii in i:min(i + 1, ni)
+                s = zero(T); @simd for p in 1:n; s = muladd(A[p, ii], B[p, jj], s); end; C[ii, jj] = s
+            end
+        end
     end
     return C
 end
@@ -545,10 +578,7 @@ function _bc_project!(w::BCWork, nb, m, k, B, y, r)
     # E = B̃ - A X_k, A X_k = Q MR + T̃ (Kn T̃'Q) MR
     E = view(w.Eb, 1:nb, :)
     _bc_tn!(E, w, _bc_mul!(view(w.KZ3, 1:m, :), KZ, MR))
-    @inbounds for c in 1:3, j in 1:k
-        qm = MR[j, c]
-        @simd for p in 1:nb; E[p, c] += Q[p, j] * qm; end
-    end
+    _bc_mul!(E, Q, MR, one(eltype(E)), one(eltype(E)))
     E .= B .- E
     _bc_tmul!(w.EE, E, E)
     # E'P⁻¹E = E'E - (L'E)' C⁻¹ (L'E), with C = I + L'L (Woodbury); the difference can cancel, so δ E'E is added back,
@@ -594,11 +624,7 @@ function _bc_pinv!(X, w::BCWork, nb, r)
     r == 0 && return X
     Lb = view(w.Lb, 1:nb, 1:r); Y = view(w.LX, 1:r, 1:size(X, 2))
     _bc_tmul!(Y, Lb, X); _bc_chol_solve!(Y, w.C, r)
-    @inbounds for c in axes(X, 2), l in 1:r
-        y = Y[l, c]
-        @simd for p in 1:nb; X[p, c] -= Lb[p, l] * y; end
-    end
-    return X
+    return _bc_mul!(X, Lb, Y, -one(eltype(X)), one(eltype(X)))
 end
 
 # The certified bound on the excess of the band's flux error over full GLS's, whatever the other bands add to the

@@ -334,8 +334,11 @@ The test that keeps a pair within `pair_reach` only where the two `(2R+1)^2` sta
 its Jacobian `J̄ = d(y, x)/d(u, v)` at its footprint's center (columns of the device `4 x E` matrix `J`, column-major)
 and `thr`, the bound on `‖J̄ Δ‖∞` for frame offsets Δ.  Stamps overlap only if `‖J Δ‖∞ <= 2R + 1` at the image's
 local J, so then `‖J̄ Δ‖∞ <= ‖J̄ J⁻¹‖∞ (2R + 1)`: `thr` takes that factor's largest over the footprint, sampled as
-`pair_reach` samples it.  `pair_reach`'s square alone is the rotated stamp's bounding box, twice its area at 45
-degrees: the pairs beyond the stamps hold zero H blocks.
+`pair_reach` samples it.  shortcut: a sampled maximum and a local Jacobian, not a certified bound: a map whose
+Jacobian swings between samples (far beyond a detector's distortion) can lose a pair whose stamps barely meet, a coupling
+left out of the passes' steps and the errors; a bound from the map's polynomial coefficients if such maps ever matter.
+`pair_reach`'s square alone is the rotated stamp's bounding box, twice its area at 45 degrees: the pairs beyond the
+stamps hold zero H blocks.
 """
 function pair_bounds(sc::JointScene{T}, R) where {T}
     E = length(sc.maps); Jb = zeros(4, E); thr = zeros(E)
