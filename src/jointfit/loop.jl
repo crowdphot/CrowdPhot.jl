@@ -894,7 +894,9 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         nimg = Array(lin.nimg)
         memlog("final fit rendered")
         if any(k -> _OPTIONAL_STATS[k].group ∉ (:bkgcov, :spike), request)
-            q = _joint_statistics(_statistics_host(st, fp, request), sc, θh, request, o, st.offs; epochs = [im.epoch for im in st.images])
+            hst = _statistics_host(st, fp, request); memlog("statistics' host copies")
+            q = profiled(() -> _joint_statistics(hst, sc, θh, request, o, st.offs; epochs = [im.epoch for im in st.images]), "statistics")
+            hst = nothing
             merge!(stats, q.stats); forced = q.forced; t_statistics = q.t
             GC.gc()
         end

@@ -56,6 +56,29 @@ include("finalize.jl")
 include("psfrefine.jl")
 # CROWDPHOT_MEMLOG=1: the process's memory at each phase of a fit, to find what sets its peak (a diagnostic): Julia's
 # live heap, the resident memory (Linux), and the peak so far
+# diagnostic: CROWDPHOT_PROFILE=<prefix> runs f() under the sampling profiler (Profile, found on the load path) and writes
+# <prefix>_<what>_flat.txt and <prefix>_<what>_tree.txt; without it, just f()
+function profiled(f, what)
+    pre = get(ENV, "CROWDPHOT_PROFILE", ""); isempty(pre) && return f()
+    Prof = Base.require(Base.PkgId(Base.UUID("9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"), "Profile"))
+    Base.invokelatest(Prof.init; n = 2 * 10^7, delay = 0.02)
+    Base.invokelatest(Prof.clear)
+    t0 = time()
+    Base.invokelatest(Prof.start_timer)
+    r = try
+        f()
+    finally
+        Base.invokelatest(Prof.stop_timer)
+    end
+    @info "  profiled $what: $(round(time() - t0; digits = 1)) s on $(Threads.nthreads()) threads"
+    for (fmt, suffix) in ((:flat, "flat"), (:tree, "tree"))
+        open("$(pre)_$(what)_$(suffix).txt", "w") do io
+            Base.invokelatest(Prof.print, IOContext(io, :displaysize => (100000, 1000)); format = fmt, sortedby = :count, mincount = 10, C = false)
+        end
+    end
+    return r
+end
+
 function memlog(what)
     haskey(ENV, "CROWDPHOT_MEMLOG") || return nothing
     gb(x) = round(x / 1e9; digits = 2)
