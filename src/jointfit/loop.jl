@@ -863,6 +863,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
     if N > 0
         θd = to_device(be, T, θh)
         lin = linearize(sc, θd, st.rt, st.work; f.fit_rad, f.stamp_budget, f.grad_support)
+        memlog("final linearization")
         fixed = fixuv === nothing ? nothing : isfinite.(view(fixuv, 1, :))
         # fixed positions: the errors are conditional on them, except with the background covariance, whose correction
         # (V_GLS - V_diagonal, positions free) needs the position-free base; there they are nuisance parameters
@@ -870,6 +871,9 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
             fx = to_device(be, UInt8, fixed); fix_positions!(lin, fx, be); KA.synchronize(be); KA.unsafe_free!(fx)
         end
         Σ = marginal_covariances(HostH(lin); k = o.error_neighbors)
+        memlog("covariances")
+        # diagnostic: CROWDPHOT_MEMLOG_GC=1 collects here and after the statistics, to tell garbage from live memory
+        haskey(ENV, "CROWDPHOT_MEMLOG_GC") && (GC.gc(); memlog("covariances, after a full collection"))
         fp = lin.fp                       # work.model is the model at θh, on this footprint
         if o.background_covariance
             # θh's positions and fluxes and Σ updated in place; the sources moved, so the final model is rendered again
@@ -892,6 +896,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
             merge!(stats, q.stats); forced = q.forced; t_statistics = q.t
         end
         memlog("statistics done")
+        haskey(ENV, "CROWDPHOT_MEMLOG_GC") && (GC.gc(); memlog("statistics, after a full collection"))
         :spike_ratio in request && (t_statistics += @elapsed (stats[:spike_ratio] = _spike_ratio(st, θh, σ, o)))
         memlog("spike_ratio done")
         fp === lin.fp || foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
