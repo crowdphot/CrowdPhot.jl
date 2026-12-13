@@ -2,8 +2,7 @@
 
 !!! warning "Partly implemented"
     Part of the command-line contract, being built to. Not built yet: the `catalog`, `mean` and `image` references
-    (planned); on multi-detector instruments, group per-detector for common part, shared distortion model
-    (test data set: 1054's p1_wfi02_box2_all.txt)
+    (planned), and a distortion correction shared by all of a detector's images beyond its common part (planned).
 
 ```
 crowdphot register <config.toml>
@@ -145,7 +144,7 @@ full_memberships = false
 
 | Key or table | Default | Meaning |
 |:--|:--|:--|
-| `common_max_order` | `max_order` (5 in `register` unless set) | the highest order tried for the part common to all images; not used with `mean` or `image` |
+| `common_max_order` | `max_order` (5 in `register` unless set) | the highest order tried for the part common to a detector's images; not used with `mean` or `image` |
 | `crossmatch_rad` | `0.1` | arcsec: detections in different images closer than this are the same star |
 | `epoch_gap` | `30.0` | days: consecutive exposures farther apart than this are in different [epochs](@ref cli_register_epochs) |
 | `full_memberships` | `false` | also write `memberships.parquet`, every star's probability of belonging to each population |
@@ -165,10 +164,12 @@ maps. In an exclude file, blank lines are ignored and `#` starts a comment, whic
 excluded. Each image's error floor already lowers the weight of a noisy image, and its own increment absorbs a smooth
 error of its own, so `exclude` is for what those miss.
 
-**The common order.** `common_max_order` caps the order of the part of the correction every image shares, which is
-mostly a shared error in the detector's distortion model. The reference fixes that part, and its order is chosen by how
-well held-out reference stars are predicted ([the common part](@ref register_common)). Lower it when the reference has
-few stars across the field.
+**The common order.** `common_max_order` caps the order of the part of the correction a detector's images share, which
+is mostly an error in that detector's distortion model. Each detector (the loader's instrument and detector, such as
+`WFI/WFI07` or `WFC3/IR`) has its own common part. The reference fixes it, and its order is chosen by how well held-out
+reference stars on that detector's images are predicted ([the common part](@ref register_common)). A detector whose
+images detect few reference stars gets a lower order, with a warning below 10. Lower `common_max_order` when the
+reference has few stars across the field.
 
 [**Large runs.**](@id cli_register_large) `register` holds every image's selected stars at once, about 0.5 KB per
 detection, and for each group of images a system of equations of about 40 KB times the square of its number of images
@@ -213,7 +214,7 @@ Every map is made here, so this stage must run.
 | `memberships.parquet` | with motions and `full_memberships`, every star's probability of belonging to each of its group's populations: `star`, `population`, `probability` |
 | `images.parquet` | per image: the fit's statistics and checks (below) |
 | `matches.parquet` | every detection in the solve (below) |
-| `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), plus the resolved `exclude` list (and the file it came from, if any), the orders chosen and their held-out losses, the reference's fitted scale and floor, the plane, the time the reference is propagated to, each epoch's time range and number of images, with motions each group's number of populations and the criterion of each number tried, the number of solves, and the [pixel-phase check](@ref cli_register_phase) per band (`phase`) |
+| `record.toml` | as every stage's ([How Runs Work](@ref cli_runs)), plus the resolved `exclude` list (and the file it came from, if any), the orders chosen and their held-out losses (each detector's common order and its losses under `common_order` and `common_heldout`), the reference's fitted scale and floor, the plane, the time the reference is propagated to, each epoch's time range and number of images, with motions each group's number of populations and the criterion of each number tried, the number of solves, and the [pixel-phase check](@ref cli_register_phase) per band (`phase`) |
 
 **Photometric offsets.** `images.parquet` always reports each image's offset from its band (`dmag`), as a check on the
 images: a large one flags an image worth looking at. With
@@ -255,14 +256,15 @@ One row per image. Offsets are in image pixels, statistics in mpx, and each pair
 | Column | Unit | Meaning |
 |:--|:--|:--|
 | `image`, `band` | | the image's name and band |
+| `detector`, `common_order` | | its detector (instrument and detector, `unknown` when its metadata names neither), and that detector's common order |
 | `n_det`, `n_ref` | | its detections kept in the solve, and those with a reference match |
 | `floor` | mpx | the image's fitted error floor, added in quadrature to each of its detections' quoted errors on both axes (`sigma_total` in `matches.parquet`) |
 | `rms_int_x`, `rms_int_y` | mpx | rms of its detections against the star's other detections |
 | `rms_ref_x`, `rms_ref_y` | mpx | rms of its detections against the reference |
 | `inc_x`, `inc_y`, `inc_err_x`, `inc_err_y` | px | ``\Delta_e`` at the detector's center, and its error |
 | `inc_rms_x`, `inc_rms_y` | mpx | rms of ``\Delta_e`` over the detector: how far this stage moved the map |
-| `err_rel_x`, `err_rel_y` | mpx | the statistical error of this map minus the images' mean, rms over the detector |
-| `err_common_x`, `err_common_y` | mpx | the statistical error of the images' mean map, rms over the detector, up to the common order |
+| `err_rel_x`, `err_rel_y` | mpx | the statistical error of this map minus the mean of its detector's images' maps, rms over the detector |
+| `err_common_x`, `err_common_y` | mpx | the statistical error of that mean map, rms over the detector, up to the detector's common order |
 | `band_x`, `band_y` | mpx | with `band_check`: the band-alone increment minus the all-band one, rms over the detector |
 | `excluded` | | whether the image was in `exclude`: fitted after the solve, against the others; its `band_x`, `band_y`, `epoch_x`, `epoch_y` are `NaN` |
 | `epoch` | | the image's epoch, numbered from 1 in time order |

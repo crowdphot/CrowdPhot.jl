@@ -277,7 +277,8 @@ stage says so for each such image. A key that names none of the run's bands is a
 silently replaced by the default.
 
 **A PSF file per image.** A path in `file` may contain `{name}`, replaced by each image's name, and `{band}`, by its
-band; for Roman images, also `{detector}`, by its detector (`WFI02`, say). So
+band; and `{detector}`, by its detector, for an image whose file names one (a Roman detector, such as `WFI02`, or a FITS
+header's `DETECTOR` with its `CCDCHIP`, such as `IR` for WFC3/IR). So
 `file = "other_run/photometry/image/{name}/psf.fits"` starts each image from the ePSF another run refined for it,
 and `file = "psfs/{band}_{detector}.fits"` gives each Roman detector and band its own file. Every image's file must
 exist; one missing is an error naming it, and so is a file in no known format, before any image is fitted. Each

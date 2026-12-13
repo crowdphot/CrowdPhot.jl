@@ -74,7 +74,8 @@ The metadata of a WFC3/IR exposure, without its pixels, as [`GenericFITS.load_me
 CrowdPhot.GenericFITS.load_metadata) reads it from the `SCI` extension (which inherits the primary header): `name`,
 `ny`, `nx`, `pixel_origin` (1), `to_sky` (its FITS WCS, TAN with SIP), `band` (`FILTER`), `epoch` (`EXPSTART` plus
 half of `EXPTIME`, in UTC), `observer` (`nothing`: the files give no position of HST, and the astrometric fit takes
-Earth's center, 7000 km from HST at most), and `meta` (the header).  [`load_image`](@ref) returns the same values.
+Earth's center, 7000 km from HST at most), `instrument` and `detector` (`INSTRUME` and `DETECTOR`, `"WFC3"` and
+`"IR"`), and `meta` (the header).  [`load_image`](@ref) returns the same values.
 """
 function load_metadata(path::AbstractString)
     FITSIO.FITS(path) do f

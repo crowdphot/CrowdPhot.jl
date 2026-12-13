@@ -54,6 +54,9 @@ The metadata of a FITS image, without reading its pixels:
   an ISO time), or `start_time_key` plus half of `exposure_time_key` (s); with none of them, `MJD-AVG`, else
   `DATE-AVG`, else `DATE-OBS` plus half of `EXPTIME`.  `NaN` when the header lacks them;
 - `observer`: `nothing` (the image says nothing of where it was taken; the astrometric fit takes Earth's center);
+- `instrument`, `detector`: the header's `INSTRUME` and `DETECTOR` as strings, the latter followed by `CCDCHIP` when
+  the header has it (`"WFC1"` for ACS/WFC's chip 1, as HST names them); `nothing` when the header lacks the keyword.
+  `register` gives each detector its own common part ([`CrowdPhot.Astrometry.detector_key`](@ref));
 - `meta`: the science HDU's header, as a `Dict` of keyword to value (the image's header for a tile-compressed HDU, as
   astropy gives it, not its compression table's).  An extension whose header has `INHERIT = T` (the FITS convention
   by which an extension inherits the primary header's keywords, as HST's and JWST's files declare) also holds the
@@ -175,7 +178,10 @@ function _metadata(f, hdu, path; band_key, time_key, start_time_key, exposure_ti
     hdr = hdu.ext > 1 && get(own, "INHERIT", false) === true ? _inherit(own, _header_dict(FITSIO.read_header(f[1]))) : own
     band = band_key === nothing || !haskey(hdr, band_key) ? nothing : String(strip(string(hdr[band_key])))
     epoch = _epoch(hdr, path; time_key, start_time_key, exposure_time_key, strict)
-    return (; name = image_name(path), ny, nx, pixel_origin = 1, to_sky, band, epoch, observer = nothing, meta = hdr)
+    card(k) = haskey(hdr, k) && !isempty(strip(string(hdr[k]))) ? String(strip(string(hdr[k]))) : nothing
+    instrument = card("INSTRUME"); detector = card("DETECTOR")
+    detector === nothing || card("CCDCHIP") === nothing || (detector *= card("CCDCHIP"))
+    return (; name = image_name(path), ny, nx, pixel_origin = 1, to_sky, band, epoch, observer = nothing, instrument, detector, meta = hdr)
 end
 
 # The cards of a primary header an extension does not inherit (FITS's INHERIT convention): its structure, and checksums

@@ -215,8 +215,8 @@ Clipping can remove some of an image's stars after its order was chosen. If too 
 solve lowers it to what the remaining stars support. Clipping can also cut a few images off from the rest of their
 group, so that they share stars only with each other. Their stars then fix where those images sit relative to each
 other, but not where the set as a whole sits. Only reference stars among them can do that, so their order is lowered
-to what those reference stars support. An image that ends up with nothing tying it to the reference takes the group's
-common part alone, with a warning.
+to what those reference stars support. An image that ends up with nothing tying it to the reference takes its
+detector's common part alone, with a warning.
 
 After the first fit, each candidate order is solved and scored on how well it fits held-out stars, and each image takes its order by that rule. Reference
 stars are never held out in this step, since they anchor every solve. The final fit uses the chosen orders: each
@@ -235,8 +235,9 @@ against its star's detections. What is clipped stays out.
 images' coefficients alone, with a block for every pair of images that share a star. In a deep stack nearly every pair
 does, and the system is solved as one dense matrix. In a mosaic most pairs don't, and with `solver = :sparse` (chosen by
 `:auto` for a group of 64 images or more whose median star is in under a tenth of them) only those blocks are stored.
-The constraints that tie images to the group (each image without a term of the common part takes the mean of those
-with it, and above the common order each term's coefficients sum to zero) then become a few extra equations around
+The constraints that tie each detector's images together (an image without a term of the common part takes the mean
+of the detector's images with it, and above the detector's common order each term's coefficients sum to zero over its
+images) then become a few extra equations around
 the images' own coefficients, which CHOLMOD factors. The solution and its covariance are the same to rounding. The
 covariance is computed only for the image pairs that share stars, which is all the outputs read.
 
@@ -244,11 +245,16 @@ covariance is computed only for the image pairs that share stars, which is all t
 
 Every exposure from one detector shares its distortion model (for
 WFC3/IR, the same SIP polynomial in every file's WCS). An error in that model needs the same correction, as a function
-of pixel position, in every image, whatever its pointing or roll. So each image's increment is written as the group's
-common part, shared by every image, plus the image's own part, that may depend on its pointing, roll, and anything else
-particular to that exposure. For each polynomial term, the common part is the average of that term's coefficient over
-the group's images. Writing the increments this way assumes nothing by itself; it separates the two parts because the
-data constrain them differently.
+of pixel position, in every image from that detector, whatever its pointing or roll. So each image's increment is
+written as its detector's common part, shared by the detector's images, plus the image's own part, that may depend on
+its pointing, roll, and anything else particular to that exposure. For each polynomial term, the common part is the
+average of that term's coefficient over the detector's images in the group. Writing the increments this way assumes
+nothing by itself. It separates the two parts because the data constrain them differently.
+
+An image's detector is its loader's `instrument` and `detector` together ([`detector_key`](@ref
+CrowdPhot.Astrometry.detector_key)), such as `WFI/WFI07` for a Roman detector or `WFC3/IR`. Each Roman detector, and
+each chip of a camera with several, has its own distortion and so its own common part. Images whose metadata names no
+detector share one.
 
 To see how, take one dimension. A star lands on pixel ``p`` in image ``a`` and on pixel ``p + D`` in image ``b``, ``D``
 the dither between them, and each image's increment is ``\Delta_e(p) = c(p) + \epsilon_e(p)``, with ``c`` the common
@@ -261,18 +267,20 @@ shift every image shares, and is better constrained as the dithers or rolls grow
 ``c(p) + \epsilon_e(p)`` directly. The many stars the images share therefore fix the images' own parts, how the images
 sit against each other, while the reference fixes the common part.
 
-The common order sets how far the reference is trusted for the shared distortion. It is chosen like the images' own
-orders, by how well the solve predicts held-out reference stars, up to `common_max_order` and to the highest order an
-image took. Up to the common order, every coefficient is fitted. Above it, the increments are held to average zero
-over the group's images: only the images' own parts are fitted, and the shared distortion stays as `photometry image`
-fitted it against the reference. An image whose own order is below the common order takes the common part for the
-terms it lacks, so a shared distortion is corrected in every image. The common part is formed over all of a group's
-images, so it describes a real distortion only when they come from one detector.
+The common order sets how far the reference is trusted for the shared distortion, and each detector has its own. It is
+chosen like the images' own orders, by how well the solve predicts held-out reference stars, up to `common_max_order`
+and to the highest order an image took. Each candidate order is solved with every detector at it, and each detector
+takes its order from the reference stars its own images detect. Up to a detector's common order, every coefficient is
+fitted. Above it, its images' increments are held to average zero, so only their own parts are fitted, and the shared
+distortion stays as `photometry image` fitted it against the reference. An image whose own order is below its
+detector's common order takes the common part for the terms it lacks, so a shared distortion is corrected in every
+image from that detector.
 
 ### [Few reference stars](@id register_few)
 
-The part common to all images is at most the order a group's reference stars can fix (as
-many stars as its terms), with a warning when that lowers `common_max_order`. With fewer than 10 reference stars
+A detector's common part is at most the order its images' reference stars can fix, in each group it is in (as many
+stars as the order's terms). A warning says so when that lowers `common_max_order`, or when the detector's images
+detect fewer than 10 reference stars. With fewer than 10 reference stars
 matched, the reference's scale and floor are held (1 and 0) and its stars are never clipped: so few can't tell the
 terms apart, and they are what anchors the frame.
 
@@ -349,4 +357,5 @@ The check changes nothing: no catalog, PSF, or map.
 register_images
 RegisterOptions
 CrowdPhot.Astrometry.capped_stars
+CrowdPhot.Astrometry.detector_key
 ```

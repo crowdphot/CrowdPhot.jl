@@ -36,6 +36,10 @@ zeropoint of instrumental magnitudes, the masks, how errors are made) is given a
 | `bad_pixels` | none | a mask, nonzero pixels masked: an HDU (name or number), or a file (a path, which may contain `{name}` and `{band}`) |
 | `[images.generic_fits.errors]` | required | how the per-pixel errors are made ([below](@ref cli_errors)) |
 
+The image's detector is read from the header's `INSTRUME` and `DETECTOR`, with `CCDCHIP` appended to the detector when
+the header has it (`WFC1` for chip 1 of ACS/WFC). It gives each detector its own [common part](@ref register_common) in
+`register`, and it is what `{detector}` stands for in a PSF path. A header without these keywords leaves it unset.
+
 With none of the time keys set, the epoch ([Epochs](@ref cli_images_epoch)) is the header's `MJD-AVG`, else its
 `DATE-AVG` (the FITS standard's keywords for the middle of the exposure), else `DATE-OBS` plus half of `EXPTIME`.
 Setting `time_key` replaces that order with its keyword; setting `start_time_key` and `exposure_time_key` replaces it

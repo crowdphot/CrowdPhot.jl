@@ -161,7 +161,7 @@ function register_run(ctx, u, dir)
     names = [im.name for im in s.images]
     med(v) = (w = filter(isfinite, v); isempty(w) ? NaN : round(sort(w)[cld(length(w), 2)]; digits = 1))
     @info "register: $(rp.n_stars) stars, $(rp.n_reference_matched) matched to the reference, in $(round(t; digits = 1)) s; orders $(join(("$k: $(count(==(k), rp.orders))" for k in sort!(unique(rp.orders))), ", ")), " *
-          "common $(rp.common_order); median floor $(med(rp.images.floor)) mpx, err_rel $(med(rp.images.err_rel_x)) x $(med(rp.images.err_rel_y)) mpx (x y)"
+          "common $(join(("$(k) $(v)" for (k, v) in sort!(collect(rp.common_order))), ", ")); median floor $(med(rp.images.floor)) mpx, err_rel $(med(rp.images.err_rel_x)) x $(med(rp.images.err_rel_y)) mpx (x y)"
     rp.capped > 0 && @info "register: $(rp.capped) of $n images brought only some of their stars, about $(s.register.max_stars_per_image) each (max_stars_per_image)"
     rec = Dict{String, Any}(
         "exclude" => s.register.exclude, (s.exclude_file === nothing ? () : ("exclude_file" => s.exclude_file,))...,
@@ -171,8 +171,9 @@ function register_run(ctx, u, dir)
         "own_orders" => Dict{String, Any}(names[e] => rp.own_orders[e] for e in 1:n),
         "order_choice" => Dict{String, Any}(names[e] => string(rp.order_choice[e]) for e in 1:n),
         "heldout_loss" => Dict{String, Any}(names[e] => rp.cv[e] for e in 1:n if !all(isnan, rp.cv[e])),
-        "common_order" => rp.common_order,
-        "common_heldout" => Dict{String, Any}("orders" => rp.common_cv.orders, "loss" => rp.common_cv.loss, "se" => rp.common_cv.se),
+        # each detector's common order, and the held-out loss of each candidate on the reference stars its images detect
+        "common_order" => Dict{String, Any}(k => v for (k, v) in rp.common_order),
+        "common_heldout" => Dict{String, Any}(k => Dict{String, Any}("orders" => c.orders, "loss" => c.loss, "se" => c.se) for (k, c) in rp.common_cv),
         "reference_scale" => rp.reference_scale, "reference_floor_mas" => rp.reference_floor, "error_model" => string(rp.error_model),
         "plane" => Dict{String, Any}("ra0" => rp.plane.ra0, "dec0" => rp.plane.dec0, "scale" => rp.plane.scale),
         "reference_time" => rp.reference_time,

@@ -97,6 +97,7 @@ and the pixels:
 - `meta`: the file's `roman.meta` metadata tree, passed through as ASDF returns it.  The rest are read from it:
 - `band::String`: the filter (`meta.instrument.optical_element`), such as `"F158"`.
 - `detector::Union{Nothing, String}`: the detector (`meta.instrument.detector`), such as `"WFI02"`.
+- `instrument::String`: the instrument (`meta.instrument.name`), `"WFI"` when the file doesn't say.
 - `start_time::Union{Nothing, DateTime}`: the exposure's start (`meta.exposure.start_time`), to the millisecond.
 - `to_sky`: the map `(y, x) -> (ra, dec)` of the file's GWCS (1-based pixels, degrees), as in
   [`load_metadata`](@ref).
@@ -350,7 +351,7 @@ The metadata of a Roman WFI Level 2 file, without reading its pixels:
   that the image's outer edges (half a pixel beyond the edge pixels' centers) map too; `nothing` for a file without a
   GWCS (a synthetic file, say), and `wcs` the GWCS itself;
 - `name`: the image's name ([`CrowdPhot.image_name`](@ref)), its file name without folders or extension;
-- `band`, `detector`, `start_time`, `meta`: as [`load_image`](@ref) returns them;
+- `band`, `instrument`, `detector`, `start_time`, `meta`: as [`load_image`](@ref) returns them;
 - `epoch`: the middle of the exposure, halfway between `meta.exposure.start_time` and `end_time`, as a Modified Julian
   Date in UTC, converted from the scale the file's times state (UTC unless a time says otherwise); `NaN` when the file
   lacks either time;
@@ -376,7 +377,8 @@ function _metadata(afr, fname)
     # halfway in TAI, which is continuous (an exposure may span a leap second), then UTC
     epoch = t0 === nothing || t1 === nothing ? NaN : _tai_to_utc((_tai_mjd(t0.mjd, t0.scale) + _tai_mjd(t1.mjd, t1.scale)) / 2)
     return (; name = image_name(fname), ny = Int(ny), nx = Int(nx), pixel_origin = 0, wcs, to_sky = wcs === nothing ? nothing : sky_map(wcs, fname),
-            band = _meta_string(meta, "instrument", "optical_element"), detector = _meta_string(meta, "instrument", "detector"),
+            band = _meta_string(meta, "instrument", "optical_element"), instrument = something(_meta_string(meta, "instrument", "name"), "WFI"),
+            detector = _meta_string(meta, "instrument", "detector"),
             start_time = t0 === nothing ? nothing : t0.time, epoch, observer = _observer(meta, epoch, fname), meta)
 end
 

@@ -78,6 +78,8 @@ _comp(c, n) = Comp((c.shares, c.m, c.Σ, c.share_out, c.mo, c.Σo, n, get(c, :bi
 mutable struct Registration{D, L}
     names::Vector{String}
     bands::Vector{String}
+    detectors::Vector{String}  # the detectors (`detector_key`), each with its own common part
+    det::Vector{Int}           # each image's detector
     ny::Vector{Int}
     nx::Vector{Int}
     origin::Vector{Int}
@@ -463,11 +465,14 @@ end
 
 """
 The solve of a group's normal equations (`N`, `b`, at order K) for the images' increments: each image's own terms up to
-its order `ks[k]`, and the part common to all the images up to the common order `kc`.  An image's increment reaches the
-higher of the two orders.  For a term of order up to `kc` that an image has no own term for, its coefficient is the
-common one: the mean of the images that have their own (or one shared by all, when none has).  Above `kc` each term's
-coefficients sum to zero over the images that have it (the last one's is minus the others' sum), so that the part
-common to the images stays what their maps made it: only the reference constrains it, and only up to `kc`.  Returns
+its order `ks[k]`, and the part common to the images of its detector up to that detector's common order.  `det[k]` is
+image k's detector and `kc[d]` detector d's common order (without `det`, one detector, and `kc` its order; an integer
+`kc` is every detector's).  An image's increment reaches the higher of the two orders.  Each detector's images are
+constrained apart from the others': for a term of order up to its common order that an image has no own term for, its
+coefficient is the common one, the mean of the detector's images that have their own (or one shared by all of them,
+when none has).  Above it each term's coefficients sum to zero over the detector's images that have it (the last one's
+is minus the others' sum), so that the part common to them stays what their maps made it: only the reference
+constrains it, and only up to the common order.  Returns
 the increments (2nt x images, zero above each image's order), the populations' means `ξ` (the unknowns after the
 images', with stars' motions), and with `cov` the covariance of them all (the increments on the same layout, the means
 last); `nothing` when singular, and then with `weak` (a `Ref`) the first coefficient that makes it so, as (the image's
@@ -475,21 +480,23 @@ place among the group's, its term's order), or `nothing` when that coefficient i
 population's mean).  `work`, a matrix at least the system's size, holds the reduced system (overwritten), so that
 repeated solves need not allocate it.
 """
-solve_group(N::SparseArrays.SparseMatrixCSC, b, nt, ks, kc; cov::Bool = false, work = nothing, weak = nothing) = solve_group_sparse(N, b, nt, ks, kc; cov, weak)
-function solve_group(N, b, nt, ks, kc; cov::Bool = false, work = nothing, weak = nothing)
+solve_group(N::SparseArrays.SparseMatrixCSC, b, nt, ks, kc; det = nothing, cov::Bool = false, work = nothing, weak = nothing) =
+    solve_group_sparse(N, b, nt, ks, kc; det, cov, weak)
+function solve_group(N, b, nt, ks, kc; det = nothing, cov::Bool = false, work = nothing, weak = nothing)
     ne = length(ks); K = findfirst(k -> nterms(k) == nt, 0:MAX_ORDER) - 1; to = term_orders(K)
     P = 2nt * ne; Pt = length(b); nx = Pt - P                  # with stars' motions, the populations' means last
     var(k, a, j) = (k - 1) * 2nt + (a - 1) * nt + j
-    cols = [[var(k, a, j) for k in 1:ne for a in 1:2 for j in 1:nterms(max(ks[k], kc))]; P .+ (1:nx)]
+    kcof, dsets = _detector_sets(ne, kc, det)
+    cols = [[var(k, a, j) for k in 1:ne for a in 1:2 for j in 1:nterms(max(ks[k], kcof(k)))]; P .+ (1:nx)]
     # each eliminated coefficient (a pivot) as a combination of free ones: pivot => [(free, weight)]
     piv = Int[]; comb = Vector{Vector{Tuple{Int, Float64}}}()
-    for a in 1:2, j in 1:nt
-        own = [k for k in 1:ne if to[j] <= ks[k]]
-        if to[j] > kc
+    for a in 1:2, j in 1:nt, Ed in dsets
+        own = [k for k in Ed if to[j] <= ks[k]]
+        if to[j] > kcof(first(Ed))
             isempty(own) && continue
             push!(piv, var(last(own), a, j)); push!(comb, [(var(k, a, j), -1.0) for k in own[1:(end - 1)]])
         else
-            tied = [k for k in 1:ne if to[j] > ks[k]]
+            tied = [k for k in Ed if to[j] > ks[k]]
             isempty(tied) && continue
             src = isempty(own) ? [first(tied)] : own; tied = isempty(own) ? tied[2:end] : tied
             for k in tied
@@ -534,6 +541,14 @@ function solve_group(N, b, nt, ks, kc; cov::Bool = false, work = nothing, weak =
     return (; Θ, ξ, Σ)
 end
 
+# A group's images by detector for the solves: each image's common order, `kcof(k)`, and the detectors' images, each a
+# list in the images' order (one list without `det`).
+function _detector_sets(ne, kc, det)
+    kcof = det === nothing || kc isa Integer ? (k -> Int(kc)) : (k -> kc[det[k]])
+    dsets = det === nothing ? [collect(1:ne)] : [findall(==(d), det) for d in unique(det)]
+    return kcof, dsets
+end
+
 # Whether a group's normal equations are summed and solved sparse (`solve_group_sparse`): `solver` :sparse or :dense, or
 # with :auto when the group has SPARSE_MIN_IMAGES images or more and its median star is in under SPARSE_DEPTH of them, a
 # mosaic, where most image pairs share no star (in a deep stack, where most stars are in most images, it is dense).
@@ -550,37 +565,40 @@ The solve of `solve_group` (the same constraints, the same solution to rounding)
 a sparse matrix: images couple only through the stars they share, so in a mosaic most image pairs have no block.
 `solve_group`'s elimination of the constraints would make the system dense (above the common order each term's last
 image takes minus the others' sum; below it, a term's tied images take the mean of every image that has it), so here
-they are a small dense border instead.  The unknowns are each image's own coefficients (`z`, the sparse interior,
-factored by CHOLMOD), one common coefficient per term up to `kc` that some image lacks (`c`, which the images without
-their own term take), for each term with a constraint one common shift of the images that have their own (each one's
-coefficient is its own plus the shift; the last one, solve_group's pivot, has none of its own, so that a shift only
-the constraint fixes stays out of the interior), and the populations' means (`ξ`).  The constraints: each such common coefficient
-is the mean of the images that have their own (when any has), and above `kc` each term's coefficients sum to zero over
-the images that have it.  The interior is eliminated and the border solved densely.  Returns what `solve_group` does;
+they are a small dense border instead.  Each detector's images (`det`, as `solve_group` takes it) are constrained on
+their own, so each unknown and constraint below is per term and detector.  The unknowns are each image's own
+coefficients (`z`, the sparse interior, factored by CHOLMOD), one common coefficient per term up to the common order
+that some image lacks (`c`, which the images without their own term take), for each term with a constraint one common
+shift of the images that have their own (each one's coefficient is its own plus the shift; the last one, solve_group's
+pivot, has none of its own, so that a shift only the constraint fixes stays out of the interior), and the populations'
+means (`ξ`).  The constraints: each such common coefficient is the mean of the images that have their own (when any
+has), and above the common order each term's coefficients sum to zero over the images that have it.  The interior is eliminated and the border solved densely.  Returns what `solve_group` does;
 `nothing` when the interior (by its relative pivots, as `solve_group`'s) or the border (`_border_ok`) is singular, with
 `weak` set to the image to lower as `solve_group` would find it (for the border, the first image with its own term
 in the failing direction).
 """
-function solve_group_sparse(N::SparseArrays.SparseMatrixCSC, b, nt, ks, kc; cov::Bool = false, weak = nothing)
+function solve_group_sparse(N::SparseArrays.SparseMatrixCSC, b, nt, ks, kc; det = nothing, cov::Bool = false, weak = nothing)
     weak === nothing || (weak[] = nothing)
     ne = length(ks); K = findfirst(k -> nterms(k) == nt, 0:MAX_ORDER) - 1; to = term_orders(K)
     P = 2nt * ne; Pt = length(b); nx = Pt - P
     var(k, a, j) = (k - 1) * 2nt + (a - 1) * nt + j
+    kcof, dsets = _detector_sets(ne, kc, det)
     # a constrained term's last own image is pinned out of the interior (solve_group's pivot for a zero sum), and its own
     # images' common shift is a border unknown: so the interior holds only what the data can see.  That shift may be
     # fixed only by the constraint: above kc by the zero sum alone, at or below by the tied images' data through the
     # mean.  The interior is then positive definite whenever the constrained problem is
-    constrained(j) = any(k -> to[j] <= ks[k], 1:ne) && (to[j] > kc || any(k -> to[j] > ks[k], 1:ne))
-    pinned = Set(var(maximum(k for k in 1:ne if to[j] <= ks[k]), a, j) for a in 1:2, j in 1:nt if constrained(j))
+    # (each detector's images on their own)
+    constrained(j, Ed) = any(k -> to[j] <= ks[k], Ed) && (to[j] > kcof(first(Ed)) || any(k -> to[j] > ks[k], Ed))
+    pinned = Set(var(maximum(k for k in Ed if to[j] <= ks[k]), a, j) for a in 1:2, j in 1:nt, Ed in dsets if constrained(j, Ed))
     own = [var(k, a, j) for k in 1:ne for a in 1:2 for j in 1:nt if to[j] <= ks[k] && var(k, a, j) ∉ pinned]
     no = length(own); opos = zeros(Int, Pt); opos[own] = 1:no
     # the border's unknowns (common coefficients and common shifts, then the means) as columns of θ (Qy), and the
     # constraints' rows on [z; border] (Cz on z, Cy on the border)
     QI = Int[]; QJ = Int[]; nc = 0; yown = Vector{Int}[]; yorder = Int[]             # each common unknown's own images, term order
     CzI = Int[]; CzJ = Int[]; CzV = Float64[]; CyI = Int[]; CyJ = Int[]; CyV = Float64[]; nλ = 0
-    for a in 1:2, j in 1:nt
-        ownk = [k for k in 1:ne if to[j] <= ks[k]]
-        if to[j] > kc
+    for a in 1:2, j in 1:nt, Ed in dsets
+        ownk = [k for k in Ed if to[j] <= ks[k]]
+        if to[j] > kcof(first(Ed))
             isempty(ownk) && continue
             # the common shift g of every own image's coefficient (the pinned one's is g alone); zero sum: Σ z + n g = 0
             nc += 1; for k in ownk; push!(QI, var(k, a, j)); push!(QJ, nc); end; push!(yown, ownk); push!(yorder, to[j])
@@ -588,7 +606,7 @@ function solve_group_sparse(N::SparseArrays.SparseMatrixCSC, b, nt, ks, kc; cov:
             for k in ownk[1:(end - 1)]; push!(CzI, nλ); push!(CzJ, opos[var(k, a, j)]); push!(CzV, 1.0); end
             push!(CyI, nλ); push!(CyJ, nc); push!(CyV, length(ownk))
         else
-            tied = [k for k in 1:ne if to[j] > ks[k]]
+            tied = [k for k in Ed if to[j] > ks[k]]
             isempty(tied) && continue
             nc += 1; for k in tied; push!(QI, var(k, a, j)); push!(QJ, nc); end; push!(yown, ownk); push!(yorder, to[j])
             if !isempty(ownk)
@@ -1219,13 +1237,13 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
             if !sets.sparse[k]                                     # the dense solve's buffers (a sparse one allocates its own)
                 nbuf[k] = parent(N); (wbuf[k] === nothing || size(wbuf[k], 1) < size(N, 1)) && (wbuf[k] = similar(parent(N)))
             end
-            sol = solve_group(N, b, R.nt, kq[E], kc; work = wbuf[k], weak)
+            sol = solve_group(N, b, R.nt, kq[E], kc; det = R.det[E], work = wbuf[k], weak)
             # singular (images tied to the rest by too few stars, say): the image whose own coefficient made it so is taken
             # below that term's order, for this solve and those after, until it is not
             while sol === nothing
                 weak[] === nothing && return nothing
                 e = E[weak[][1]]; kq[e] = kmax[e] = weak[][2] - 1
-                sol = solve_group(N, b, R.nt, kq[E], kc; work = wbuf[k], weak)
+                sol = solve_group(N, b, R.nt, kq[E], kc; det = R.det[E], work = wbuf[k], weak)
             end
             Θ[:, E] = sol.Θ; ξs[k] = sol.ξ
             last[k] = keep_normals || cov ? (N, b) : nothing
@@ -1240,7 +1258,7 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
         end
         fixed !== nothing && break
         if solves >= ro.max_solves
-            warn!("the registration (orders up to $(maximum(ks; init = 0)), common $kc) did not settle in $(ro.max_solves) solves" *
+            warn!("the registration (orders up to $(maximum(ks; init = 0)), common $(maximum(kc; init = 0))) did not settle in $(ro.max_solves) solves" *
                   (prev === nothing ? "" : ": its last clipping dropped $(count(prev[1] .& .!active)) detections and $(count(prev[2] .& .!gactive)) reference stars"))
             break
         end
@@ -1267,7 +1285,7 @@ function registration_fit(R, sets, ks, kc, o, ro, held; start = nothing, fixed =
     end
     set_prior!(R, prior)
     # the covariance of the last solve (its systems as solved, at the linearization they were built at)
-    Σs = cov ? [solve_group(N, b, R.nt, kq[E], kc; cov = true).Σ for ((N, b), E) in zip(last, sets.groups)] : Vector{Any}(nothing, length(sets.groups))
+    Σs = cov ? [solve_group(N, b, R.nt, kq[E], kc; det = R.det[E], cov = true).Σ for ((N, b), E) in zip(last, sets.groups)] : Vector{Any}(nothing, length(sets.groups))
     normals = keep_normals && all(!isnothing, last) ? last : nothing
     return (; Θ, Σ = Σs, ks = kq, kc, floors, kg, vg, active, gactive, u, solves, relin, lin_error = lerr, error_model = em, prior, normals)
 end
@@ -1513,35 +1531,39 @@ end
 _contrasts(var, own) = [[(var(k), 1.0), (var(last(own)), -1.0)] for k in own[1:(end - 1)]]
 _var(nt, q, a, j) = (q - 1) * 2nt + (a - 1) * nt + j               # image q's coefficient of term j on axis a
 
-# The own-order candidates' blocks (the common order 0): candidate k adds the order-k terms' contrasts between the images
-# whose highest solvable order `caps[q]` reaches k (and with order 0, the constant term's common coefficient).
-function _own_blocks(nt, K, caps)
+# The own-order candidates' blocks (every detector's common order 0; `det[q]` image q's detector): candidate k adds the
+# order-k terms' contrasts between each detector's images whose highest solvable order `caps[q]` reaches k (and with
+# order 0, each detector's constant term's common coefficient).
+function _own_blocks(nt, K, caps, det)
     to = term_orders(K)
     map(0:K) do k
         cols = Vector{Tuple{Int, Float64}}[]
-        for a in 1:2, j in 1:nt
+        for a in 1:2, j in 1:nt, d in unique(det)
             to[j] == k || continue
+            Ed = findall(==(d), det)
             # the constant term's common coefficient even when no image can take its own (as solve_group ties them all)
-            k == 0 && push!(cols, [(_var(nt, q, a, j), 1.0) for q in eachindex(caps)])
-            own = [q for q in eachindex(caps) if caps[q] >= k]
+            k == 0 && push!(cols, [(_var(nt, q, a, j), 1.0) for q in Ed])
+            own = [q for q in Ed if caps[q] >= k]
             isempty(own) || append!(cols, _contrasts(q -> _var(nt, q, a, j), own))
         end
         cols
     end
 end
 
-# The common-order candidates' blocks (the images' own orders `ks`): every term's contrasts between the images that have
-# it, then candidate kc adds the order-kc terms' common coefficients.
-function _common_blocks(nt, K, ks, kcs)
+# The common-order candidates' blocks (the images' own orders `ks`, `det[q]` image q's detector): every term's
+# contrasts between each detector's images that have it, then candidate kc adds the order-kc terms' common coefficients
+# of each detector whose highest common order `kcap[d]` reaches kc.
+function _common_blocks(nt, K, ks, kcs, det, kcap)
     to = term_orders(K)
     map(kcs) do kc
         cols = Vector{Tuple{Int, Float64}}[]
-        for a in 1:2, j in 1:nt
+        for a in 1:2, j in 1:nt, d in unique(det)
+            Ed = findall(==(d), det)
             if kc == first(kcs)
-                own = [q for q in eachindex(ks) if ks[q] >= to[j]]
+                own = [q for q in Ed if ks[q] >= to[j]]
                 isempty(own) || append!(cols, _contrasts(q -> _var(nt, q, a, j), own))
             end
-            to[j] <= kc && (kc == first(kcs) || to[j] == kc) && push!(cols, [(_var(nt, q, a, j), 1.0) for q in eachindex(ks)])
+            to[j] <= min(kc, kcap[d]) && (kc == first(kcs) || to[j] == kc) && push!(cols, [(_var(nt, q, a, j), 1.0) for q in Ed])
         end
         cols
     end
@@ -1574,8 +1596,9 @@ Each image's order and the common order, by held-out stars (docs: "The solve"). 
 group is solved with each fold left out, each image at k or the highest it can be solved for without that fold, the
 common part at order 0; every image is scored on its own held-out detections, each one's χ² against its star's other
 detections capped at clip², and takes the lowest order within one standard error of its best (`pick_order`, the
-image's 8 x 8 blocks the units).  Then the common order, from 0 to `common_max_order` (and to the highest order an image
-took), solved the same way and scored on the held-out reference stars against their detections.  The folds are taken one
+image's 8 x 8 blocks the units).  Then each detector's common order, from 0 to its cap `kcmax[d]` (and to the highest
+order an image took): every detector at each candidate in turn, solved the same way and scored on the held-out reference
+stars against their detections, and each detector picks from the scores of the reference stars its images detect.  The folds are taken one
 at a time, each group's system less the fold's stars solved for every candidate from one factorization
 (`_nested_solve!`); the held-out stars are scored with the solve's maps and its populations' means.  `normals`, each
 group's normal equations over all its stars at the base fit, when the base fit kept them.
@@ -1593,11 +1616,12 @@ function choose_orders(R, sets, base, o, kcmax; fixed_order = nothing, normals =
     # one pass: per fold, per group, the system less the fold's stars (with `refs`, its reference stars too) in a buffer,
     # solved for the candidates the basis `blocks(f, E)` nests; per candidate the folds' increments and means
     # (a sparse group solves each candidate's orders, `orders(f, E)`, on its own: a prefix of a fill-reducing
-    # factorization is no candidate's)
+    # factorization is no candidate's), and whether each candidate solved in each group (`ok[c, k]`; one that didn't
+    # leaves that group's increments and means zero)
     function pass(ncand, blocks, orders, refs)
         Θc = [[zeros(2nt, ne) for _ in 1:FOLDS] for _ in 1:ncand]
-        ξc = [[Vector{Vector{Float64}}(undef, length(sets.groups)) for _ in 1:FOLDS] for _ in 1:ncand]
-        ok = trues(ncand)
+        ξc = [[[zeros(length(Ns[k][2]) - 2nt * length(E)) for (k, E) in enumerate(sets.groups)] for _ in 1:FOLDS] for _ in 1:ncand]
+        ok = trues(ncand, length(sets.groups))
         for (k, E) in enumerate(sets.groups)
             Pt = length(Ns[k][2]); P = 2nt * length(E); sp = sets.sparse[k]
             Nbuf = sp ? nothing : Matrix{Float64}(undef, Pt, Pt); B = sp ? nothing : Matrix{Float64}(undef, Pt, Pt)
@@ -1606,13 +1630,13 @@ function choose_orders(R, sets, base, o, kcmax; fixed_order = nothing, normals =
                 Nf, bf = normal_equations(R, E, W, Wg, base.active, base.gactive, stars, k; out = Nbuf, sparse = sp)
                 sols = if sp
                     Nf = Ns[k][1] - Nf; bf = Ns[k][2] - bf
-                    [(sol = solve_group(Nf, bf, nt, kso, kco); sol === nothing ? nothing : vcat(vec(sol.Θ), sol.ξ)) for (kso, kco) in orders(f, E)]
+                    [(sol = solve_group(Nf, bf, nt, kso, kco; det = R.det[E]); sol === nothing ? nothing : vcat(vec(sol.Θ), sol.ξ)) for (kso, kco) in orders(f, E)]
                 else
                     Nf .= Ns[k][1] .- Nf; bf .= Ns[k][2] .- bf
                     _nested_solve!(Nf, bf, _nested_basis(Pt, P, blocks(f, E))..., B)
                 end
                 for (c, θ) in enumerate(sols)
-                    θ === nothing && (ok[c] = false; continue)
+                    θ === nothing && (ok[c, k] = false; continue)
                     Θc[c][f + 1][:, E] = reshape(θ[1:P], 2nt, length(E)); ξc[c][f + 1][k] = θ[(P + 1):Pt]
                 end
             end
@@ -1637,9 +1661,10 @@ function choose_orders(R, sets, base, o, kcmax; fixed_order = nothing, normals =
     cdet = constraining(R, base.active, base.gactive)
     clip2 = o.clip^2
     if fixed_order === nothing
-        own_blocks(f, E) = _own_blocks(nt, K, ocaps[f + 1][E])
+        own_blocks(f, E) = _own_blocks(nt, K, ocaps[f + 1][E], R.det[E])
         own_orders(f, E) = [(min.(k, ocaps[f + 1][E]), 0) for k in 0:K]       # the same solutions, as solve_group's orders
-        ok, Θc, ξc = pass(K + 1, own_blocks, own_orders, false)
+        okg, Θc, ξc = pass(K + 1, own_blocks, own_orders, false)
+        ok = vec(all(okg; dims = 2))
         L = [fill(NaN, length(cdet[e]), K + 1) for e in 1:ne]; cand = copy(ok)
         for k in 0:K
             ok[k + 1] || continue
@@ -1666,31 +1691,43 @@ function choose_orders(R, sets, base, o, kcmax; fixed_order = nothing, normals =
         picks = [(; loss = fill(NaN, K + 1), se = fill(NaN, K + 1), order = fixed_order) for _ in 1:ne]
         ks = [R.excluded[e] ? 0 : fixed_order for e in 1:ne]; how = [R.excluded[e] ? :excluded : :fixed for e in 1:ne]
     end
-    # the common order, scored on the reference: every term's contrasts between the images that have it (each at its own
-    # order, or the highest it can be solved for without the fold), then candidate kc adds the order-kc common coefficients
-    kcs = 0:min(kcmax, maximum(ks[.!R.excluded]; init = 0))
+    # the common orders, scored on the reference: every term's contrasts between each detector's images that have it
+    # (each at its own order, or the highest it can be solved for without the fold), then candidate kc adds the order-kc
+    # common coefficients of the detectors whose cap reaches it
+    nd = length(R.detectors)
+    kcs = 0:min(maximum(kcmax), maximum(ks[.!R.excluded]; init = 0)); kcap = min.(kcmax, last(kcs))
     rs = [s for s in eachindex(R.members) if R.ref[s] > 0 && base.gactive[s]]
     Lc = fill(NaN, length(rs), length(kcs)); candc = trues(length(kcs))
     if length(kcs) > 1
-        common_blocks(f, E) = _common_blocks(nt, K, [min(ks[e], ccaps[f + 1][e]) for e in E], kcs)
-        common_orders(f, E) = [([min(ks[e], ccaps[f + 1][e]) for e in E], kc) for kc in kcs]
+        common_blocks(f, E) = _common_blocks(nt, K, [min(ks[e], ccaps[f + 1][e]) for e in E], kcs, R.det[E], kcap)
+        common_orders(f, E) = [([min(ks[e], ccaps[f + 1][e]) for e in E], min.(kc, kcap)) for kc in kcs]
         okc, Θc, ξc = pass(length(kcs), common_blocks, common_orders, true)
-        candc .= okc
+        candc .= vec(any(okc; dims = 2))
         for (c, kc) in enumerate(kcs)
-            okc[c] || continue
+            candc[c] || continue
             st = heldout(Θc[c], ξc[c])
             for (q, s) in enumerate(rs)
                 isnan(st.r_g[s][1]) && continue
                 Lc[q, c] = min(chi2(st.r_g[s], _ref_cov(R, R.ref[s], base.kg, base.vg) + st.V_g[s]), clip2)
             end
         end
-        rows = findall(q -> all(isfinite, view(Lc, q, findall(candc))), axes(Lc, 1))
-        pc = isempty(rows) ? (; loss = fill(NaN, length(kcs)), se = fill(NaN, length(kcs)), order = 0) : pick_order(Lc[rows, :], candc, R.sblock[rs[rows]])
-        kc = kcs[something(pc.order, 0) + 1]
+        # each detector from the reference stars its images detect (a star on two detectors counts for both), among the
+        # candidates up to its cap
+        seen = [falses(nd) for _ in rs]
+        for (q, s) in enumerate(rs), i in R.members[s]; base.active[i] && (seen[q][R.det[R.img[i]]] = true); end
+        # (a candidate counts for a detector when it solved in every group the detector's images are in: a group that failed
+        # doesn't veto the others' detectors)
+        pcs = map(1:nd) do d
+            gd = unique(gimg[e] for e in 1:ne if R.det[e] == d && gimg[e] > 0)
+            cd = [all(view(okc, c, gd)) for c in eachindex(kcs)] .& (kcs .<= kcap[d])
+            rows = findall(q -> seen[q][d] && all(isfinite, view(Lc, q, findall(cd))), axes(Lc, 1))
+            isempty(rows) ? (; loss = fill(NaN, length(kcs)), se = fill(NaN, length(kcs)), order = 0) : pick_order(Lc[rows, :], cd, R.sblock[rs[rows]])
+        end
+        kc = [kcs[something(pcs[d].order, 0) + 1] for d in 1:nd]
     else
-        pc = (; loss = [NaN], se = [NaN], order = 0); kc = first(kcs)
+        pcs = fill((; loss = [NaN], se = [NaN], order = 0), nd); kc = fill(first(kcs), nd)
     end
-    return (; ks, kc, picks, how, common = (; orders = collect(kcs), loss = pc.loss, se = pc.se))
+    return (; ks, kc, picks, how, common = [(; orders = collect(kcs), loss = pcs[d].loss, se = pcs[d].se) for d in 1:nd])
 end
 
 # ------------------------------------------------------------------------------------------------------- the entry point
@@ -1765,6 +1802,17 @@ function _detections!(d, st, e, m, ny, nx, origin)
 end
 
 """
+    detector_key(image) -> String
+
+An image's detector, as `register_images` gives each its own common part: its metadata's `instrument` and `detector`
+joined by a slash (`"WFI/WFI07"`, `"WFC3/IR"`), whichever of them it has, or `"unknown"` with neither.
+"""
+function detector_key(im)
+    parts = [String(x) for x in (get(im, :instrument, nothing), get(im, :detector, nothing)) if x !== nothing && !isempty(x)]
+    return isempty(parts) ? "unknown" : join(parts, "/")
+end
+
+"""
     register_images(catalogs, images, gaia; maps = fill(nothing, length(images)),
                     options = AstrometryOptions(max_order = 5), register = RegisterOptions(),
                     reference = GaiaDR3Reference(), observer_fallback = :earth, preselected = false) -> (; maps, report)
@@ -1772,8 +1820,9 @@ end
 The registration of many images' catalogs in one solve (docs/src/cli/register.md): each image's final astrometric map,
 its map from the single-image fit (`maps[e]`, an [`AstrometricMap`](@ref) or `nothing`) plus an increment fitted here
 with every star the images share and the reference `gaia` (Gaia DR3's columns, as [`fit_image_astrometry`](@ref) takes
-them).  `images[e]` is a loader's metadata (`name`, `band`, `ny`, `nx`, `pixel_origin`, `to_sky`, `epoch`, `observer`)
-and `catalogs[e]` its catalog (the columns `fit_image_astrometry` takes, and `mag_<band>`), in `pixel_origin`.
+them).  `images[e]` is a loader's metadata (`name`, `band`, `ny`, `nx`, `pixel_origin`, `to_sky`, `epoch`, `observer`,
+and optionally `instrument` and `detector`, which give each detector its own common part: [`detector_key`](@ref
+CrowdPhot.Astrometry.detector_key)) and `catalogs[e]` its catalog (the columns `fit_image_astrometry` takes, and `mag_<band>`), in `pixel_origin`.
 
 1. Each image's stars are cut by `options` (as the per-image fit cuts them; with `preselected`, each catalog holds only
    the rows [`select_stars`](@ref CrowdPhot.Astrometry.select_stars) keeps with these options, and they are not cut
@@ -1857,7 +1906,8 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     (; img, p, C, P, mag, snr, block) = dets
     n = length(img)
     q = [(mf = mfs[img[i]]; o_ = origins[img[i]] - 1; V2((p[i][1] + o_ - mf.y0) / mf.h, (p[i][2] + o_ - mf.x0) / mf.h)) for i in 1:n]
-    R = Registration{D, D * D}(names, [String(im.band) for im in images], nys, nxs, origins, Any[im.to_sky for im in images], epochs, epoch_id, Vector{Union{Nothing, AstrometricMap}}(maps),
+    dkeys = [detector_key(im) for im in images]; detectors = unique(dkeys)
+    R = Registration{D, D * D}(names, [String(im.band) for im in images], detectors, [findfirst(==(k), detectors) for k in dkeys], nys, nxs, origins, Any[im.to_sky for im in images], epochs, epoch_id, Vector{Union{Nothing, AstrometricMap}}(maps),
                      excluded, frame, K, nt, img, p, C, q, P, fill(zero(V2), n), D == 4 ? [(epochs[img[i]] - t_mid) / 365.25 for i in 1:n] : zeros(n),
                      Vector{V2}(undef, n), Vector{M2}(undef, n), mag, snr, block, zeros(Int32, n), Vector{Int}[], Int[], Int[], Int[],
                      SVector{D, Float64}[], SMatrix{D, D, Float64, D * D}[], SMatrix{D, D, Float64, D * D}[], SVector{D, Float64}[], Int64[],
@@ -1999,24 +2049,31 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     end
     held = [excluded[e] || length(cdet[e]) < FEW_STARS for e in 1:ne]
 
-    # the common part rests on the reference: at most the order a group's reference stars can fix (as many as its terms)
-    nref = [count(s -> R.ref[s] > 0, ss) for ss in sets.stars]
-    kref = maximum(filter(k -> nterms(k) <= minimum(nref), 0:kcmax); init = 0)
-    if kref < kcmax
-        warn!("the common order is at most $kref: a group of images has only $(minimum(nref)) reference star$(minimum(nref) == 1 ? "" : "s"), too few for a higher one")
-        kcmax = kref
+    # each detector's common part rests on the reference stars its images detect: at most the order they can fix (as many
+    # as its terms) in each group the detector is in
+    nd = length(R.detectors); kcmaxd = fill(kcmax, nd)
+    for d in 1:nd
+        nref = [count(s -> R.ref[s] > 0 && any(i -> active0[i] && R.det[R.img[i]] == d, R.members[s]), ss) for (k, ss) in enumerate(sets.stars) if any(e -> R.det[e] == d, sets.groups[k])]
+        isempty(nref) && continue                              # only excluded images
+        n = minimum(nref); kcmaxd[d] = maximum(filter(k -> nterms(k) <= n, 0:kcmax); init = 0)
+        who = nd == 1 ? "the images" : "detector $(R.detectors[d])'s images"
+        if n < FEW_STARS
+            warn!("$who' common part rests on $n reference star$(n == 1 ? "" : "s") (fewer than $FEW_STARS)$(length(nref) > 1 ? " in a group" : ""): its common order is at most $(kcmaxd[d])")
+        elseif kcmaxd[d] < kcmax
+            warn!("$who' common order is at most $(kcmaxd[d]): $(length(nref) > 1 ? "in a group " : "")they detect only $n reference stars, too few for a higher one")
+        end
     end
     # 6. the base fit, the orders, the final fit
     ks0 = fixed_order === nothing ? caps : [excluded[e] ? 0 : fixed_order for e in 1:ne]
-    base = registration_fit(R, sets, ks0, kcmax, o, ro, held; keep_normals = true, warn!)
+    base = registration_fit(R, sets, ks0, kcmaxd, o, ro, held; keep_normals = true, warn!)
     if base === nothing
         nr = count(>(0), R.ref)
         throw(ArgumentError(nr < FEW_STARS ? "the registration is singular: its frame rests on $nr reference star$(nr == 1 ? "" : "s"), too few to fix it (a lower snr_min, a fainter g_max or a smaller isolation finds more)" :
                                              "the registration is singular at the images' highest orders: too few stars or reference matches"))
     end
-    ch = choose_orders(R, sets, base, o, kcmax; fixed_order, normals = base.normals, warn!)
+    ch = choose_orders(R, sets, base, o, kcmaxd; fixed_order, normals = base.normals, warn!)
     # the final fit: its first solve from the base fit's normal equations (the same weights; they hold every order)
-    fit = (ch.ks == ks0 && ch.kc == kcmax) ? registration_fit(R, sets, ch.ks, ch.kc, o, ro, held; fixed = base, cov = true, normals = base.normals) :
+    fit = (ch.ks == ks0 && ch.kc == kcmaxd) ? registration_fit(R, sets, ch.ks, ch.kc, o, ro, held; fixed = base, cov = true, normals = base.normals) :
           registration_fit(R, sets, ch.ks, ch.kc, o, ro, held; start = base, cov = true, normals = base.normals, warn!)
     nsolves_base = base.solves; base = nothing           # its per-detection state isn't needed any more
     fit === nothing && throw(ArgumentError("the registration is singular at the chosen orders"))
@@ -2035,7 +2092,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     # 7. the excluded images, each against its stars' positions from the solve and the reference
     W, Wg = _weights(R, fit.floors, fit.kg, fit.vg)
     st = any(excluded) ? member_stats(R, fit.u, W, Wg, fit.active, fit.gactive; int = false, all = false) : nothing
-    Θ = copy(fit.Θ); kfin = [excluded[e] ? 0 : max(fit.ks[e], fit.kc) for e in 1:ne]; Σex = Dict{Int, Matrix{Float64}}(); exfit = Dict{Int, Any}()
+    Θ = copy(fit.Θ); kfin = [excluded[e] ? 0 : max(fit.ks[e], fit.kc[R.det[e]]) for e in 1:ne]; Σex = Dict{Int, Matrix{Float64}}(); exfit = Dict{Int, Any}()
     for e in findall(excluded)
         r = fit_excluded(R, e, st, o; warn!)
         Θ[:, e] = r.Θ; kfin[e] = r.k; Σex[e] = r.Σ; exfit[e] = r
@@ -2064,7 +2121,8 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
               proper_motions = D == 4, motions, epoch_gap = ro.epoch_gap, plane = (; ra0 = frame.ra0, dec0 = frame.dec0, scale = frame.scale),
               reference_time = t_mid, reference_scale = fit.kg, error_model = fit.error_model, reference_floor = sqrt(fit.vg) * frame.scale * 1000,   # mas
               orders = kfin, own_orders = [excluded[e] ? kfin[e] : fit.ks[e] for e in 1:ne], order_choice = [excluded[e] ? exfit[e].how : ch.how[e] for e in 1:ne],
-              cv = [ch.picks[e].loss for e in 1:ne], cv_se = [ch.picks[e].se for e in 1:ne], common_order = ch.kc, common_cv = ch.common,
+              cv = [ch.picks[e].loss for e in 1:ne], cv_se = [ch.picks[e].se for e in 1:ne], common_order = Dict(R.detectors[d] => ch.kc[d] for d in eachindex(R.detectors)),
+              common_cv = Dict(R.detectors[d] => ch.common[d] for d in eachindex(R.detectors)),
               coarse = [isnan(c[1]) ? nothing : (c[1], c[2]) for c in coarse],
               epochs = [(; epoch = k, first = minimum(epochs[epoch_id .== k]), last = maximum(epochs[epoch_id .== k]), images = count(==(k), epoch_id)) for k in 1:maximum(epoch_id)],
               solves = (; base = nsolves_base, final = fit.solves), relinearizations = R.relinearizations, linearization_error = fit.lin_error,
@@ -2182,7 +2240,7 @@ function subset_solve(R, inset, fit, W, Wg, solver)
         end
         isempty(sets.stars[k]) && (push!(why, "$(join(R.names[E], ", ")): no stars"); continue)
         N, b = normal_equations(R, E, W, Wg, fit.active, fit.gactive, sets.stars[k], R.sgroup[first(sets.stars[k])]; sparse = _sparse_group(R, E, sets.stars[k], solver))
-        sol = solve_group(N, b, R.nt, fit.ks[E], fit.kc)
+        sol = solve_group(N, b, R.nt, fit.ks[E], fit.kc; det = R.det[E])
         sol === nothing ? push!(why, "$(join(R.names[E], ", ")): singular") : (Θ[:, E] = sol.Θ)
     end
     return Θ, why
@@ -2207,17 +2265,18 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
     Σof(e) = R.excluded[e] ? Σex[e] : Σblock[e]
     inc_err = [(sqrt(Σof(e)[1, 1]), sqrt(Σof(e)[nt + 1, nt + 1])) for e in 1:ne]
     inc_rms = [(mpx * _rms(Bs[e] * Θ[1:nt, e]), mpx * _rms(Bs[e] * Θ[(nt + 1):end, e])) for e in 1:ne]
-    # the statistical error of each map minus its group's mean, and of the mean: the mean of the images' coefficients up to
-    # the common order (above it they sum to zero), evaluated through each image's own basis
+    # the statistical error of each map minus the mean of its detector's maps in its group, and of that mean: the mean of
+    # those images' coefficients up to their common order (above it they sum to zero), evaluated through each image's own basis
     err_rel = fill((NaN, NaN), ne); err_common = fill((NaN, NaN), ne)
-    pc = nterms(fit.kc)
-    for (k, E) in enumerate(sets.groups)
+    for (k, E) in enumerate(sets.groups), d in unique(R.det[E])
+        Ed = findall(e -> R.det[e] == d, E); pc = nterms(fit.kc[d])
         A = zeros(2pc, _covsize(fit.Σ[k]))                 # the mean coefficients, cy then cx, from the group's (not its population means)
-        for (q, e) in enumerate(E), a in 1:2, j in 1:pc
-            A[(a - 1) * pc + j, (q - 1) * 2nt + (a - 1) * nt + j] = 1 / length(E)
+        for q in Ed, a in 1:2, j in 1:pc
+            A[(a - 1) * pc + j, (q - 1) * 2nt + (a - 1) * nt + j] = 1 / length(Ed)
         end
         SA = _covmul(fit.Σ[k], Matrix(A')); V = A * SA      # Cov(θ, mean) and the mean's covariance
-        for (q, e) in enumerate(E)
+        for q in Ed
+            e = E[q]
             v = map(1:2) do a
                 rows = (q - 1) * 2nt + (a - 1) * nt .+ (1:nt); ca = (a - 1) * pc .+ (1:pc); ra = (a - 1) * nt .+ (1:nt)
                 Σaa = Σblock[e][ra, ra]; Saa = SA[rows, ca]; Vaa = V[ca, ca]
@@ -2322,7 +2381,7 @@ function diagnostics(R, sets, fit, Θ, ks, Σex, exfit, ro, o, W, Wg, epoch_id)
         phase[b] = (; terms = sel.terms, cy = f.bias.cy, cx = f.bias.cx, rms_y = mpx * ry, rms_x = mpx * rx, chi2 = f.chi2, dof = f.dof, p = f.p,
                     steps = sel.steps, n = length(ii), floor = bfloor[b])
     end
-    images = (; image = copy(R.names), band = copy(R.bands), n_det, n_ref, floor = floor_,
+    images = (; image = copy(R.names), band = copy(R.bands), detector = R.detectors[R.det], common_order = [fit.kc[R.det[e]] for e in 1:ne], n_det, n_ref, floor = floor_,
               rms_int_x = last.(rms_int), rms_int_y = first.(rms_int), rms_ref_x = last.(rms_ref), rms_ref_y = first.(rms_ref),
               inc_x = last.(inc), inc_y = first.(inc), inc_err_x = last.(inc_err), inc_err_y = first.(inc_err),
               inc_rms_x = last.(inc_rms), inc_rms_y = first.(inc_rms), err_rel_x = last.(err_rel), err_rel_y = first.(err_rel),
