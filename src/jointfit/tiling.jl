@@ -233,8 +233,9 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
         lats[e] = _pixel_lattice(fps[e], frame)
     end
     box = _box_dims(options)
-    # source pairs in H: those whose stamps can overlap in an image (linearize's pair_bounds), a square of this half-width
-    # in area at any rotation
+    # source pairs in H: those whose stamps can overlap in an image (linearize's pair_bounds), per image a square of
+    # this half-width in area at its rotation; over images at several rotations their union, within the squares'
+    # circumscribed disc, π/2 their area (estimated at that, for any rotations; a skewed map's parallelogram reaches past it)
     reach = (2 * options.fit.fit_rad + 1) * maximum(_native_scale(fps[e]) for e in keep) / frame.scale * 1.01
     # the bytes held besides the fit while the cell of images `es` is fitted (`reserve`), on the CPU only
     cell_reserve(es) = reserve === nothing ? 0.0 : Float64(reserve(es))
@@ -260,7 +261,7 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
         ns = ρ * length(pr) * length(pc)
         npix = sum(c -> length(c.rows) * length(c.cols), cutouts); nb = length(unique(fps[c.image].band for c in cutouts))
         # on the CPU (the host's memory, the whole process) also the products and spike_ratio's tables (_after_fit)
-        est(b) = _memory_estimate(npix, length(cutouts), nb, ns, ns * ρp * (2reach)^2 / 2, b, T) +
+        est(b) = _memory_estimate(npix, length(cutouts), nb, ns, ns * ρp * (π / 2) * (2reach)^2 / 2, b, T) +
                  (is_cpu(b) ? r + _after_fit(prods, request, product_eltype, npix, nb, K * length(pr), K * length(pc)) : 0.0)
         mem_ests = [est(first(b)) for b in budgets]
         return (; core = (cr, cc), padded = (pr, pc), offset, frame = tf, cell = ic, mem_est = est(backend), mem_ests, reserve = r, cutouts = [c for c in cutouts])

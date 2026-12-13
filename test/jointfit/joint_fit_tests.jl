@@ -2,7 +2,7 @@ using CrowdPhot
 using CrowdPhot.Joint
 using CrowdPhot.PSF: CircularGaussianPRF, ImagePSF, GriddedPSFModel, evaluate, evaluate_fg
 using StableRNGs: StableRNG
-using LinearAlgebra: norm, diag
+using LinearAlgebra: norm, diag, I
 using Test
 import Logging
 
@@ -428,6 +428,14 @@ end
     k = isfinite.(σ64)
     @test eltype(σ32) == Float64 && isfinite.(σ32) == k
     @test σ32[k] ≈ σ64[k] rtol = 1e-10
+    # a coupling whose square underflows Float32 (1e-30) still makes a neighbor, as in Float64, beside a far stronger
+    # pair (0.5) elsewhere: the singular own blocks' covariances depend on the neighbor count, through the ridge (twice
+    # as large without the scores' per-source scale)
+    function hp(T)
+        Hd = cat(ones(T, 3, 3, 2), 2 .* repeat(Matrix{T}(I, 3, 3), 1, 1, 2); dims = 3); Ho = cat(fill(T(1e-30), 3, 3), T(0.5) .* Matrix{T}(I, 3, 3); dims = 3)
+        J.HostH(Hd, Ho, ones(T, 3, 4), ones(T, 3, 4), Int32[1, 2, 2, 3, 3], Int32[2, 4], Int32[1, 1, 2, 2, 3], Int32[1, 2], Int32[1, 3])
+    end
+    @test J.marginal_covariances(hp(Float32); k = 1) ≈ J.marginal_covariances(hp(Float64); k = 1) rtol = 1e-6
 end
 
 @testset "CPU kernels do not allocate per pixel" begin

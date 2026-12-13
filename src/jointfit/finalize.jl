@@ -83,7 +83,9 @@ end
 
 # Source a = a0 + i's k most strongly coupled neighbors over its active parameters (Frobenius norm of the coupling
 # block's active rows), descending, rows' slots then columns', ties to the earlier: `nb[:, i]`, `cnt[i]` of them
-# (-1 for a source without active parameters).
+# (-1 for a source without active parameters).  The couplings are first scaled by a power of two putting the source's
+# largest near 1: exact, so the ranking and its ties are the unscaled ones, but squares of small couplings in small units
+# neither underflow to 0 (dropping the neighbor) nor go subnormal (which Metal flushes to 0 and the CPU keeps).
 @kernel function topk_kernel!(nb, sc, cnt, @Const(Ho), @Const(hdiag), @Const(ptr), @Const(nbr), @Const(cptr), @Const(cslot), @Const(row), a0, k)
     i = @index(Global)
     a = a0 + i; P = size(hdiag, 1); T = eltype(sc)
@@ -91,15 +93,19 @@ end
     for p in 1:P; hdiag[p, a] > 0 && (m += 1); end
     n = 0
     if m > 0
+        mx = zero(T)
+        for q in ptr[a]:(ptr[a + 1] - Int32(1)), c in 1:P, t in 1:P; hdiag[t, a] > 0 && (mx = max(mx, abs(Ho[t, c, q]))); end
+        for t2 in cptr[a]:(cptr[a + 1] - Int32(1)), t in 1:P, r in 1:P; hdiag[t, a] > 0 && (mx = max(mx, abs(Ho[r, t, cslot[t2]]))); end
+        scl = mx > 0 && isfinite(mx) ? ldexp(one(T), clamp(-exponent(mx), -100, 100)) : one(T)
         for q in ptr[a]:(ptr[a + 1] - Int32(1))
             s = zero(T)
-            for c in 1:P, t in 1:P; hdiag[t, a] > 0 && (s += abs2(Ho[t, c, q])); end
+            for c in 1:P, t in 1:P; hdiag[t, a] > 0 && (s += abs2(scl * Ho[t, c, q])); end
             n = _topk_push!(nb, sc, i, n, k, nbr[q], s)
         end
         for t2 in cptr[a]:(cptr[a + 1] - Int32(1))
             q = cslot[t2]
             s = zero(T)
-            for t in 1:P, r in 1:P; hdiag[t, a] > 0 && (s += abs2(Ho[r, t, q])); end
+            for t in 1:P, r in 1:P; hdiag[t, a] > 0 && (s += abs2(scl * Ho[r, t, q])); end
             n = _topk_push!(nb, sc, i, n, k, row[q], s)
         end
     end
