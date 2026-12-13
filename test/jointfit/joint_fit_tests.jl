@@ -707,6 +707,19 @@ end
     end
 end
 
+@testset "pair_bounds drops only pairs whose fit stamps share no pixel in any image" begin
+    s = two_image_scene(); R = 3                       # the second image is rotated 30 deg to the frame
+    rng = StableRNG(12); N = 600
+    θ = vcat(rand(rng, 2, N) .* 70 .+ 25, exp.(randn(rng, 2, N) .+ 6))
+    h = J.pair_reach(s.sc, R)
+    pset(p) = Set((i, Int(p.nbr[q])) for i in 1:N for q in p.ptr[i]:(p.ptr[i + 1] - 1))
+    full = pset(J.PairPattern(J.KA.CPU(), θ, h)); cut = pset(J.PairPattern(J.KA.CPU(), θ, h; bounds = J.pair_bounds(s.sc, R)))
+    @test cut ⊆ full && length(cut) < length(full)
+    fp = J.footprint(s.sc, θ, s.rt)
+    meet(i, j) = any(e -> fp.mR[i, e] > 0 && fp.mR[j, e] > 0 && abs(fp.ay[i, e] - fp.ay[j, e]) <= 2R && abs(fp.ax[i, e] - fp.ax[j, e]) <= 2R, 1:J.nimages(s.sc))
+    @test !any(p -> meet(p...), setdiff(full, cut))
+end
+
 @testset "fit_joint_multipass end to end" begin
     # sparse two-band, two-dither field: stars recovered, errors calibrated
     frame = TanGrid(80.0, -69.0, 0.11, 120, 120)

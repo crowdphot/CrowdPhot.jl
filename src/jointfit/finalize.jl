@@ -27,15 +27,25 @@ end
 HostH(lin::Linearization) = HostH(Array(lin.Hd), Array(lin.Ho), Array(lin.D), Array(lin.hdiag), Array(lin.pat.ptr), Array(lin.pat.nbr),
                                   Array(lin.pat.cptr), Array(lin.pat.cslot), Array(lin.pat.row))
 
-"Equilibrated block H[a, b] (rows a's parameters), or `nothing` if the pair has no slot."
-function hblock(h::HostH, a, b)
-    a == b && return view(h.Hd, :, :, a)
+# The slot of H[a, b]: `(q, swap)`, q = 0 for the own block (a == b), -1 where the pair has no slot, else its `Ho` slot,
+# whose rows are b's parameters when `swap`.  Type-stable, unlike `hblock`'s view, transposed view or `nothing`, which
+# boxed one allocation per lookup in `marginal_covariances` (45 per source at k = 8: 1.7 GB in a 729k-source tile)
+function _hslot(h::HostH, a, b)
+    a == b && return (0, false)
     i, j = minmax(a, b)
     r = h.ptr[i]:(h.ptr[i + 1] - 1)
     k = searchsortedfirst(view(h.nbr, r), j)
-    (k <= length(r) && h.nbr[r[k]] == j) || return nothing
-    B = view(h.Ho, :, :, r[k])
-    return a < b ? B : transpose(B)
+    (k <= length(r) && h.nbr[r[k]] == j) || return (-1, false)
+    return (Int(r[k]), a > b)
+end
+
+"Equilibrated block H[a, b] (rows a's parameters), or `nothing` if the pair has no slot."
+function hblock(h::HostH, a, b)
+    q, swap = _hslot(h, a, b)
+    q == 0 && return view(h.Hd, :, :, a)
+    q < 0 && return nothing
+    B = view(h.Ho, :, :, q)
+    return swap ? transpose(B) : B
 end
 
 """
@@ -87,10 +97,11 @@ function marginal_covariances(h::HostH{T}; k::Integer = 8) where {T}
                 L = off[nsrc + 1]
                 fill!(view(M, 1:L, 1:L), zero(F))
                 for jb in 1:nsrc, ib in 1:jb
-                    B = hblock(h, srcs[ib], srcs[jb])
-                    B === nothing && continue
+                    q, swap = _hslot(h, srcs[ib], srcs[jb])
+                    q < 0 && continue
                     for c in 1:na[jb], r in 1:na[ib]
-                        M[off[ib] + r, off[jb] + c] = B[act[r, ib], act[c, jb]]
+                        pr, pc = act[r, ib], act[c, jb]
+                        M[off[ib] + r, off[jb] + c] = q == 0 ? h.Hd[pr, pc, srcs[ib]] : swap ? h.Ho[pc, pr, q] : h.Ho[pr, pc, q]
                     end
                 end
                 tr_ = zero(F); for i in 1:L; tr_ += M[i, i]; end
