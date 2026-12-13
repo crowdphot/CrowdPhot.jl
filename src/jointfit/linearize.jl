@@ -327,16 +327,49 @@ function pair_reach(sc::JointScene, R)
     return (2R + 1) * jmax * 1.01
 end
 
+"""
+    pair_bounds(sc, R) -> (; J, thr)
+
+The test that keeps a pair within `pair_reach` only where the two `(2R+1)^2` stamps can overlap in some image: per map,
+its Jacobian `J̄ = d(y, x)/d(u, v)` at its footprint's center (columns of the device `4 x E` matrix `J`, column-major)
+and `thr`, the bound on `‖J̄ Δ‖∞` for frame offsets Δ.  Stamps overlap only if `‖J Δ‖∞ <= 2R + 1` at the image's
+local J, so then `‖J̄ Δ‖∞ <= ‖J̄ J⁻¹‖∞ (2R + 1)`: `thr` takes that factor's largest over the footprint, sampled as
+`pair_reach` samples it.  `pair_reach`'s square alone is the rotated stamp's bounding box, twice its area at 45
+degrees: the pairs beyond the stamps hold zero H blocks.
+"""
+function pair_bounds(sc::JointScene{T}, R) where {T}
+    E = length(sc.maps); Jb = zeros(4, E); thr = zeros(E)
+    for (e, m) in enumerate(sc.maps)
+        _, _, J0 = m((m.bbox[1] + m.bbox[2]) / 2, (m.bbox[3] + m.bbox[4]) / 2)
+        c = 0.0
+        for u in range(m.bbox[1], m.bbox[2]; length = 9), v in range(m.bbox[3], m.bbox[4]; length = 9)
+            _, _, J = m(u, v)
+            c = max(c, opnorm(J0 / J, Inf))
+        end
+        Jb[:, e] .= vec(J0); thr[e] = (2R + 1) * c * 1.01
+    end
+    return (; J = to_device(sc.backend, T, Jb), thr = to_device(sc.backend, T, thr))
+end
+
+# whether frame offset (du, dv) passes some map's bound (`pair_bounds`); no maps, every offset
+@inline function stamps_meet(du, dv, Jb, thr)
+    length(thr) == 0 && return true
+    for e in eachindex(thr)
+        max(abs(Jb[1, e] * du + Jb[3, e] * dv), abs(Jb[2, e] * du + Jb[4, e] * dv)) <= thr[e] && return true
+    end
+    return false
+end
+
 # The pattern is built on the device (adapted from the solver study's `pattern_dev.jl`): the cell
 # grid of `cell_grid` (neighbors.jl) over the sources, a count and then a write of each source's
 # candidates in its 3x3 cells, and the transposed index.  Atomics make the slot order run-dependent,
 # so each row and each column segment is then insertion-sorted (they are a few entries long): the
 # result is deterministic and identical to a serial build, with sorted rows (`hblock` relies on that).
 
-@inline is_pair(j, i, ui, vi, θ, h) = (j > i) && ((abs(θ[1, j] - ui) <= h) & (abs(θ[2, j] - vi) <= h))
+@inline is_pair(j, i, ui, vi, θ, h, Jb, thr) = (j > i) && ((abs(θ[1, j] - ui) <= h) & (abs(θ[2, j] - vi) <= h)) && stamps_meet(θ[1, j] - ui, θ[2, j] - vi, Jb, thr)
 
 # Count (`write = false`) or write (`true`) source i's candidates j > i in its 3x3 cells.
-@kernel function pair_scan_kernel!(cnt, nbr, row, ccol, @Const(ptr), @Const(θ), @Const(cell), @Const(cstart), @Const(order), cg, h, write::Bool)
+@kernel function pair_scan_kernel!(cnt, nbr, row, ccol, @Const(ptr), @Const(θ), @Const(cell), @Const(cstart), @Const(order), cg, h, @Const(Jb), @Const(thr), write::Bool)
     i = @index(Global)
     ui = θ[1, i]; vi = θ[2, i]
     nu = Int32(cg[4]); nv = Int32(cg[5])
@@ -348,7 +381,7 @@ end
             cc == 0 && continue
             for q in cstart[cc]:(cstart[cc + 1] - Int32(1))
                 j = order[q]
-                is_pair(j, i, ui, vi, θ, h) || continue
+                is_pair(j, i, ui, vi, θ, h, Jb, thr) || continue
                 if write
                     nbr[k] = j; row[k] = i
                     Atomix.@atomic ccol[j + 1] += Int32(1)
@@ -370,17 +403,18 @@ end
 end
 
 """
-    PairPattern(be, θ, h; ext = nothing) -> PairPattern
+    PairPattern(be, θ, h; ext = nothing, bounds = nothing) -> PairPattern
 
 Source pairs `i < j` within Chebyshev frame distance `h` of each other (positions are rows 1-2 of
-the device `P x N` matrix `θ`; non-finite positions get no pairs).  The cell grid spans
+the device `P x N` matrix `θ`; non-finite positions get no pairs), and, given `bounds` (`pair_bounds`'s), whose offset
+passes some map's bound.  The cell grid spans
 `[0.5, ext + 0.5]` per axis when the frame size `ext = (ny, nx)` is given (positions outside
 clamp into edge cells, which still finds every pair since the true distance is tested), else the
 sources' bounding box (four extra host reads).  One host synchronization, to size the pair
 arrays; `linearize` runs the two halves (`pair_count`, `pair_fill`) around its single read.
 """
-function PairPattern(be, θ::AbstractMatrix, h::Real; ext = nothing)
-    c = pair_count(be, θ, h, ext)
+function PairPattern(be, θ::AbstractMatrix, h::Real; ext = nothing, bounds = nothing)
+    c = pair_count(be, θ, h, ext; bounds)
     N = size(θ, 2)
     np = N > 0 ? Int(Array(view(c.ptr, (N + 1):(N + 1)))[1]) - 1 : 0
     return pair_fill(be, θ, c, np)
@@ -388,12 +422,13 @@ end
 
 # The cell grid and each row's pair count and start (`ptr`); no host read beyond the bounding box
 # when `ext` is not given.
-function pair_count(be, θ::AbstractMatrix, h::Real, ext)
+function pair_count(be, θ::AbstractMatrix, h::Real, ext; bounds = nothing)
     N = size(θ, 2); hT = eltype(θ)(h)
     g = cell_grid(be, θ, h, ext)
+    Jb, thr = bounds === nothing ? (KA.zeros(be, eltype(θ), 4, 0), KA.zeros(be, eltype(θ), 0)) : (bounds.J, bounds.thr)
     cnt = KA.zeros(be, Int32, N + 1)
-    launch!(pair_scan_kernel!, be, N, cnt, cnt, cnt, cnt, cnt, θ, g.cell, g.cstart, g.order, g.cg, hT, false)
-    return (; g.cell, g.cstart, g.order, g.cg, h = hT, cnt, ptr = _scan_from_one(cnt))
+    launch!(pair_scan_kernel!, be, N, cnt, cnt, cnt, cnt, cnt, θ, g.cell, g.cstart, g.order, g.cg, hT, Jb, thr, false)
+    return (; g.cell, g.cstart, g.order, g.cg, h = hT, Jb, thr, cnt, ptr = _scan_from_one(cnt))
 end
 
 # The pair arrays for `np` pairs (read from `c.ptr[N + 1] - 1`), written, row-sorted and transposed.
@@ -404,7 +439,7 @@ function pair_fill(be, θ::AbstractMatrix, c, np::Integer)
     total < typemax(Int32) || throw(ArgumentError("$total source pairs exceed the Int32 pair index; tile the frame"))
     ccol = KA.zeros(be, Int32, N + 1); cfillc = KA.zeros(be, Int32, N)
     nbr = KA.allocate(be, Int32, np); row = KA.allocate(be, Int32, np); cslot = KA.allocate(be, Int32, np)
-    launch!(pair_scan_kernel!, be, N, c.cnt, nbr, row, ccol, c.ptr, θ, c.cell, c.cstart, c.order, c.cg, c.h, true)
+    launch!(pair_scan_kernel!, be, N, c.cnt, nbr, row, ccol, c.ptr, θ, c.cell, c.cstart, c.order, c.cg, c.h, c.Jb, c.thr, true)
     launch!(segment_sort_kernel!, be, N, nbr, c.ptr)                         # rows: row[] is unaffected
     cptr = _scan_from_one(ccol)
     launch!(col_scatter_kernel!, be, np, cslot, cfillc, nbr, cptr)
@@ -539,7 +574,7 @@ function linearize(sc::JointScene{T}, θ::AbstractMatrix{T}, rt::RadiusTable, wo
     render!(work.model, sc, θ, fp)
     cost_partials!(work.resid, sc, work.model, work.mask, work.part, work.bkg)
     stc = stamp_counts(sc, fp, R)
-    pc = pair_count(be, θ, pair_reach(sc, R), (sc.frame.ny, sc.frame.nx))
+    pc = pair_count(be, θ, pair_reach(sc, R), (sc.frame.ny, sc.frame.nx); bounds = pair_bounds(sc, R))
     # the one read: [stamp counts; ptr[N + 1]; the cost partials' bits]
     pbits = reinterpret(Int32, work.part)
     stage = KA.allocate(be, Int32, E + 1 + length(pbits))

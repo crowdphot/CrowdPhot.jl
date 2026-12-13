@@ -233,8 +233,9 @@ function _plan_tiles(fps, frame::TanGrid, psfs; cores = nothing, cell_names = no
         lats[e] = _pixel_lattice(fps[e], frame)
     end
     box = _box_dims(options)
-    # source pairs in H: positions within linearize's pair_reach, here at worst (45 deg) rotation
-    reach = (2 * options.fit.fit_rad + 1) * sqrt(2) * maximum(_native_scale(fps[e]) for e in keep) / frame.scale * 1.01
+    # source pairs in H: those whose stamps can overlap in an image (linearize's pair_bounds), a square of this half-width
+    # in area at any rotation
+    reach = (2 * options.fit.fit_rad + 1) * maximum(_native_scale(fps[e]) for e in keep) / frame.scale * 1.01
     # the bytes held besides the fit while the cell of images `es` is fitted (`reserve`), on the CPU only
     cell_reserve(es) = reserve === nothing ? 0.0 : Float64(reserve(es))
     # the tile of core (cr, cc) in cell ic from footprints `es`, with the cell's reserve `r`, or `nothing` where none
