@@ -28,7 +28,7 @@ end
 # a scale, as a single-image fit leaves), and `nomap` images have none and are 3 px off besides.  Gaia lists the
 # brightest stars.
 function mosaic(; gaia_sigma = (rng, n) -> 0.2 .+ 1.8 .* rand(rng, n), motion = (rng, n) -> (zeros(n), zeros(n)), ne = 6, n = 2500, ny = 400, nx = 400, σpx = 0.01, seed = 2, nomap = Int[], ngaia = 300, band = (e -> "F158"), epoch = (e -> 60000.0 + e),
-                order = 2, offsets = [(20 * cos(2π * e / ne), 20 * sin(2π * e / ne)) for e in 1:ne])
+                order = 2, offsets = [(20 * cos(2π * e / ne), 20 * sin(2π * e / ne)) for e in 1:ne], detector = e -> nothing, miss = e -> (zeros(6), zeros(6)), map_error = 1.0)
     rng = StableRNG(seed)
     F0 = TanGrid(150.0, 20.0, 0.11, 2ny, 2nx)
     sky = [grid_to_world(F0, F0.cy + (ny + 300) * (rand(rng) - 0.5), F0.cx + (nx + 300) * (rand(rng) - 0.5)) for _ in 1:n]
@@ -59,14 +59,15 @@ function mosaic(; gaia_sigma = (rng, n) -> 0.2 .+ 1.8 .* rand(rng, n), motion = 
         push!(catalogs, (; y = ys, x = xs, y_err = fill(σpx, m), x_err = fill(σpx, m), xy_cov = zeros(m),
                          Symbol(:flux_, b) => 10 .^ (-0.4 .* (ms .- 30)), Symbol(:flux_err_, b) => 10 .^ (-0.4 .* (ms .- 30)) ./ 1000,
                          Symbol(:mag_, b) => ms))
-        push!(images, (; name = "img$e", band = b, ny, nx, pixel_origin = 1, to_sky, epoch = epoch(e), observer = [1.0, 0.0, 0.0]))
+        push!(images, (; name = "img$e", band = b, ny, nx, pixel_origin = 1, to_sky, epoch = epoch(e), observer = [1.0, 0.0, 0.0], detector = detector(e)))
         # the map from the single-image fit: the truth but a shift and a scale (0.03 px, 1e-4), the same kind of error everywhere
-        ε = (0.03 * randn(rng), 0.03 * randn(rng), 0.02 * randn(rng), 0.02 * randn(rng))
+        ε = map_error .* (0.03 * randn(rng), 0.03 * randn(rng), 0.02 * randn(rng), 0.02 * randn(rng))
         cy = zeros(6); cx = zeros(6)
         cy[1] = 0.2 + a[1] + ε[1]; cy[2] = 0.05 + ε[3]; cy[3] = a[2]; cy[4] = 0.0; cy[5] = a[3]; cy[6] = 0.0
         cx[1] = -0.1 + a[4] + ε[2]; cx[2] = a[5]; cx[3] = 0.03 + ε[4]; cx[4] = 0.0; cx[5] = 0.0; cx[6] = 0.0
         # poly_terms(2) order: (0,0), (1,0), (0,1), (2,0), (1,1), (0,2): qy^i qx^j
         cy[6] = 0.04; cx[4] = -0.03 + a[6]
+        cy .-= miss(e)[1]; cx .-= miss(e)[2]                # a part of the truth the map lacks (`miss`, a detector's, say)
         push!(maps, e in nomap ? nothing : AstrometricMap(; cy, cx, mf.y0, mf.x0, mf.h, covariance = zeros(12, 12)))
         push!(truth, δ)
     end
@@ -343,7 +344,7 @@ end
     c7 = map(v -> v[round.(Int, range(1, length(c.y); length = 6))], c)
     cats = copy(m.catalogs); cats[7] = merge(c7, (; y = c7.y .+ 0.5 .* randn(rng, 6), x = c7.x .+ 0.5 .* randn(rng, 6)))
     r = register_images(cats, m.images, m.gaia; maps = m.maps)
-    @test r.report.own_orders == [1, 1, 1, 1, 1, 1, -1] && r.report.orders[7] == r.report.common_order
+    @test r.report.own_orders == [1, 1, 1, 1, 1, 1, -1] && r.report.orders[7] == r.report.images.common_order[7]
     @test any(w -> occursin("image img7: after clipping, none of its stars ties it to the reference", w), r.report.warnings)
     # resting on fewer than 10 stars, its floor is its band's median fitted floor, not 0
     @test r.report.images.floor[7] ≈ median(r.report.images.floor[1:6])
@@ -472,27 +473,81 @@ end
     @test isapprox(rd.report.images.err_rel_x, rs.report.images.err_rel_x; rtol = 1e-6) && isapprox(rd.report.stars.ra_err_frame, rs.report.stars.ra_err_frame; rtol = 1e-6, nans = true)
 end
 
+@testset "Register: a common part per detector" begin
+    # two detectors whose maps each lack their own quadratic (common to the detector's images): two images with few
+    # stars, one per detector, take their own order 0 and the rest from their detector's common part.  One common part
+    # for all would give them the mean of both detectors' quadratics
+    det2 = e -> isodd(e) ? "SCA01" : "SCA02"
+    miss2 = e -> isodd(e) ? ([0, 0, 0, 0.03, 0, 0], [0, 0, 0, 0, 0, -0.02]) : ([0, 0, 0, 0, -0.03, 0], [0, 0, 0, 0.02, 0, 0])
+    function thin(m)
+        cats = [e in (1, 2) ? NamedTuple{keys(c)}(Tuple(v[1:25] for v in values(c))) : c for (e, c) in enumerate(m.catalogs)]
+        merge(m, (; catalogs = cats))
+    end
+    imerr(r, m, e) = maximum(hypot((r.maps[e](y, x) .- m.truth[e](y, x))...) for y in range(1, 400; length = 9), x in range(1, 400; length = 9))
+    m = thin(mosaic(; detector = det2, miss = miss2, map_error = 0.0)); mu = thin(mosaic(; miss = miss2, map_error = 0.0))
+    o = AstrometryOptions(max_order = 2)
+    r = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = o)
+    ru = register_images(mu.catalogs, mu.images, mu.gaia; maps = mu.maps, options = o)
+    @test r.report.common_order == Dict("SCA01" => 2, "SCA02" => 2) && r.report.own_orders[1:2] == [0, 0]
+    @test r.report.images.detector == det2.(1:6) && r.report.images.common_order == fill(2, 6) && ru.report.common_order == Dict("unknown" => 2)
+    @test all(imerr(r, m, e) < 0.02 for e in 1:6) && all(imerr(ru, mu, e) > 2 * imerr(r, m, e) for e in 1:2)
+    # the sparse solve's maps are the dense one's, the detectors' constraints apart in both
+    rs = register_images(m.catalogs, m.images, m.gaia; maps = m.maps, options = o, register = RegisterOptions(solver = :sparse))
+    @test rs.report.common_order == r.report.common_order &&
+          maximum(maximum(abs, rs.maps[e](y, x) .- r.maps[e](y, x)) for e in 1:6, y in (1, 200, 400), x in (1, 200, 400)) < 1e-8
+    # a third detector, one image with few stars: its common order capped at what its reference star fixes, with a warning
+    m3 = thin(mosaic(; detector = e -> e == 6 ? "SCA03" : det2(e), miss = miss2, map_error = 0.0))
+    m3 = merge(m3, (; catalogs = [e == 6 ? NamedTuple{keys(c)}(Tuple(v[1:25] for v in values(c))) : c for (e, c) in enumerate(m3.catalogs)]))
+    r3 = @test_logs (:warn, r"detector SCA03's images' common part rests on 1 reference star \(fewer than 10\): its common order is at most 0") match_mode = :any register_images(m3.catalogs, m3.images, m3.gaia; maps = m3.maps, options = o)
+    @test r3.report.common_order == Dict("SCA01" => 2, "SCA02" => 2, "SCA03" => 0)
+    # an excluded image doesn't count toward its detector's reference stars: detector B rests on img5's alone
+    mb = mosaic(; detector = e -> e in (5, 6) ? "B" : "A", map_error = 0.0)
+    mb = merge(mb, (; catalogs = [e == 5 ? NamedTuple{keys(c)}(Tuple(v[1:12] for v in values(c))) : c for (e, c) in enumerate(mb.catalogs)]))
+    rb = @test_logs (:warn, r"detector B's images' common part rests on 1 reference star") match_mode = :any register_images(mb.catalogs, mb.images, mb.gaia; maps = mb.maps, options = o,
+                                                                                                                          register = RegisterOptions(exclude = ["img6"]))
+    @test rb.report.common_order["B"] == 0
+    # a group whose held-out solves fail at a candidate (one image, three reference stars) doesn't veto that candidate for
+    # another group's detector
+    rich = mosaic(; ne = 3, detector = _ -> "rich", map_error = 0.0, miss = _ -> ([0, 0, 0, 0.03, 0, 0], [0, 0, 0, 0, 0, -0.02]))
+    poor = mosaic(; ne = 1, detector = _ -> "poor", seed = 7, map_error = 0.0)
+    pgrid = TanGrid(poor.images[1].to_sky(200.5, 200.5)..., 0.11, 400, 400)
+    inside = findall(i -> hypot((world_to_grid(pgrid, poor.gaia.ra[i], poor.gaia.dec[i]) .- (pgrid.cy, pgrid.cx))...) < 150, eachindex(poor.gaia.ra))
+    pg = map(v -> v[inside[1:3]], poor.gaia)
+    pts = poor.images[1].to_sky; pim = merge(poor.images[1], (; name = "poor1", to_sky = (y, x) -> (r_d = pts(y, x); (r_d[1] + 0.05, r_d[2]))))
+    pg = merge(pg, (; ra = pg.ra .+ 0.05, source_id = pg.source_id .+ 10000))     # moved to a field of its own
+    alone = register_images(rich.catalogs, rich.images, rich.gaia; maps = rich.maps, options = o)
+    both = register_images([rich.catalogs; poor.catalogs], [rich.images; [pim]], map(vcat, rich.gaia, pg); maps = [rich.maps; poor.maps], options = o)
+    @test alone.report.common_order["rich"] == both.report.common_order["rich"] == 2 && both.report.common_order["poor"] == 0
+    @test both.report.images.n_ref[end] == 3 && length(unique(both.report.stars.group)) == 2
+    # the keys: instrument and detector, whichever the metadata has
+    @test CrowdPhot.Astrometry.detector_key((; instrument = "WFC3", detector = "IR")) == "WFC3/IR" &&
+          CrowdPhot.Astrometry.detector_key((; detector = "WFI07")) == "WFI07" && CrowdPhot.Astrometry.detector_key((; name = "a")) == "unknown"
+end
+
 @testset "Register: nested held-out solves" begin
     # every candidate's solution from one factorization in the nested basis equals solve_group's: own orders (the common
     # order 0) with images of different highest orders, then common orders at mixed own orders, with populations' means
     A = CrowdPhot.Astrometry; rng = StableRNG(5); K = 2; nt = A.nterms(K); ne = 4; nx = 4; P = 2nt * ne; Pt = P + nx
     M = randn(rng, Pt, 3Pt); N = M * M' / Pt + I; b = randn(rng, Pt); B = zeros(Pt, Pt)
     caps = [2, 1, 2, 0]
-    T, ends = A._nested_basis(Pt, P, A._own_blocks(nt, K, caps))
-    sols = A._nested_solve!(copy(N), copy(b), T, ends, B)
-    for k in 0:K
-        ref = A.solve_group(N, b, nt, min.(k, caps), 0); θ = sols[k + 1]
+    # one detector, then two (images 1 and 3 on one, 2 and 4 on the other, whose common order is capped at 1)
+    for (det, kcap) in ((ones(Int, ne), [K]), ([1, 2, 1, 2], [K, 1]))
+        T, ends = A._nested_basis(Pt, P, A._own_blocks(nt, K, caps, det))
+        sols = A._nested_solve!(copy(N), copy(b), T, ends, B)
+        for k in 0:K
+            ref = A.solve_group(N, b, nt, min.(k, caps), 0; det); θ = sols[k + 1]
+            @test isapprox(reshape(θ[1:P], 2nt, ne), ref.Θ; rtol = 1e-8, atol = 1e-10) && isapprox(θ[(P + 1):end], ref.ξ; rtol = 1e-8)
+        end
+        # no image solvable without the fold (every star in it): the constant term shared by each detector's images
+        T, ends = A._nested_basis(Pt, P, A._own_blocks(nt, K, fill(-1, ne), det))
+        θ = A._nested_solve!(copy(N), copy(b), T, ends, B)[1]; ref = A.solve_group(N, b, nt, fill(-1, ne), 0; det)
         @test isapprox(reshape(θ[1:P], 2nt, ne), ref.Θ; rtol = 1e-8, atol = 1e-10) && isapprox(θ[(P + 1):end], ref.ξ; rtol = 1e-8)
-    end
-    # no image solvable without the fold (every star in it): the constant term shared by all, as solve_group ties it
-    T, ends = A._nested_basis(Pt, P, A._own_blocks(nt, K, fill(-1, ne)))
-    θ = A._nested_solve!(copy(N), copy(b), T, ends, B)[1]; ref = A.solve_group(N, b, nt, fill(-1, ne), 0)
-    @test isapprox(reshape(θ[1:P], 2nt, ne), ref.Θ; rtol = 1e-8, atol = 1e-10) && isapprox(θ[(P + 1):end], ref.ξ; rtol = 1e-8)
-    T, ends = A._nested_basis(Pt, P, A._common_blocks(nt, K, caps, 0:K))
-    sols = A._nested_solve!(copy(N), copy(b), T, ends, B)
-    for kc in 0:K
-        ref = A.solve_group(N, b, nt, caps, kc); θ = sols[kc + 1]
-        @test isapprox(reshape(θ[1:P], 2nt, ne), ref.Θ; rtol = 1e-8, atol = 1e-10) && isapprox(θ[(P + 1):end], ref.ξ; rtol = 1e-8)
+        T, ends = A._nested_basis(Pt, P, A._common_blocks(nt, K, caps, 0:K, det, kcap))
+        sols = A._nested_solve!(copy(N), copy(b), T, ends, B)
+        for kc in 0:K
+            ref = A.solve_group(N, b, nt, caps, min.(kc, kcap); det); θ = sols[kc + 1]
+            @test isapprox(reshape(θ[1:P], 2nt, ne), ref.Θ; rtol = 1e-8, atol = 1e-10) && isapprox(θ[(P + 1):end], ref.ξ; rtol = 1e-8)
+        end
     end
 end
 
@@ -531,10 +586,10 @@ end
     motion = (rng, n) -> (f = rand(rng, n) .< 0.2; (ifelse.(f, 6 .* randn(rng, n), -3 .+ 0.3 .* randn(rng, n)), ifelse.(f, 6 .* randn(rng, n), -4 .+ 0.3 .* randn(rng, n))))
     for ngaia in (1, 3)
         m = mosaic(; motion, epoch = e -> e <= 3 ? 60000.0 : 60730.5, seed = 4, ngaia)
-        r = (@test_logs (:warn, r"the common order is at most 0") match_mode = :any register_images(m.catalogs, m.images, m.gaia; maps = m.maps,
+        r = (@test_logs (:warn, r"common order is at most 0") match_mode = :any register_images(m.catalogs, m.images, m.gaia; maps = m.maps,
                          options = AstrometryOptions(max_order = 2, snr_min = 20.0)))
         st = r.report.stars; two = findall(i -> st.n_epochs[i] == 2 && st.ref_id[i] == 0, eachindex(st.star))
-        @test maxerr(r, m) < 0.06 && all(<(5), r.report.images.floor) && all(>=(1), r.report.own_orders) && r.report.common_order == 0
+        @test maxerr(r, m) < 0.06 && all(<(5), r.report.images.floor) && all(>=(1), r.report.own_orders) && all(==(0), values(r.report.common_order))
         p = r.report.populations; k1 = findfirst(==(1), p.population)
         @test isapprox(p.pmra[k1], -3; atol = 0.3) && isapprox(p.pmdec[k1], -4; atol = 0.4) && median(st.pmra_err[two]) > 0.1
     end
