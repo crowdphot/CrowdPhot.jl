@@ -721,13 +721,26 @@ function _bc_solve!(w::BCWork, bands, eps2, h, s_uv, n, tol, H)
             end
             continue
         end
+        D = BC_DIAG[]; t0 = time_ns()
         Kn = view(w.Kn, 1:m, 1:m); G = bc.G[il]; An = bc.A
         for q in 1:m
             nq = w.nodes[q]
             for p in 1:q; v = a * An[w.nodes[p], nq] + bb * G[w.nodes[p], nq]; Kn[p, q] = v; Kn[q, p] = v; end
         end
+        t1 = time_ns()
         r = _bc_precond!(w, m, nb, a, bb, bc.UA, bc.UG[il])
+        t2 = time_ns()
+        snap = D === nothing ? nothing : Threads.atomic_add!(D.n, 1) % 10_000 == 0 ?
+            (; b, m, nb, r, tol, a, bb, il, nodes = w.nodes[1:m], Kn = Kn[1:m, 1:m], tq = w.tq[:, 1:nb], tw = w.tw[:, 1:nb], B = B[1:nb, :], y = y[1:nb],
+               Lb = w.Lb[1:nb, 1:max(r, 1)], C = copy(w.C)) : nothing
         k, cert = _bc_krylov!(w, Kn, m, nb, B, y, tol, r)
+        if D !== nothing
+            t3 = time_ns()
+            lock(D.lock) do
+                push!(D.rows, (b, m, nb, k, cert, r, Int(t1 - t0), Int(t2 - t1), Int(t3 - t2)))
+                snap === nothing || push!(D.snaps, snap)
+            end
+        end
         k == 0 && return false
         w.kb[b] = k; w.capped[b] = !cert
         for (i, ci) in enumerate(cols)
@@ -746,7 +759,27 @@ covariance increment, applied to `θh` (positions, capped at `max_step`, and flu
 in place).  `θd` is the device θ `lin` was made at.  `stats` holds the catalog statistics (per band, `N x B`), `summary`
 the model and its counts.
 """
+# diagnostic: CROWDPHOT_BCDUMP=<prefix> logs each band solve (<prefix>_bc.tsv) and saves every 10,000th one's inputs, with
+# the bands, for benchmarks (<prefix>_bc_snaps.jls)
+const BC_DIAG = Ref{Any}(nothing)
 function _bkgcov!(θh, Σ, st, lin, θd, o)
+    pre = get(ENV, "CROWDPHOT_BCDUMP", "")
+    BC_DIAG[] = isempty(pre) ? nothing : (; lock = ReentrantLock(), n = Threads.Atomic{Int}(0), rows = NTuple{9, Any}[], snaps = Any[])
+    r = _bkgcov_inner!(θh, Σ, st, lin, θd, o)
+    D = BC_DIAG[]
+    if D !== nothing
+        open("$(pre)_bc.tsv", "w") do io
+            println(io, "band\tm\tnb\tk\tcert\tr\tns_fill\tns_precond\tns_krylov")
+            for row in D.rows; println(io, join(row, '\t')); end
+        end
+        Ser = Base.require(Base.PkgId(Base.UUID("9e88b42a-f829-5b0c-bbe9-9e923198166b"), "Serialization"))
+        Base.invokelatest(Ser.serialize, "$(pre)_bc_snaps.jls", (; snaps = D.snaps, bands = r.bands, nmax = nimages(st.sc) * (2o.fit.fit_rad + 1)^2, P = size(θh, 1), H = r.H))
+        @info "  bkgcov diagnostic: $(length(D.rows)) band solves, $(length(D.snaps)) saved"
+        BC_DIAG[] = nothing
+    end
+    return (; r.stats, r.summary)
+end
+function _bkgcov_inner!(θh, Σ, st, lin, θd, o)
     sc = st.sc; be = sc.backend; T = eltype(sc); E = nimages(sc); P, N = size(θh); B = P - 2; R = o.fit.fit_rad
     t_prepare = 0.0
     t_est = @elapsed begin
@@ -833,5 +866,5 @@ function _bkgcov!(θh, Σ, st, lin, θd, o)
                ell = [ellmat(bc) for bc in bands],
                mean_columns = counts[] > 0 ? kcols[] / counts[] : 0.0, n_capped = count(==(Int8(1)), flag), n_unavailable = count(==(Int8(2)), flag),
                n_failed = nfail[], t_estimate = t_est, t_solve, t_steps = merge((; t_prepare), tparts))
-    return (; stats, summary)
+    return (; stats, summary, bands, H)
 end
