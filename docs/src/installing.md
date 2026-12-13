@@ -31,6 +31,9 @@ echo 'export PATH="$HOME/.juliaup/bin:$HOME/.julia/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
+Where new terminals start login shells, as on the Roman Research Nexus, add the same line to `~/.bash_profile` too
+(or to `~/.profile`, if that is the one you have).
+
 ## Julia projects
 
 Julia's *projects* serve the same purpose as virtual environments in Python: each has its own set of packages, resolved
