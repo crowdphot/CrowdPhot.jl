@@ -390,12 +390,16 @@ end
 
 @testset "marginal_covariances and marginal_errors match a dense reference" begin
     s = two_image_scene()
-    h = J.HostH(J.linearize(s.sc, s.θ, s.rt, J.LinearizeWork(s.sc); fit_rad = 3))
+    lin = J.linearize(s.sc, s.θ, s.rt, J.LinearizeWork(s.sc); fit_rad = 3)
+    h = J.HostH(lin)
     P, N = size(h.D)
     act(b) = [p for p in 1:P if h.hdiag[p, b] > 0]
     blk(b, c) = (B = J.hblock(h, b, c); B === nothing ? zeros(length(act(b)), length(act(c))) : B[act(b), act(c)])
     for k in (0, 2, 8)
         Σ = J.marginal_covariances(h; k); σ = J.marginal_errors(h; k)
+        # from the linearization itself, and in batches of one source and of a few: the same Σ
+        @test isequal(J.marginal_covariances(lin; k), Σ)
+        @test isequal(J.marginal_covariances(lin; k, batch_bytes = 1), Σ) && isequal(J.marginal_covariances(h; k, batch_bytes = 7 * 25 * 45 * 8), Σ)
         for a in 1:N
             A = act(a)
             isempty(A) && continue
