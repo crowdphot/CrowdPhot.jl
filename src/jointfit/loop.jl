@@ -568,6 +568,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     _check_epochs(images, request); _check_wings(images, request)
     t_setup = @elapsed begin
         sc = JointScene(images, frame; backend, T)
+        memlog("scene built")
         _check_bands(sc.bands, request)
         psfs = [im.psf for im in images]; offs = [Float64.(im.origin) for im in images]
         f = o.fit
@@ -622,6 +623,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     λ = f.damping_init; history = NamedTuple[]; converged = false; pass_run = 0; mem_warned = false
     show_trace && (@info "  setup $(_seconds(t_setup)) s: $(length(images)) image$(length(images) == 1 ? "" : "s"), bands $(join(sc.bands, ", ")), frame $(frame.ny) x $(frame.nx) px";
                    @info _TRACE_HEADER)
+    memlog("setup done")
     for pass in 1:o.max_iter
         pass_run = pass
         θd = to_device(backend, T, θh)
@@ -706,6 +708,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
     end
     show_trace && @info "  " * (converged ? "converged after $pass_run pass$(pass_run == 1 ? "" : "es")" : "stopped at max_iter = $(o.max_iter) passes, not converged") *
                         "; the final fit follows"
+    memlog("passes done")
     t_final = @elapsed begin
         cat, prods, ok, why, bkgcov, forced, t_statistics = _terminal_and_finalize(st, θh, born, λ, pass_run + 1, o, products, coadd_options,
                                                                                    product_eltype, request; irow = warm ? irow : nothing,
@@ -713,6 +716,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
         psf_stars = _remap_psf_stars(psf_stars, ok)
         for s in findall(!, ok); irow[s] > 0 && drop!(irow[s], pass_run + 1, why[s]); end
     end
+    memlog("final fit done")
     initial_dropped = warm ? StructArray(map(x -> x[sortperm(dropped.initial_row)], dropped)) : nothing
     # every result is on the host: return the device memory now, since a GPU array's is otherwise held
     # until the GC finalizes it, which host memory pressure barely drives (a no-op on the CPU)
@@ -721,6 +725,7 @@ function fit_joint_multipass(images::AbstractVector{<:JointImage}, frame::TanGri
                               st.work.mask, bk.P, bk.c, bk.cχ, bk.rng))
     psf_stars = psf_stars === nothing ? nothing : StructArray(merge((; row = psf_stars.col), Base.structdiff(psf_stars, (; col = 0))))
     show_trace && @info "  final fit and statistics $(_seconds(t_final)) s: $(length(cat)) sources"
+    memlog("device arrays freed")
     maps = [_shift(m, im.origin) for (m, im) in zip(sc.maps, images)]      # in the parents' pixels
     return (; catalog = cat, bands = sc.bands, history, converged, products = prods, psfs = st.psfs, psf_stars, maps, background_covariance = bkgcov,
             forced, initial_dropped, t_setup, t_final, t_statistics)
@@ -881,11 +886,14 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         rendered = true
         σ = Float64.(marginal_errors(Σ)); uv_cov = Float64.(Σ[1, 2, :])
         nimg = Array(lin.nimg)
+        memlog("final fit rendered")
         if any(k -> _OPTIONAL_STATS[k].group ∉ (:bkgcov, :spike), request)
             q = _joint_statistics(_statistics_host(st, fp, request), sc, θh, request, o, st.offs; epochs = [im.epoch for im in st.images])
             merge!(stats, q.stats); forced = q.forced; t_statistics = q.t
         end
+        memlog("statistics done")
         :spike_ratio in request && (t_statistics += @elapsed (stats[:spike_ratio] = _spike_ratio(st, θh, σ, o)))
+        memlog("spike_ratio done")
         fp === lin.fp || foreach(KA.unsafe_free!, (fp.ay, fp.ax, fp.mR))
         free!(lin); KA.unsafe_free!(θd)
     end
@@ -899,6 +907,7 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
                  perband(:flux, permutedims(θh[3:end, :])), perband(:flux_err, permutedims(σ[3:end, :])), (; significance = joint),
                  perband(:significance, sb), (; nimg, pass_number = born), irow === nothing ? (;) : (; initial_row = irow))
     :flux_forced in request && forced === nothing && (forced = _empty_forced(:position_steps in request))
-    return (_build_catalog(sc.bands, request, core, stats), _products(st, θh, products, coadd_options, product_eltype; rendered), ok, why, bkgcov,
-            forced, t_statistics)
+    prods = _products(st, θh, products, coadd_options, product_eltype; rendered)
+    memlog("products made")
+    return (_build_catalog(sc.bands, request, core, stats), prods, ok, why, bkgcov, forced, t_statistics)
 end

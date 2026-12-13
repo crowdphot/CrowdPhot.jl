@@ -223,6 +223,7 @@ function joint_cell!(ctx, w)
     drop = [n for (n, x) in loaded if get(want, n, nothing) != x.cal]
     foreach(n -> delete!(loaded, n), drop)
     isempty(drop) || GC.gc()                                 # their memory back before this cell's images are loaded
+    CrowdPhot.Joint.memlog("cell $(w.cell): $(length(drop)) images dropped")
     kept = length(loaded)
     t_load = @elapsed for im in values(J.images)
         haskey(loaded, im.name) && continue
@@ -234,6 +235,7 @@ function joint_cell!(ctx, w)
     images = Dict{String, CrowdPhot.Joint.JointImage}(n => x.image for (n, x) in loaded)
     facts = Dict{String, Any}(n => x.facts for (n, x) in loaded)
     @info "  $(length(J.images)) images: $(kept) kept from the last cell, $(length(loaded) - kept) loaded in $(round(t_load; digits = 1)) s"
+    CrowdPhot.Joint.memlog("images loaded")
     dev = device!(ctx)
     kind = dev.kind === :cpu ? "cpu" : "gpu"
     q = findfirst(==(kind), c[:kinds])
@@ -315,7 +317,9 @@ function joint_fit_tile(ctx, w, k, wdir)
                                                   "zeropoint_source" => something(f.zeropoint_source, ""))
     end
     meta["bands"] = bands
+    CrowdPhot.Joint.memlog("tile $k fitted")
     t_write = @elapsed CrowdPhot.Joint.write_tile(wdir, R; meta)
+    CrowdPhot.Joint.memlog("tile $k saved")
     @info "  $(length(R.catalog)) sources over the padded tile; saved in $(round(t_write; digits = 1)) s"
     return
 end
@@ -431,6 +435,7 @@ function joint_run(ctx, u, dir)
         @info "  empty: no image has a usable pixel in it"
         return Dict{String, Any}("status" => "empty", "cell" => cell, "tiles" => tiles)
     end
+    CrowdPhot.Joint.memlog("tiles read back")
     t_join = @elapsed begin
         m = CrowdPhot.Joint.merge_tiles(plan, w.region_cell, results)
         cat = m.catalog
@@ -464,6 +469,7 @@ function joint_run(ctx, u, dir)
         end
         products = write_cell_products(dir, m.products, bands, facts, s.format)
     end
+    CrowdPhot.Joint.memlog("cell written")
     n_dup = sum(m.n_dedup; init = 0)
     @info "  joined in $(round(t_join; digits = 1)) s: $(length(kept)) sources ($(n_dup) duplicates between tiles removed, $(length(own) - length(kept)) " *
           "outside the cell left to its neighbors); written in $(round(t_write; digits = 1)) s"

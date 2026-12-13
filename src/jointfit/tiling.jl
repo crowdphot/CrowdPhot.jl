@@ -498,7 +498,9 @@ function fit_tile(plan, k::Integer, images::Union{AbstractVector{<:JointImage}, 
             throw(ArgumentError("tile $k's image $(c.image) ($(repr(c.name))) is $(size(im.data)), band $(im.band); the plan has $(pim.dims), band $(pim.band)"))
     end
     _check_wings(images isa AbstractDict ? collect(values(images)) : images, plan.columns; require = false)
+    memlog("tile $k starts")
     t_cutout = @elapsed (cuts, idx) = _cutouts(images, t)
+    memlog("cutouts made")
     isempty(cuts) && return nothing
     # a tile none of whose images carries wings (in a run with other instruments' bands) leaves :spike_ratio out of
     # its fit, and its rows NaN there (_tile_rows); whether the run has wings at all is its caller's check

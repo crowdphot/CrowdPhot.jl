@@ -54,6 +54,15 @@ include("detect.jl")
 include("background.jl")
 include("finalize.jl")
 include("psfrefine.jl")
+# CROWDPHOT_MEMLOG=1: the process's memory at each phase of a fit, to find what sets its peak (a diagnostic): Julia's
+# live heap, the resident memory (Linux), and the peak so far
+function memlog(what)
+    haskey(ENV, "CROWDPHOT_MEMLOG") || return nothing
+    gb(x) = round(x / 1e9; digits = 2)
+    rss = Sys.islinux() ? gb(parse(Int, split(read("/proc/self/statm", String))[2]) * ccall(:getpagesize, Cint, ())) : "?"
+    @info "  memory, $what: live heap $(gb(Base.gc_live_bytes())) GB, resident $rss GB, peak $(gb(Sys.maxrss())) GB"
+    return nothing
+end
 include("loop.jl")
 include("catalog.jl")
 include("coadd.jl")
