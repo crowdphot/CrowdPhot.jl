@@ -12,7 +12,7 @@ const ASTROMETRIC = (:ra, :dec, :parallax, :pmra, :pmdec)
 
 function gaia_table(ra, dec; σ, pmra = zero(ra), pmdec = zero(ra))
     n = length(ra)
-    t = (; source_id = collect(Int64, 1:n), ra, dec, parallax = zeros(n), pmra, pmdec, phot_g_mean_mag = fill(18.0, n), ruwe = ones(n))
+    t = (; source_id = collect(Int64, 1:n), ra, dec, parallax = zeros(n), pmra, pmdec, phot_g_mean_mag = fill(18.0, n), ruwe = ones(n), unreliable_astrometry = falses(n))
     for c in ASTROMETRIC
         # the motions' errors negligible: the positions are perturbed by σ alone, so the stated errors are the true ones
         t = merge(t, (; Symbol(c, :_error) => c in (:ra, :dec) ? σ : fill(1e-4, n)))
@@ -33,8 +33,8 @@ function mosaic(; gaia_sigma = (rng, n) -> 0.2 .+ 1.8 .* rand(rng, n), motion = 
     F0 = TanGrid(150.0, 20.0, 0.11, 2ny, 2nx)
     sky = [grid_to_world(F0, F0.cy + (ny + 300) * (rand(rng) - 0.5), F0.cx + (nx + 300) * (rand(rng) - 0.5)) for _ in 1:n]
     mag = 18 .+ 6 .* rand(rng, n)
-    pmra, pmdec = motion(rng, n)                                              # mas/yr; the positions above are at 2016.0
-    skyat(k, t) = (dt = (t - 57388.5) / 365.25; (sky[k][1] + pmra[k] * dt / 3.6e6 / cosd(sky[k][2]), sky[k][2] + pmdec[k] * dt / 3.6e6))
+    pmra, pmdec = motion(rng, n)                                              # mas/yr; the positions above are at 2017.5 (Gaia DR4's epoch)
+    skyat(k, t) = (dt = (t - 57936.375) / 365.25; (sky[k][1] + pmra[k] * dt / 3.6e6 / cosd(sky[k][2]), sky[k][2] + pmdec[k] * dt / 3.6e6))
     mf = map_frame(ny, nx, 1)
     images = []; catalogs = []; maps = []; truth = []
     for e in 1:ne

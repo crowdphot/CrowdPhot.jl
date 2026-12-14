@@ -1815,7 +1815,7 @@ end
 """
     register_images(catalogs, images, gaia; maps = fill(nothing, length(images)),
                     options = AstrometryOptions(max_order = 5), register = RegisterOptions(),
-                    reference = GaiaDR3Reference(), observer_fallback = :earth, preselected = false) -> (; maps, report)
+                    reference = GaiaDR4Reference(), observer_fallback = :earth, preselected = false) -> (; maps, report)
 
 The registration of many images' catalogs in one solve (docs/src/cli/register.md): each image's final astrometric map,
 its map from the single-image fit (`maps[e]`, an [`AstrometricMap`](@ref) or `nothing`) plus an increment fitted here
@@ -1848,7 +1848,7 @@ covariance), and the `report`: the per-image table (`images`), the per-detection
 (`memberships`, `nothing` without motions), and what the record holds.
 """
 function register_images(catalogs, images, gaia; maps = fill(nothing, length(images)), options::AstrometryOptions = AstrometryOptions(max_order = 5),
-                         register::RegisterOptions = RegisterOptions(), reference::GaiaReference = GaiaDR3Reference(),
+                         register::RegisterOptions = RegisterOptions(), reference::GaiaReference = GaiaDR4Reference(),
                          observer_fallback::Symbol = :earth, preselected::Bool = false)
     o = options; ro = register
     Joint.check_options(o); Joint.check_options(ro)

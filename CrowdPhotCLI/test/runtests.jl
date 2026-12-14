@@ -986,11 +986,11 @@ end
 @testset "query Gaia DR4" begin
     cat, _, _ = fake_gaia()
     cat["unreliable_astrometry"] = [k % 3 == 0 for k in eachindex(cat["source_id"])]
-    # a fake mirror: one file per level-4 pixel of the level-3 pixel holding the catalog, and the index
+    # a fake mirror: one file per level-4 pixel of the level-3 pixels holding the catalog, and the index
     mirror = mktempdir()
-    ids = cat["source_id"]; p3 = only(unique(gaia_pixel.(ids, 3)))
+    ids = cat["source_id"]
     lines = String[]
-    for c in (4p3):(4p3 + 3)
+    for c in sort!(unique(vcat([(4p):(4p + 3) for p in unique(gaia_pixel.(ids, 3))]...)))
         name = string(c >> 8; base = 16) * join(string((c >> (2k)) & 3) for k in 3:-1:0)
         path = "data/region=$name/sector_001/GaiaSource_$(name)_001_001.parquet"
         sel = gaia_pixel.(ids, 4) .== c

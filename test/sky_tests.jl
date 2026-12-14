@@ -372,13 +372,12 @@ end
     @test_throws "not `<md5>  <path>`" gaia_dr4_index("x y z")
 end
 
-# A fake mirror of DR4's bulk download: the synthetic catalog split into one file per level-4 pixel of the level-3 pixel
-# holding it (the regions of a real mirror are as deep as level 6, and of different depths), with its index.
+# A fake mirror of DR4's bulk download: the synthetic catalog split into one file per level-4 pixel of the level-3
+# pixels holding it (the regions of a real mirror are as deep as level 6, and of different depths), with its index.
 function fake_dr4_mirror(dir, cat)
     ids = cat["source_id"]
-    p3 = unique(gaia_pixel.(ids, 3)); @assert length(p3) == 1
     lines = String[]
-    for c in (4 * p3[1]):(4 * p3[1] + 3)
+    for c in sort!(unique(vcat([(4p):(4p + 3) for p in unique(gaia_pixel.(ids, 3))]...)))
         name = string(c >> 8; base = 16) * join(string((c >> (2k)) & 3) for k in 3:-1:0)
         @assert gaia_dr4_region(name) == (4, c)
         path = "data/region=$name/sector_001/GaiaSource_$(name)_001_001.parquet"
@@ -416,7 +415,7 @@ end
         @test r.columns.unreliable_astrometry[1] == cat["unreliable_astrometry"][i] && r.columns.unreliable_astrometry isa Vector{Bool}
         @test r.units["pmra"] == "mas / yr" && all(f -> f.md5 == "0123456789abcdef", r.files)
         @test fetched[1] == "https://mirror.example/dr4/_MD5SUM.txt" && length(fetched) == 1 + length(r.files)
-        @test 1 <= length(r.files) <= 4 && sum(f -> f.rows, r.files) >= r.rows
+        @test !isempty(r.files) && sum(f -> f.rows, r.files) >= r.rows
         # the cache: nothing is downloaded again
         empty!(fetched)
         @test query_gaia_dr4(area; cache, mirror, download).columns.source_id == r.columns.source_id && isempty(fetched)
