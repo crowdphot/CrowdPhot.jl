@@ -1,4 +1,4 @@
-"""Figures of `crowdphot register`: one astrometric solution for all the images, on each other and on Gaia DR3.
+"""Figures of `crowdphot register`: one astrometric solution for all the images, on each other and on Gaia.
 
     python 02_register.py
     python 02_register.py --run other_run --out figures/other.pdf    # another run folder (run_dir), another file
@@ -14,7 +14,7 @@ Run it after `crowdphot register config.toml`. Writes figures/register.pdf, five
    and register's check of what is left.
 4. The same residuals across the detector: the median per cell, as arrows. Structure that remains is distortion the
    maps don't model.
-5. Against Gaia DR3, before and after register: the Gaia-matched detections through photometry image's maps (each
+5. Against Gaia (DR4, or DR3 if the run has that), before and after register: the Gaia-matched detections through photometry image's maps (each
    fitted to Gaia alone) and through register's, each through the image's WCS, minus Gaia at the image's epoch: per
    image the scatter and the median offset.
 
@@ -41,9 +41,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUN = os.path.join(HERE, "run")                 # config.toml's run_dir; --run sets another
 REG = os.path.join(RUN, "register")
 SNR_MIN = 50.0          # the detections pages 3 and 4 use: well measured, so the maps' errors show above the noise
-GAIA_EPOCH_MJD = 57388.5  # Gaia DR3's reference epoch, J2016.0
 DETECTOR_PX = 4088      # a WFI detector's pixels on a side; positions are 0-based, so it spans -0.5 to 4087.5
 
+
+
+def gaia_catalog(run):
+    """`crowdphot query`'s Gaia catalog in the run: (its reference's name, its path, its epoch as an MJD). DR4's if the
+    run has it, else DR3's."""
+    for kind, year in (("gaia_dr4", 2017.5), ("gaia_dr3", 2016.0)):        # Julian years (TCB) of the positions
+        path = os.path.join(run, "query", kind, "catalog.parquet")
+        if os.path.exists(path):
+            return kind, path, 51544.5 + (year - 2000) * 365.25           # MJD 51544.5 is J2000.0
+    raise SystemExit(f"no Gaia catalog in {os.path.join(run, 'query')}: run `crowdphot query config.toml` first")
 
 def detector_grid(cell):
     """The detector split into cells of about `cell` px: its lower edge, its upper edge, the number of cells per side,
@@ -317,7 +326,8 @@ def gaia_residuals(m, imgs):
     """Per image, for its used Gaia-matched detections (S/N ≥ SNR_MIN): (y, x), and their positions through photometry
     image's map and through register's, each minus Gaia carried to the image's epoch by its proper motion, in mas
     (Δα cos δ, Δδ). Checks first that photometry image's map, applied here, gives its catalog's positions."""
-    gaia = pd.read_parquet(os.path.join(RUN, "query", "gaia_dr3", "catalog.parquet"),
+    kind, path, gaia_epoch = gaia_catalog(RUN)
+    gaia = pd.read_parquet(path,
                            columns=["source_id", "ra", "dec", "pmra", "pmdec"]).set_index("source_id")
     files = image_files()
     out, worst = {}, 0.0
@@ -334,7 +344,7 @@ def gaia_residuals(m, imgs):
             worst = max(worst, np.nanmax(3.6e6 * np.hypot((ra - cat.ra.values) * np.cos(np.radians(dec)), dec - cat.dec.values)))
             d = m[(m.image == name) & m.ref_used & (m.ref_id > 0) & (m.snr >= SNR_MIN)]
             g = gaia.reindex(d.ref_id.values)
-            dt = (epoch - GAIA_EPOCH_MJD) / 365.25
+            dt = (epoch - gaia_epoch) / 365.25
             cosd = np.cos(np.radians(g.dec.values))
             ra_t = g.ra.values + np.nan_to_num(g.pmra.values) * dt / 3.6e6 / cosd
             dec_t = g.dec.values + np.nan_to_num(g.pmdec.values) * dt / 3.6e6
@@ -359,7 +369,7 @@ def page_gaia(pdf, m, imgs, order):
     for key, mk in (("before", "o"), ("after", "s")):
         rms = [np.sqrt((clipped_rms(r[n][2][key][0])**2 + clipped_rms(r[n][2][key][1])**2) / 2) for n in imgs.image]
         ax.plot(x, rms, mk, label=f"{key}: through {'photometry image' if key == 'before' else 'register'}'s maps")
-    ax.set_ylabel("clipped rms against Gaia DR3, per axis (mas)"); ax.legend(fontsize=8)
+    ax.set_ylabel("clipped rms against Gaia, per axis (mas)"); ax.legend(fontsize=8)
     per_image_axis(ax, imgs, order)
     # each image's median offset from Gaia, before and after, on one scale
     lim = 0.0
@@ -375,7 +385,7 @@ def page_gaia(pdf, m, imgs, order):
     for ax in axes:
         ax.set_xlim(-1.1 * lim, 1.1 * lim); ax.set_ylim(-1.1 * lim, 1.1 * lim); ax.set_aspect("equal")
     axes[0].set_ylabel("median Δδ (mas)"); axes[0].legend(fontsize=8)
-    fig.suptitle(f"against Gaia DR3: Gaia-matched detections (S/N ≥ {SNR_MIN:.0f}) through each image's map, before and after register")
+    fig.suptitle(f"against Gaia: Gaia-matched detections (S/N ≥ {SNR_MIN:.0f}) through each image's map, before and after register")
     pdf.savefig(fig); plt.close(fig)
 
 
