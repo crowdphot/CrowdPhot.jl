@@ -1,11 +1,13 @@
 using CrowdPhot
 using CrowdPhot.Sky
 using CrowdPhot.Sky: healpix_center, healpix_pixel, healpix_max_radius, healpix_npix, healpix_ranges, sky_vector, sky_distance,
-                     TAPError, read_votable, GAIA_DR3_COLUMNS, gaia_source_range, gaia_source_ranges, gaia_pixel
+                     TAPError, read_votable, GAIA_DR3_COLUMNS, gaia_source_range, gaia_source_ranges, gaia_pixel,
+                     GAIA_DR4_COLUMNS, gaia_dr4_region, gaia_dr4_index, gaia_dr4_files
 import ASDF
 import FITSIO
 import GWCS
 import Healpix
+import Parquet2
 using OrderedCollections: OrderedDict
 using StableRNGs: StableRNG
 using Test
@@ -348,6 +350,88 @@ end
     r0 = query_gaia_dr3(SkyArea(SkyCone(10.0, 10.0, 0.01)); request = fake_tap(cat))
     @test r0.rows == 0 && r0.columns.source_id isa Vector{Int64} && r0.columns.ruwe isa Vector{Float32} && isempty(r0.ranges)
     @test_throws "level must be 0 to 12" query_gaia_dr3(area; level = 13, request = fake_tap(cat))
+end
+
+@testset "Gaia DR4 regions and index" begin
+    @test gaia_dr4_region("2103") == (3, 2 * 64 + 1 * 16 + 0 * 4 + 3)
+    @test gaia_dr4_region("B") == (0, 11) && gaia_dr4_region("000") == (2, 0)
+    @test_throws "not a Gaia DR4 region name" gaia_dr4_region("2104")
+    @test_throws "base pixels 0 to 11" gaia_dr4_region("C0")
+    idx = gaia_dr4_index("""
+        41168b74b704f5ad05cd3a170dab787c  ./data/region=000/sector_001/GaiaSource_000_001_001.parquet
+        aaaa  ./data/region=001/sector_001/GaiaSource_001_001_001.parquet
+        bbbb  ./data/region=001/sector_002/GaiaSource_001_002_001.parquet
+        cccc  ./README.txt
+        """)
+    @test length(idx) == 3 && idx[1].md5 == "41168b74b704f5ad05cd3a170dab787c" && idx[1].path == "data/region=000/sector_001/GaiaSource_000_001_001.parquet"
+    @test (idx[2].level, idx[2].pixel) == (2, 1)
+    # a level-10 pixel in level-2 pixel 1 needs both of its sectors; one in pixel 0, the one file
+    @test [f.md5 for f in gaia_dr4_files(idx, [1 << 16, (1 << 16) + 5], 10)] == ["aaaa", "bbbb"]
+    @test [f.md5 for f in gaia_dr4_files(idx, [3], 10)] == ["41168b74b704f5ad05cd3a170dab787c"]
+    @test_throws "in no region" gaia_dr4_files(idx, [2 << 16], 10)
+    @test_throws "not `<md5>  <path>`" gaia_dr4_index("x y z")
+end
+
+# A fake mirror of DR4's bulk download: the synthetic catalog split into one file per level-4 pixel of the level-3 pixel
+# holding it (the regions of a real mirror are as deep as level 6, and of different depths), with its index.
+function fake_dr4_mirror(dir, cat)
+    ids = cat["source_id"]
+    p3 = unique(gaia_pixel.(ids, 3)); @assert length(p3) == 1
+    lines = String[]
+    for c in (4 * p3[1]):(4 * p3[1] + 3)
+        name = string(c >> 8; base = 16) * join(string((c >> (2k)) & 3) for k in 3:-1:0)
+        @assert gaia_dr4_region(name) == (4, c)
+        path = "data/region=$name/sector_001/GaiaSource_$(name)_001_001.parquet"
+        sel = gaia_pixel.(ids, 4) .== c
+        mkpath(dirname(joinpath(dir, path)))
+        CrowdPhot.write_catalog(joinpath(dir, path), [col => cat[col][sel] for col in [GAIA_DR4_COLUMNS; "astrometric_params"]])
+        push!(lines, "0123456789abcdef  ./$path")
+    end
+    write(joinpath(dir, "_MD5SUM.txt"), join(lines, "\n") * "\n")
+    return dir
+end
+
+@testset "Gaia DR4 from a mirror's files" begin
+    cat = synthetic_gaia(StableRNG(4))
+    cat["unreliable_astrometry"] = [isodd(k) for k in eachindex(cat["source_id"])]
+    cat["astrometric_params"] = fill(Int16(31), length(cat["source_id"]))
+    mktempdir() do dir
+        mirror = (url = "https://mirror.example/dr4", index = "_MD5SUM.txt")
+        src = fake_dr4_mirror(joinpath(dir, "mirror"), cat)
+        fetched = String[]
+        fails = Ref(0)
+        function download(url, path)
+            push!(fetched, url)
+            fails[] > 0 && (fails[] -= 1; throw(TAPError("$url: HTTP 503", true)))
+            mkpath(dirname(path)); cp(joinpath(src, replace(url, mirror.url * "/" => "")), path; force = true)
+        end
+        area = SkyArea([SkyPolygon(268.55 .+ [0, 0.12, 0.12, 0], -28.65 .+ [0, 0, 0.12, 0.12]), SkyCone(268.75, -28.5, 0.05)]; margin = 1 / 60)
+        inside = [(r, d) in area for (r, d) in zip(cat["ra"], cat["dec"])]
+        cache = joinpath(dir, "cache")
+        r = query_gaia_dr4(area; cache, mirror, download)
+        @test r.columns.source_id == sort(cat["source_id"][inside]) && r.rows == count(inside)
+        @test keys(r.columns) == Tuple(Symbol.(GAIA_DR4_COLUMNS))
+        i = findfirst(==(r.columns.source_id[1]), cat["source_id"])
+        @test r.columns.ra[1] == cat["ra"][i] && isequal(r.columns.parallax[1], cat["parallax"][i]) && r.columns.ruwe isa Vector{Float64}
+        @test r.columns.unreliable_astrometry[1] == cat["unreliable_astrometry"][i] && r.columns.unreliable_astrometry isa Vector{Bool}
+        @test r.units["pmra"] == "mas / yr" && all(f -> f.md5 == "0123456789abcdef", r.files)
+        @test fetched[1] == "https://mirror.example/dr4/_MD5SUM.txt" && length(fetched) == 1 + length(r.files)
+        @test 1 <= length(r.files) <= 4 && sum(f -> f.rows, r.files) >= r.rows
+        # the cache: nothing is downloaded again
+        empty!(fetched)
+        @test query_gaia_dr4(area; cache, mirror, download).columns.source_id == r.columns.source_id && isempty(fetched)
+        # transient failures are tried again
+        fails[] = 2
+        r2 = @test_logs (:warn, r"trying again") (:warn, r"trying again") match_mode = :any query_gaia_dr4(area; cache = joinpath(dir, "cache2"), mirror, download, wait = 0.0)
+        @test r2.columns.source_id == r.columns.source_id
+        # an area outside the mirror's regions
+        @test_throws "in no region" query_gaia_dr4(SkyArea(SkyCone(10.0, 10.0, 0.01)); cache, mirror, download)
+        @test_throws "level must be 6 to 12" query_gaia_dr4(area; cache, mirror, download, level = 5)
+    end
+    # nulls: floats NaN, the flag false
+    @test isequal(CrowdPhot.Sky._dr4_column("ruwe", Union{Missing, Float32}[1.5f0, missing]), [1.5, NaN])
+    @test CrowdPhot.Sky._dr4_column("unreliable_astrometry", Union{Missing, Bool}[true, missing, false]) == [true, false, false]
+    @test_throws "null source_id" CrowdPhot.Sky._dr4_column("source_id", Union{Missing, Int64}[1, missing])
 end
 
 if get(ENV, "CROWDPHOT_TEST_MAST", "") in ("1", "true")

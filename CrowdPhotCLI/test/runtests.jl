@@ -8,7 +8,7 @@ using CrowdPhotCLI: CLIError, UsageError, Config, load_config, resolve_path, sub
 import CrowdPhot
 using CrowdPhot: write_catalog, read_catalog
 using CrowdPhot.Joint: JointLoopOptions
-using CrowdPhot.Sky: SkyArea, SkyPolygon, SkyCone, footprint_polygon, healpix_pixel, sky_vector, TAPError, GAIA_DR3_COLUMNS
+using CrowdPhot.Sky: SkyArea, SkyPolygon, SkyCone, footprint_polygon, healpix_pixel, sky_vector, TAPError, GAIA_DR3_COLUMNS, GAIA_DR4_COLUMNS, gaia_pixel
 import ASDF
 import FITSIO
 import GWCS
@@ -103,15 +103,22 @@ data_dir = "data"
     @test_throws "is not found" name_list(cfg, "missing.txt", "[x].exclude")
 
     # the astrometric reference: one table at most
-    for (toml, want) in (("", nothing), ("[astrometry.reference.gaia_dr3]\ng_max = 20.5\n", "gaia_dr3"))
+    for (toml, want) in (("", nothing), ("[astrometry.reference.gaia_dr3]\ng_max = 20.5\n", "gaia_dr3"), ("[astrometry.reference.gaia_dr4]\n", "gaia_dr4"))
         _, f = scratch_run(BASE * toml)
         r = astrometry_reference(load_config(f))
         @test (r === nothing ? nothing : r[1]) == want
     end
     _, f = scratch_run(BASE * "[astrometry.reference.gaia_dr3]\n[astrometry.reference.catalog]\nfile = \"x.parquet\"\n")
     @test_throws "[astrometry.reference.catalog] and [astrometry.reference.gaia_dr3] are each a reference: set one of them" astrometry_reference(load_config(f))
-    _, f = scratch_run(BASE * "[astrometry.reference.gaia_dr4]\n")
-    @test_throws "unknown reference [astrometry.reference.gaia_dr4]" astrometry_reference(load_config(f))
+    _, f = scratch_run(BASE * "[astrometry.reference.gaia_dr5]\n")
+    @test_throws "unknown reference [astrometry.reference.gaia_dr5]" astrometry_reference(load_config(f))
+    # a Gaia DR4 reference: its options, at DR4's epoch, and its own key
+    _, f = scratch_run(BASE * "[astrometry.reference.gaia_dr4]\nunreliable = true\n")
+    a = CrowdPhotCLI.astrometry_settings(load_config(f), "photometry.image")
+    @test a.kind == "gaia_dr4" && a.reference == CrowdPhot.Astrometry.GaiaDR4Reference(unreliable = true) && a.reference.epoch == 2017.5
+    @test a.record["astrometry.reference.gaia_dr4"]["unreliable"] == true && a.from_query && endswith(a.catalog, joinpath("query", "gaia_dr4"))
+    _, f = scratch_run(BASE * "[astrometry.reference.gaia_dr3]\nunreliable = true\n")
+    @test_throws "unknown key [astrometry.reference.gaia_dr3].unreliable" CrowdPhotCLI.astrometry_settings(load_config(f), "photometry.image")
 end
 
 @testset "fitting options" begin
@@ -834,6 +841,61 @@ end
         write(file, replace(QBASE, "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n" => ""))
         code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
         @test code == 0 && !occursin("[query]", text)
+    end
+end
+
+@testset "query Gaia DR4" begin
+    cat, _, _ = fake_gaia()
+    cat["unreliable_astrometry"] = [k % 3 == 0 for k in eachindex(cat["source_id"])]
+    # a fake mirror: one file per level-4 pixel of the level-3 pixel holding the catalog, and the index
+    mirror = mktempdir()
+    ids = cat["source_id"]; p3 = only(unique(gaia_pixel.(ids, 3)))
+    lines = String[]
+    for c in (4p3):(4p3 + 3)
+        name = string(c >> 8; base = 16) * join(string((c >> (2k)) & 3) for k in 3:-1:0)
+        path = "data/region=$name/sector_001/GaiaSource_$(name)_001_001.parquet"
+        sel = gaia_pixel.(ids, 4) .== c
+        mkpath(dirname(joinpath(mirror, path)))
+        write_catalog(joinpath(mirror, path), [col => cat[col][sel] for col in GAIA_DR4_COLUMNS])
+        push!(lines, "$(string(c; base = 16, pad = 32))  ./$path")
+    end
+    write(joinpath(mirror, "_MD5SUM.txt"), join(lines, "\n") * "\n")
+    fetched = String[]
+    download(url, path) = (push!(fetched, url); mkpath(dirname(path)); cp(joinpath(mirror, replace(url, CrowdPhot.Sky.GAIA_DR4_FLATIRON.url * "/" => "")), path; force = true))
+    QBASE = replace(BASE, "data_dir = \"data\"\n" => "data_dir = \"data\"\nloader = \"generic_fits\"\n") * "[astrometry.reference.gaia_dr4]\ng_max = 20.0\n"
+    dir, file = scratch_run(QBASE * "[query]\nmargin = 0.5\n"; images = ["a.fits"])
+    tan_image(joinpath(dir, "data", "a.fits"), 268.6, -28.6)
+    runq(args...) = capture(() -> CrowdPhotCLI.main(["query", file, args...]))
+    out = joinpath(dir, "run", "query", "gaia_dr4")
+    with_hook(CrowdPhotCLI.DR4_DOWNLOAD, download) do
+        code, text = runq()
+        @test code == 0 && occursin("query: 1 finished", text)
+        area = SkyArea([footprint_polygon(CrowdPhot.GenericFITS.load_metadata(joinpath(dir, "data", "a.fits")))]; margin = 0.5 / 60)
+        expected = sort(cat["source_id"][[(r, d) in area for (r, d) in zip(cat["ra"], cat["dec"])]])
+        cols, meta = read_catalog(joinpath(out, "catalog.parquet"))
+        @test !isempty(expected) && cols.source_id == expected && keys(cols) == Tuple(Symbol.(GAIA_DR4_COLUMNS))
+        @test eltype(cols.ruwe) == Float64 && eltype(cols.unreliable_astrometry) == Bool
+        @test meta["catalog"] == "gaia_dr4" && meta["epoch"] == "2017.5" && meta["service"] == CrowdPhot.Sky.GAIA_DR4_FLATIRON.url
+        rec = finished_record(out)
+        @test rec["unit"] == "gaia_dr4" && rec["options"]["query"] == Dict("level" => 10, "margin" => 0.5)
+        @test rec["query"]["rows"] == length(expected) && !isempty(rec["query"]["files"]) && all(f -> length(f["md5"]) == 32, rec["query"]["files"])
+        # the files are kept in the run's cache; a cache of one's own is not an option (the catalog does not depend on it)
+        @test isfile(joinpath(dir, "run", "query", "cache", "gaia_dr4", "_MD5SUM.txt"))
+        empty!(fetched)
+        write(file, QBASE * "[query]\nmargin = 0.5\ncache = \"shared\"\n")
+        code, text = runq()
+        @test code == 0 && occursin("1 already finished", text) && isempty(fetched)
+        write(file, QBASE * "[query]\nmargin = 0.6\ncache = \"shared\"\n")
+        code, text = runq("--rerun-stale")
+        @test code == 0 && isfile(joinpath(dir, "shared", "_MD5SUM.txt")) && !isempty(fetched)
+        # what query refuses for DR4
+        for (toml, msg) in ((QBASE * "[query]\nwhere = \"ruwe < 1.4\"\n", "Gaia DR4 is read from files"),
+                            (QBASE * "[query]\nlevel = 5\n", "[query].level must be 6 to 12 for Gaia DR4"),
+                            (replace(QBASE, "gaia_dr4" => "gaia_dr3") * "[query]\ncache = \"c\"\n", "[query].cache is where Gaia DR4's files are kept"))
+            write(file, toml)
+            code, text = runq()
+            @test code == 1 && occursin(msg, text)
+        end
     end
 end
 

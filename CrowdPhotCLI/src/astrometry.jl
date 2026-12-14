@@ -1,8 +1,12 @@
 # The run's astrometry (docs/src/cli/astrometry.md): the `[astrometry]` table, which `photometry image` and `register`
 # both read.
 
-const REFERENCE_KINDS = ("gaia_dr3", "catalog", "mean", "image")
+const REFERENCE_KINDS = ("gaia_dr3", "gaia_dr4", "catalog", "mean", "image")
 const GAIA_DR3_KEYS = ("file", "epoch", "g_max", "ruwe_max", "isolation")
+const GAIA_DR4_KEYS = (GAIA_DR3_KEYS..., "unreliable")
+
+# The Gaia references the fits take: each kind's keys and options type.
+const GAIA_REFERENCES = Dict("gaia_dr3" => (keys = GAIA_DR3_KEYS, type = GaiaDR3Reference), "gaia_dr4" => (keys = GAIA_DR4_KEYS, type = GaiaDR4Reference))
 const ASTROMETRY_KEYS = string.(fieldnames(AstrometryOptions))
 
 """
@@ -29,11 +33,11 @@ end
 """
     astrometry_settings(cfg, stage_table; defaults = Dict()) -> Union{Nothing, NamedTuple}
 
-The astrometry a stage fits, or `nothing` without a reference: `reference` (`GaiaDR3Reference`, the reference's keys
-but its `file`), `catalog` (the reference's file, or `query`'s output folder, `from_query`), and `options`
+The astrometry a stage fits, or `nothing` without a reference: `reference` (`GaiaDR3Reference` or `GaiaDR4Reference`,
+the reference's keys but its `file`), `catalog` (the reference's file, or `query`'s output folder, `from_query`), and `options`
 (`AstrometryOptions`: the stage's `defaults`, then `[astrometry]`'s keys, then the stage's `[<stage>.astrometry]` over
 single keys: `register`'s `max_order` is 5, say), with `record`,
-both as the stage records them, and `query`, the command that runs `query` on this configuration (for messages).  So far the fits take a Gaia DR3 reference only.
+both as the stage records them, and `query`, the command that runs `query` on this configuration (for messages).  So far the fits take a Gaia reference (DR3 or DR4) only.
 """
 function astrometry_settings(cfg::Config, stage_table::AbstractString; defaults::AbstractDict = Dict{String, Any}())
     ref = astrometry_reference(cfg)
@@ -45,9 +49,9 @@ function astrometry_settings(cfg::Config, stage_table::AbstractString; defaults:
     check_keys(over, st, ASTROMETRY_KEYS)
     ref === nothing && return nothing
     kind, rt = ref
-    kind == "gaia_dr3" || cli_error("[astrometry.reference.$kind] is planned, not supported yet: the astrometric fits take [astrometry.reference.gaia_dr3]")
-    check_keys(rt, "astrometry.reference.gaia_dr3", GAIA_DR3_KEYS)
-    reference = _read_options(GaiaDR3Reference, Dict{String, Any}(k => v for (k, v) in rt if k != "file"), "astrometry.reference.gaia_dr3")
+    haskey(GAIA_REFERENCES, kind) || cli_error("[astrometry.reference.$kind] is planned, not supported yet: the astrometric fits take [astrometry.reference.gaia_dr4] or [astrometry.reference.gaia_dr3]")
+    check_keys(rt, "astrometry.reference.$kind", GAIA_REFERENCES[kind].keys)
+    reference = _read_options(GAIA_REFERENCES[kind].type, Dict{String, Any}(k => v for (k, v) in rt if k != "file"), "astrometry.reference.$kind")
     # each table read alone first, so a bad key or value is reported in the table that has it
     base = Dict{String, Any}(top === nothing ? () : (k => v for (k, v) in top if k != "reference"))
     _read_options(AstrometryOptions, base, "astrometry")
@@ -61,8 +65,8 @@ function astrometry_settings(cfg::Config, stage_table::AbstractString; defaults:
         cli_error("the astrometric fit's options$(over === nothing ? "" : " of [$st]"): $(err.msg)")
     end
     from_query = !haskey(rt, "file")
-    catalog = from_query ? joinpath(run_dir(cfg), "query", kind) : resolve_path(cfg, setting(rt, "astrometry.reference.gaia_dr3", "file", String))
-    record = Dict{String, Any}("astrometry" => options_table(options), "astrometry.reference.gaia_dr3" => options_table(reference))
+    catalog = from_query ? joinpath(run_dir(cfg), "query", kind) : resolve_path(cfg, setting(rt, "astrometry.reference.$kind", "file", String))
+    record = Dict{String, Any}("astrometry" => options_table(options), "astrometry.reference.$kind" => options_table(reference))
     return (; kind, reference, catalog, from_query, options, record, query = command(cfg, "query"))
 end
 

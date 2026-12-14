@@ -37,6 +37,9 @@ Base.@kwdef struct AstrometryOptions
     phase_p::Float64 = 0.001
 end
 
+"A Gaia reference's options: [`GaiaDR3Reference`](@ref) or [`GaiaDR4Reference`](@ref)."
+abstract type GaiaReference end
+
 """
     GaiaDR3Reference(; epoch = 2016.0, g_max = 20.5, ruwe_max = 1.4, isolation = 1.0)
 
@@ -44,16 +47,47 @@ The Gaia DR3 reference's options, the keys of `[astrometry.reference.gaia_dr3]` 
 of the catalog's positions, the faintest G and the highest RUWE used, and the isolation in arcsec (no other Gaia
 source closer, of any kind).
 """
-Base.@kwdef struct GaiaDR3Reference
+Base.@kwdef struct GaiaDR3Reference <: GaiaReference
     epoch::Float64 = 2016.0
     g_max::Float64 = 20.5
     ruwe_max::Float64 = 1.4
     isolation::Float64 = 1.0
 end
 
-Joint.read_options(::Type{T}, table::AbstractDict; strict::Bool = false, prefix::AbstractString = "") where {T <: Union{AstrometryOptions, GaiaDR3Reference}} =
+"""
+    GaiaDR4Reference(; epoch = 2017.5, g_max = 20.5, ruwe_max = 1.4, isolation = 1.0, unreliable = false)
+
+The Gaia DR4 reference's options, the keys of `[astrometry.reference.gaia_dr4]` but its `file`: as
+[`GaiaDR3Reference`](@ref)'s, at DR4's epoch, and whether sources DR4 flags `unreliable_astrometry` are used too
+(`unreliable = true`; by default they are not, though they still count as neighbors in the isolation test).  The
+catalog then needs the column `unreliable_astrometry` (`Sky.GAIA_DR4_COLUMNS`).
+"""
+Base.@kwdef struct GaiaDR4Reference <: GaiaReference
+    epoch::Float64 = 2017.5
+    g_max::Float64 = 20.5
+    ruwe_max::Float64 = 1.4
+    isolation::Float64 = 1.0
+    unreliable::Bool = false
+end
+
+# Whether the Gaia source `i` passes the reference's cuts on the catalog's own columns (its astrometry carried to the
+# epoch, and its isolation, are tested where it is used).
+reference_cut(r::GaiaReference, gaia, i) = gaia.phot_g_mean_mag[i] <= r.g_max && gaia.ruwe[i] <= r.ruwe_max
+reference_cut(r::GaiaDR4Reference, gaia, i) =
+    gaia.phot_g_mean_mag[i] <= r.g_max && gaia.ruwe[i] <= r.ruwe_max && (r.unreliable || !_flagged(gaia.unreliable_astrometry[i]))
+
+# DR4's flag as a catalog may hold it: Bool, or an integer 0 / 1 (-1 or missing for null, which is not flagged).
+_flagged(x) = x === missing ? false : x == true
+
+# The catalog has what the reference's cuts read.
+check_reference_columns(::GaiaReference, gaia) = nothing
+check_reference_columns(r::GaiaDR4Reference, gaia) =
+    r.unreliable || hasproperty(gaia, :unreliable_astrometry) ||
+    throw(ArgumentError("the Gaia DR4 reference cuts on unreliable_astrometry, a column the catalog does not have (set unreliable = true to use every source)"))
+
+Joint.read_options(::Type{T}, table::AbstractDict; strict::Bool = false, prefix::AbstractString = "") where {T <: Union{AstrometryOptions, GaiaReference}} =
     Joint._options_from(T, table, prefix; strict)
-Joint.options_table(x::Union{AstrometryOptions, GaiaDR3Reference}) = Dict{String, Any}(string(f) => Joint._toml(getfield(x, f)) for f in fieldnames(typeof(x)))
+Joint.options_table(x::Union{AstrometryOptions, GaiaReference}) = Dict{String, Any}(string(f) => Joint._toml(getfield(x, f)) for f in fieldnames(typeof(x)))
 
 function Joint.check_options(o::AstrometryOptions)
     o.order === :auto || (o.order isa Int && 0 <= o.order <= MAX_ORDER) || throw(ArgumentError("order must be \"auto\" or an order from 0 to $MAX_ORDER, not $(repr(o.order))"))
@@ -487,7 +521,7 @@ was applied), the phase correction (`phase`: `applied`, the harmonics kept, `ter
 coefficients `cy`, `cx` (with one harmonic when none was kept), their covariance `cov`, `chi2`, `dof`, `p`, the rms over
 phase `rms_y`, `rms_x`, px, and each nested test, `steps`), and the warnings given.
 """
-function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = AstrometryOptions(), reference::GaiaDR3Reference = GaiaDR3Reference(),
+function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = AstrometryOptions(), reference::GaiaReference = GaiaDR3Reference(),
                               pixel_origin::Integer = 1, observer = image.observer,
                               observer_fallback::Symbol = :earth)
     o = options; Joint.check_options(o)
@@ -498,6 +532,7 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
 
     # 1. Gaia on the image's pixels (1-based, as `to_sky`), with its covariance in (y, x) px², and on the frame, a
     # tangent plane at the image's scale, where distances are angles whatever the pixels' shape
+    check_reference_columns(reference, gaia)
     obs = observer_position(image.epoch, observer; fallback = observer_fallback, image = name)
     g = Sky.gaia_at_epoch(gaia, gaia_years(image.epoch, reference.epoch), obs)
     frame = TanGrid([ImageFootprint((ny, nx), to_sky; band, name)])
@@ -511,7 +546,7 @@ function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = A
     lonely = .!crowded(U0, reference.isolation / frame.scale, (i, j) -> true)
     b = pm.bbox; gi = Int[]; G = V2[]; GU = V2[]; Cg = M2[]
     for i in eachindex(ra0)
-        (near_frame[i] && lonely[i] && isfinite(g.ra[i]) && all(isfinite, g.cov[i]) && gaia.phot_g_mean_mag[i] <= reference.g_max && gaia.ruwe[i] <= reference.ruwe_max) || continue
+        (near_frame[i] && lonely[i] && isfinite(g.ra[i]) && all(isfinite, g.cov[i]) && reference_cut(reference, gaia, i)) || continue
         u, v = world_to_grid(frame, g.ra[i], g.dec[i])
         b[1] <= u <= b[2] && b[3] <= v <= b[4] || continue
         y, x, J = pm(u, v)
