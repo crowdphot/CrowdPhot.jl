@@ -13,8 +13,10 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # the example's folder
 REPO="$(cd "$HERE/../../../.." && pwd)"                # the CrowdPhot.jl checkout
 LOG="$HERE/install.log"
-PKGS=("astroquery>=0.4.11" asdf astropy matplotlib numpy pandas pyarrow reproject)
-IMPORTS="import astroquery, asdf, astropy, matplotlib, numpy, pandas, pyarrow, reproject"
+# roman_datamodels: the converters for the L2 files' tags (with asdf-astropy and gwcs), or their times stay strings;
+# lz4: CrowdPhot's own asdf outputs are lz4-compressed
+PKGS=("astroquery>=0.4.11" asdf astropy lz4 matplotlib numpy pandas pyarrow reproject roman_datamodels scipy)
+IMPORTS="import astroquery, asdf, astropy, lz4, matplotlib, numpy, pandas, pyarrow, reproject, roman_datamodels, scipy"
 
 exec > >(tee "$LOG") 2>&1   # everything shown here is also kept in install.log
 # Ctrl-C stops everything: bash starts the lanes (`&`) with Ctrl-C ignored, so it ends them itself
