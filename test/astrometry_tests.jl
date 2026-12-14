@@ -102,6 +102,29 @@ end
     @test isnan(gaia_at_epoch(t2, dt, obs).ra[1]) && isfinite(gaia_at_epoch(t2, dt, obs).ra[2])
 end
 
+@testset "Gaia DR4 reference: options and the unreliable_astrometry cut" begin
+    r = GaiaDR4Reference()
+    @test r.epoch == 2017.5 && !r.unreliable && GaiaDR4Reference <: GaiaReference && GaiaDR3Reference <: GaiaReference
+    @test read_options(GaiaDR4Reference, options_table(GaiaDR4Reference(g_max = 19.0, unreliable = true))) == GaiaDR4Reference(g_max = 19.0, unreliable = true)
+    s = synthetic()
+    flagged = isodd.(s.gaia.source_id)
+    gaia4 = merge(s.gaia, (; unreliable_astrometry = flagged))
+    R3 = fit_image_astrometry(s.stars, s.gaia, s.image)
+    R4 = fit_image_astrometry(s.stars, gaia4, s.image; reference = GaiaDR4Reference())
+    # the flagged half is not used, the rest is, and the correction is the same to the noise
+    @test !any(flagged[j] for j in R4.report.matches.source_id) && R4.report.n_matched < R3.report.n_matched
+    @test R4.report.n_matched >= 0.4 * R3.report.n_matched
+    @test maximum(hypot((R4.map(y, x) .- s.truth(y, x))...) for (y, x) in zip(s.stars.y, s.stars.x)) < 0.03
+    # with unreliable = true every source is used again, and the column is then not needed
+    Ru = fit_image_astrometry(s.stars, gaia4, s.image; reference = GaiaDR4Reference(unreliable = true))
+    @test Ru.report.n_matched == R3.report.n_matched
+    @test fit_image_astrometry(s.stars, s.gaia, s.image; reference = GaiaDR4Reference(unreliable = true)).report.n_matched == R3.report.n_matched
+    @test_throws "unreliable_astrometry, a column the catalog does not have" fit_image_astrometry(s.stars, s.gaia, s.image; reference = GaiaDR4Reference())
+    # a flag written as an integer (0 / 1, -1 for null), as other tools write it
+    gi = merge(s.gaia, (; unreliable_astrometry = Int8.(flagged)))
+    @test fit_image_astrometry(s.stars, gi, s.image; reference = GaiaDR4Reference()).report.n_matched == R4.report.n_matched
+end
+
 @testset "The correction's sign, on a rotated non-square WCS" begin
     for pixel_origin in (1, 0)
         s = synthetic(; pixel_origin)

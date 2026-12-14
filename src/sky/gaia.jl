@@ -29,6 +29,17 @@ gaia_source_ranges(pixels, level::Integer) =
 "The nested HEALPix pixel at `level` (12 or less) that a Gaia `source_id` encodes."
 gaia_pixel(source_id::Integer, level::Integer) = Int(source_id >> (59 - 2level))
 
+# Which sources (`ra`, `dec`, degrees) are in `area`, by position: a source is looked up in the area's `cover` (from
+# `healpix_cover` at `level`) by the pixel it lies in, not its identifier's.
+function _in_area(area::SkyArea, cover, level, ra, dec)
+    reach = deg2rad(area.margin)
+    return map(eachindex(ra)) do i
+        x = sky_vector(ra[i], dec[i])
+        shapes = get(cover, healpix_pixel(level, x[3], atan(x[2], x[1])), nothing)
+        shapes !== nothing && any(s -> _within(area.shapes[s], x, reach), shapes)
+    end
+end
+
 # One query, tried again after a transient failure, waiting longer each time.
 function _with_retries(f, what; attempts, wait)
     for k in 1:attempts
@@ -154,14 +165,7 @@ function query_gaia_dr3(area::SkyArea; level::Integer = 10, where::Union{Nothing
     columns = [reduce(vcat, [p.columns[k] for p in parts]) for k in eachindex(GAIA_DR3_COLUMNS)]
     ids = columns[1]
     allunique(ids) || throw(TAPError("a source_id came twice, though the ranges are disjoint", false))
-    # into the area, by position (a source is looked up in the cover by the pixel it lies in, not its identifier's)
-    reach = deg2rad(area.margin)
-    ra, dec = columns[2], columns[3]
-    keep = map(eachindex(ids)) do i
-        x = sky_vector(ra[i], dec[i])
-        shapes = get(cover, healpix_pixel(level, x[3], atan(x[2], x[1])), nothing)
-        shapes !== nothing && any(s -> _within(area.shapes[s], x, reach), shapes)
-    end
+    keep = _in_area(area, cover, level, columns[2], columns[3])
     order = sortperm(ids[keep])
     columns = [c[keep][order] for c in columns]
     units = Dict(n => u for (n, u) in zip(parts[1].names, parts[1].units) if !isempty(u))
