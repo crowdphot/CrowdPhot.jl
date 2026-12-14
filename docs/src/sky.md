@@ -14,7 +14,8 @@ using CrowdPhot.Sky
 
 fp = CrowdPhot.Roman.load_metadata("r0000101001001001001_0001_wfi02_f146_cal.asdf")
 area = SkyArea([footprint_polygon(fp)]; margin = 1 / 60)      # degrees
-gaia = query_gaia_dr3(area)
+using Parquet2                                                  # to read DR4's files
+gaia = query_gaia_dr4(area; cache = "gaia_dr4_files")           # or Gaia DR3, from MAST: query_gaia_dr3(area)
 gaia.columns.source_id, gaia.columns.ra, gaia.units["ra"]
 ```
 

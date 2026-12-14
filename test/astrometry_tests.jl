@@ -11,10 +11,10 @@ using Test
 const SOFA = CrowdPhot.Astrometry.SOFA
 const ASTROMETRIC = (:ra, :dec, :parallax, :pmra, :pmdec)
 
-# A Gaia table with uniform errors and no correlations.
+# A Gaia DR4 table with uniform errors and no correlations, none flagged unreliable_astrometry.
 function gaia_table(ra, dec; parallax = zero(ra), pmra = zero(ra), pmdec = zero(ra), σ = 0.2, ρ = 0.0)
     n = length(ra)
-    t = (; source_id = collect(1:n), ra, dec, parallax, pmra, pmdec, phot_g_mean_mag = fill(18.0, n), ruwe = ones(n))
+    t = (; source_id = collect(1:n), ra, dec, parallax, pmra, pmdec, phot_g_mean_mag = fill(18.0, n), ruwe = ones(n), unreliable_astrometry = falses(n))
     for c in ASTROMETRIC
         t = merge(t, (; Symbol(c, :_error) => c in (:ra, :dec) ? σ .+ zero(ra) : fill(0.1, n)))
     end
@@ -59,7 +59,8 @@ end
            (60000.25, 7.150584701207208, 60000.25080074074, [-0.9134876442731586, 0.3682844275221887, 0.15988465028863616]),
            (61315.168055, 10.750634188829963, 61315.16885574074, [0.9884636886346991, 0.1328535279401444, 0.05768277970468111])]
     for (mjd, years, tt, earth) in ref
-        @test abs(gaia_years(mjd) - years) * 365.25 * 86400 < 2e-3        # s: TDB taken as TT
+        @test abs(gaia_years(mjd, 2016.0) - years) * 365.25 * 86400 < 2e-3        # s: TDB taken as TT
+        @test gaia_years(mjd) ≈ gaia_years(mjd, 2016.0) - 1.5                     # by default from DR4's epoch, 2017.5
         @test CrowdPhot.Astrometry._tt_mjd(mjd) ≈ tt atol = 1e-9
         @test norm(observer_position(mjd) - earth) * 1.496e8 < 0.5        # km
     end
@@ -109,8 +110,10 @@ end
     s = synthetic()
     flagged = isodd.(s.gaia.source_id)
     gaia4 = merge(s.gaia, (; unreliable_astrometry = flagged))
-    R3 = fit_image_astrometry(s.stars, s.gaia, s.image)
-    R4 = fit_image_astrometry(s.stars, gaia4, s.image; reference = GaiaDR4Reference())
+    gaia3 = Base.structdiff(s.gaia, NamedTuple{(:unreliable_astrometry,)})       # DR3's columns
+    R3 = fit_image_astrometry(s.stars, gaia3, s.image; reference = GaiaDR3Reference())
+    @test fit_image_astrometry(s.stars, s.gaia, s.image).report.n_matched == R3.report.n_matched   # DR4 by default
+    R4 = fit_image_astrometry(s.stars, gaia4, s.image)
     # the flagged half is not used, the rest is, and the correction is the same to the noise
     @test !any(flagged[j] for j in R4.report.matches.source_id) && R4.report.n_matched < R3.report.n_matched
     @test R4.report.n_matched >= 0.4 * R3.report.n_matched
@@ -118,8 +121,8 @@ end
     # with unreliable = true every source is used again, and the column is then not needed
     Ru = fit_image_astrometry(s.stars, gaia4, s.image; reference = GaiaDR4Reference(unreliable = true))
     @test Ru.report.n_matched == R3.report.n_matched
-    @test fit_image_astrometry(s.stars, s.gaia, s.image; reference = GaiaDR4Reference(unreliable = true)).report.n_matched == R3.report.n_matched
-    @test_throws "unreliable_astrometry, a column the catalog does not have" fit_image_astrometry(s.stars, s.gaia, s.image; reference = GaiaDR4Reference())
+    @test fit_image_astrometry(s.stars, gaia3, s.image; reference = GaiaDR4Reference(unreliable = true)).report.n_matched == R3.report.n_matched
+    @test_throws "unreliable_astrometry, a column the catalog does not have" fit_image_astrometry(s.stars, gaia3, s.image)
     # a flag written as an integer (0 / 1, -1 for null), as other tools write it
     gi = merge(s.gaia, (; unreliable_astrometry = Int8.(flagged)))
     @test fit_image_astrometry(s.stars, gi, s.image; reference = GaiaDR4Reference()).report.n_matched == R4.report.n_matched

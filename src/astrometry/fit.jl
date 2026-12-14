@@ -455,11 +455,12 @@ _tt_mjd(utc) = CrowdPhot._tai_mjd(utc, "utc") + 32.184 / 86400
 _tcb_mjd(tt) = (tt - CrowdPhot._TDB0 / 86400 - CrowdPhot._L_B * CrowdPhot._MJD_T0) / (1 - CrowdPhot._L_B)
 
 """
-    gaia_years(epoch, catalog_epoch = 2016.0) -> Float64
+    gaia_years(epoch, catalog_epoch = 2017.5) -> Float64
 
-Julian years from the catalog's epoch, a Julian year in TCB (Gaia's), to the UTC MJD `epoch`.
+Julian years from the catalog's epoch, a Julian year in TCB (Gaia's: 2017.5 for DR4, the default, and 2016.0 for DR3),
+to the UTC MJD `epoch`.
 """
-gaia_years(epoch::Real, catalog_epoch::Real = 2016.0) = (_tcb_mjd(_tt_mjd(epoch)) - (51544.5 + (catalog_epoch - 2000) * 365.25)) / 365.25
+gaia_years(epoch::Real, catalog_epoch::Real = 2017.5) = (_tcb_mjd(_tt_mjd(epoch)) - (51544.5 + (catalog_epoch - 2000) * 365.25)) / 365.25
 
 """
     observer_position(epoch, observer = nothing; fallback = :earth, image = "") -> SVector{3}
@@ -481,15 +482,15 @@ end
 # ------------------------------------------------------------------------------------------------------- the fit
 
 """
-    fit_image_astrometry(stars, gaia, image; options = AstrometryOptions(), reference = GaiaDR3Reference(),
+    fit_image_astrometry(stars, gaia, image; options = AstrometryOptions(), reference = GaiaDR4Reference(),
                          pixel_origin = 1, observer = image.observer, observer_fallback = :earth)
         -> (; map, report)
 
-An image's astrometric correction from its catalog `stars` and the Gaia DR3 catalog `gaia` (docs/src/cli/astrometry.md
+An image's astrometric correction from its catalog `stars` and the Gaia catalog `gaia` (docs/src/cli/astrometry.md
 and photometry_image.md, step 4).  `image` is a loader's image (or its metadata): its `name`, `ny`, `nx`, `to_sky`,
 `band` and `epoch`.  `stars` has the columns `x`, `y` (in `pixel_origin`), `x_err`, `y_err`, `xy_cov`, and
-`flux_<band>`, `flux_err_<band>` and, with a `mag_min` for the band, `mag_<band>`; `gaia` has Gaia DR3's columns
-([`Sky.GAIA_DR3_COLUMNS`](@ref)).  Each is a table whose columns are its properties (a `NamedTuple` of vectors, say).
+`flux_<band>`, `flux_err_<band>` and, with a `mag_min` for the band, `mag_<band>`; `gaia` has Gaia DR4's columns
+([`Sky.GAIA_DR4_COLUMNS`](@ref)), or DR3's ([`Sky.GAIA_DR3_COLUMNS`](@ref)) with `reference = GaiaDR3Reference()`.  Each is a table whose columns are its properties (a `NamedTuple` of vectors, say).
 
 1. Gaia is carried to the image's epoch from the observatory (`observer`, or with `nothing` by `observer_fallback`,
    [`observer_position`](@ref)) with its full covariance, cut to `g_max`, `ruwe_max` and `isolation`, and placed on
@@ -521,7 +522,7 @@ was applied), the phase correction (`phase`: `applied`, the harmonics kept, `ter
 coefficients `cy`, `cx` (with one harmonic when none was kept), their covariance `cov`, `chi2`, `dof`, `p`, the rms over
 phase `rms_y`, `rms_x`, px, and each nested test, `steps`), and the warnings given.
 """
-function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = AstrometryOptions(), reference::GaiaReference = GaiaDR3Reference(),
+function fit_image_astrometry(stars, gaia, image; options::AstrometryOptions = AstrometryOptions(), reference::GaiaReference = GaiaDR4Reference(),
                               pixel_origin::Integer = 1, observer = image.observer,
                               observer_fallback::Symbol = :earth)
     o = options; Joint.check_options(o)
