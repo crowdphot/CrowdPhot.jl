@@ -2,7 +2,7 @@
 
 !!! warning "Partly implemented"
     Part of the command-line contract, being built to. The per-image fit of `photometry image` and `register` are
-    implemented with a Gaia DR3 reference. Items marked **planned** come after the first release.
+    implemented with a Gaia reference, DR4 or DR3. Items marked **planned** come after the first release.
 
 `photometry image` and `register` tie the images to an astrometric reference, and `query` fetches it. All of them read
 the run-wide `[astrometry]` table: its keys are the [options of the fits](@ref cli_astrometry_options), and its
@@ -12,7 +12,7 @@ the run-wide `[astrometry]` table: its keys are the [options of the fits](@ref c
 [astrometry]
 snr_min = 50.0
 
-[astrometry.reference.gaia_dr3]
+[astrometry.reference.gaia_dr4]
 g_max = 20.5
 ```
 
@@ -21,14 +21,38 @@ g_max = 20.5
 `[astrometry.reference]` holds one table, whose name chooses the reference; two is an error naming both. With none,
 no stage fits astrometry, and every image's file WCS is used as it is ([below](@ref cli_astrometry_none)). A run has one frame,
 so a stage's overrides (`[photometry.image.astrometry]`, `[register.astrometry]`) can't contain a `reference`. Each
-release of a survey is its own table, so a later one (`gaia_dr4`) can have its own columns and defaults.
+release of a survey is its own table, with its own columns and defaults: `gaia_dr4` and `gaia_dr3`.
 
 | Table | The frame comes from | Per-image fit in `photometry image` | In `register` | Status |
 |:--|:--|:--|:--|:--|
+| [`gaia_dr4`](@ref cli_reference_gaia_dr4) | Gaia DR4 | yes | a term of the solve | implemented |
 | [`gaia_dr3`](@ref cli_reference_gaia) | Gaia DR3 | yes | a term of the solve | first release |
 | [`catalog`](@ref cli_reference_catalog) | another catalog | yes | a term of the solve | planned |
 | [`mean`](@ref cli_reference_gauge) | the mean of the images' file WCSs | none | fixes the common correction | planned |
 | [`image`](@ref cli_reference_gauge) | one image's file WCS | none | fixes the common correction | planned |
+
+### [`[astrometry.reference.gaia_dr4]`](@id cli_reference_gaia_dr4)
+
+Gaia DR4 ([Gaia Collaboration, 2026](https://www.cosmos.esa.int/web/gaia/dr4)), read by [`crowdphot query`](@ref cli_query)
+from a mirror of the release's bulk download. Its keys are `gaia_dr3`'s (below), at DR4's epoch, and one more:
+
+| Key | Default | Meaning |
+|:--|:--|:--|
+| `file` | [`crowdphot query`](@ref cli_query)'s output | a Parquet file with [`query`'s DR4 columns](@ref cli_query_columns) and units, in place of `query`'s output |
+| `epoch` | `2017.5` | the Julian year of the catalog's positions |
+| `g_max` | `20.5` | the faintest Gaia stars used |
+| `ruwe_max` | `1.4` | the highest RUWE used |
+| `isolation` | `1.0` | arcsec: no other Gaia source closer |
+| `unreliable` | `false` | whether sources DR4 flags `unreliable_astrometry` are used too |
+
+A source flagged `unreliable_astrometry` is not used by default; it still counts as a neighbor in the isolation test,
+as a high-RUWE source does. DR4 leaves the flag and `ruwe` null together (for the sources whose astrometry is not a
+five- or six-parameter solution of `gaia_source`'s own), so the `ruwe_max` cut drops those whatever `unreliable` is.
+DR4's RUWE is renormalized differently from DR3's, so the same `ruwe_max` does not select the same stars.
+
+In a crowded field the flag drops many stars: in M13 it flags 24,490 of the 84,483 DR4 sources within 1° (most in
+the core), and the reference then has 7,319 stars matched in `register` instead of 10,423. Fewer stars can lower the
+order `register` chooses for the common part of the maps.
 
 ### [`[astrometry.reference.gaia_dr3]`](@id cli_reference_gaia)
 

@@ -73,6 +73,8 @@ read_astrometry
 ```@docs
 fit_image_astrometry
 AstrometryOptions
+GaiaReference
+GaiaDR4Reference
 GaiaDR3Reference
 observer_position
 gaia_years
