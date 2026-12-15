@@ -384,7 +384,7 @@ function fake_dr4_mirror(dir, cat)
         sel = gaia_pixel.(ids, 4) .== c
         mkpath(dirname(joinpath(dir, path)))
         CrowdPhot.write_catalog(joinpath(dir, path), [col => cat[col][sel] for col in [GAIA_DR4_COLUMNS; "astrometric_params"]])
-        push!(lines, "0123456789abcdef  ./$path")
+        push!(lines, "$(CrowdPhot.Sky._md5(joinpath(dir, path)))  ./$path")
     end
     write(joinpath(dir, "_MD5SUM.txt"), join(lines, "\n") * "\n")
     return dir
@@ -413,12 +413,26 @@ end
         i = findfirst(==(r.columns.source_id[1]), cat["source_id"])
         @test r.columns.ra[1] == cat["ra"][i] && isequal(r.columns.parallax[1], cat["parallax"][i]) && r.columns.ruwe isa Vector{Float64}
         @test r.columns.unreliable_astrometry[1] == cat["unreliable_astrometry"][i] && r.columns.unreliable_astrometry isa Vector{Bool}
-        @test r.units["pmra"] == "mas / yr" && all(f -> f.md5 == "0123456789abcdef", r.files)
+        @test r.units["pmra"] == "mas / yr" && all(f -> f.md5 == CrowdPhot.Sky._md5(joinpath(cache, f.path)), r.files)
         @test fetched[1] == "https://mirror.example/dr4/_MD5SUM.txt" && length(fetched) == 1 + length(r.files)
         @test !isempty(r.files) && sum(f -> f.rows, r.files) >= r.rows
         # the cache: nothing is downloaded again
         empty!(fetched)
         @test query_gaia_dr4(area; cache, mirror, download).columns.source_id == r.columns.source_id && isempty(fetched)
+        # a cached file that does not match its MD5 sum is downloaded again
+        write(joinpath(cache, r.files[1].path), "not the file")
+        empty!(fetched)
+        r1 = @test_logs (:warn, r"does not match its MD5 sum") match_mode = :any query_gaia_dr4(area; cache, mirror, download)
+        @test r1.columns.source_id == r.columns.source_id && fetched == ["https://mirror.example/dr4/" * r.files[1].path]
+        # a download that does not match is tried again, and is an error when it never does
+        bad = Ref(0)
+        corrupt(url, path) = (download(url, path); bad[] > 0 && endswith(url, ".parquet") && (bad[] -= 1; write(path, "truncated")); path)
+        bad[] = 1
+        r1 = @test_logs (:warn, r"MD5 sum is .* trying again") match_mode = :any query_gaia_dr4(area; cache = joinpath(dir, "cache3"), mirror, download = corrupt, wait = 0.0)
+        @test r1.columns.source_id == r.columns.source_id
+        bad[] = 100
+        @test_throws "not the index's" query_gaia_dr4(area; cache = joinpath(dir, "cache4"), mirror, download = corrupt, wait = 0.0, attempts = 2)
+        @test !any(f -> isfile(joinpath(dir, "cache4", f.path)), r.files)
         # transient failures are tried again
         fails[] = 2
         r2 = @test_logs (:warn, r"trying again") (:warn, r"trying again") match_mode = :any query_gaia_dr4(area; cache = joinpath(dir, "cache2"), mirror, download, wait = 0.0)

@@ -258,8 +258,10 @@ is written, and read by later stages, as DR3's is.
 1. **The index** (`_MD5SUM.txt`, 0.3 MB) is read from the cache, or downloaded into it.
 2. **The area and its pixels**, as for DR3 (steps 1 and 2 below, the extra 1′ included), at `level` 6 to 12.
 3. **The files** whose regions hold those pixels are downloaded into the cache, `concurrency` at a time, unless
-   already there; they do not change within the release. A file is 100 to 300 MB: M13, with 18 images, needs one,
-   of 135 MB. A transient failure is tried again, as a TAP query is.
+   already there; they do not change within the release. Each is checked against its MD5 sum in the index: a cached
+   file that fails is downloaded again, and a download that fails is tried again. A file is 100 to 300 MB: M13, with
+   18 images, needs one, of 135 MB, and checking it takes a quarter of a second. A transient failure is tried again,
+   as a TAP query is.
 4. **Read** each file's columns, the floats as `Float64` with nulls as `NaN`.
 5. **Filter** to the area by position, check that every `source_id` is unique, and **write** the catalog, as
    steps 6 and 7 below.
@@ -267,7 +269,7 @@ is written, and read by later stages, as DR3's is.
 `where` is refused (there is no ADQL to add it to); the reference's own cuts do the same. The record's `[query]`
 table has `catalog`, `format_version`, `service` (the mirror's URL), `index`, `healpix_level`, `area`, `rows`,
 `queried` and `row_groups` as DR3's, and `files`, an array of tables each holding a file's `path` in the mirror,
-its `md5` as the index gives it, and its `rows` before the filter. The catalog's metadata has `epoch`, `2017.5`.
+its `md5` (the index's, which the file matched), and its `rows` before the filter. The catalog's metadata has `epoch`, `2017.5`.
 On M13 (18 images, 1′ margin) the query keeps 44,905 sources and takes about a minute once the file is cached.
 
 ## Other catalogs
