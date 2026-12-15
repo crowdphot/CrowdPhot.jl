@@ -22,7 +22,7 @@ The loader's options are the `[images.roman]` table:
 | `scale_err` | `true` | weights ``1/(\sigma \cdot \mathrm{PAM})^2``, as the data are multiplied by the pixel area map |
 | `mag_system` | `"ab"` | the magnitudes' system: `"ab"`, or `"vega"`, with Roman's own AB-Vega offsets from the CRDS `abvegaoffset` reference file (the zeropoint is 31.4 less the band's offset; an older context without that reference type is an error naming it). Roman publishes no ST conversion, so `"st"` is an error ([Units](@ref cli)) |
 | `total_fluxes` | `true` | fluxes returned are calibrated totals: the PSF a fit starts from is calibrated with the CRDS `apcorr` file's encircled energies (below); `false` uses the PSF in its own normalization, and does not ask CRDS for `apcorr` |
-| `crds_context` | `"file"` | the CRDS context used to resolve necessary references (e.g., the ePSFs, encircled energies (`apcorr`), area maps, and AB-Vega offsets, when required); `"file"`, uses each file's own context from its metadata; a context's file name (`"roman_0093.pmap"`); a date, `"2026-11-30"` (UTC, a time may follow: `"2026-11-30T12:00"`), for the context current then; or `"latest"` for the newest context. A date or `"latest"` is recorded as the context it resolves to when a command starts. *A past date or a file name is the recommended choice*: it keeps a long run's references if CRDS publishes a new context and prevents completed stages from being flagged as stale after a context update. With `"latest"`, or a date to come, every finished image becomes stale whenever CRDS publishes a new context, which it does often, even when that image's references (the only parts we use) are unchanged |
+| `crds_context` | `"latest"` | the CRDS context CrowdPhot takes its own references from (the ePSFs, encircled energies (`apcorr`), area maps, and AB-Vega offsets, when required): `"latest"`, the newest context; a context's file name (`"roman_0093.pmap"`); a date, `"2026-11-30"` (UTC, a time may follow: `"2026-11-30T12:00"`), for the context current then; or `"file"`, each file's own context, the one it was calibrated with. A date or `"latest"` is recorded as the context it resolves to when a command starts, from CRDSClient's copy of the server's list of contexts, at most a day old. *For a long run, name a context or a past date*: with `"latest"`, or a date to come, every finished image becomes stale whenever CRDS publishes a new context, which it does often, even when that image's references (the only parts we use) are unchanged. Each record states the context and the references taken from it (`crds`), beside the context the file was calibrated with ([How each image was made](@ref cli_image_provenance)) |
 
 The two `area` choices agree in shape to a few parts in a million, and in level to a few parts in ten thousand on
 real data. Each image's record names the choice, and with `"crds"` the map's file.
@@ -210,6 +210,10 @@ img = Roman.load_image("mast:r0105501001001001001_0001_wfi02_f213_cal.asdf")
 Roman.mast_identity("mast:r0105501001001001001_0001_wfi02_f213_cal.asdf").calibration_software_version   # "1.2.0"
 ```
 
+[`provenance`](@ref) gives the three values that say how a file was made (`sdf_software_version`,
+`calibration_software_version` and `crds_context`) for a local file, from its ASDF tree alone, or a `mast:` path, from
+its identity; the CLI copies them into each unit's record ([How each image was made](@ref cli_image_provenance)).
+
 ## Public API
 
 ```@docs
@@ -220,6 +224,7 @@ load_metadata
 recognizes
 is_mast
 mast_identity
+provenance
 mast_fetch
 mast_head
 mast_url

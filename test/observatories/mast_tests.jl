@@ -97,6 +97,10 @@ function serve(f::FakeMAST)
 end
 
 @testset "Streaming from MAST" begin
+    # the real locator, ranges and pins again afterwards, whatever happens: a session running these tests and then
+    # reading MAST (a long-lived REPL) would otherwise ask this test's server
+    saved = (MAST_LOCATOR[], CrowdPhot.Roman.MAST_PARTS[])
+    try
     mktempdir() do dir
         f = FakeMAST()
         port, server = serve(f)
@@ -189,5 +193,9 @@ end
         @test mast_identity(p).calibration_software_version == "1.3.0"
 
         close(server)
+    end
+    finally
+        MAST_LOCATOR[], CrowdPhot.Roman.MAST_PARTS[] = saved
+        empty!(MAST_PINNED)
     end
 end

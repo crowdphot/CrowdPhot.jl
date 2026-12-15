@@ -244,13 +244,7 @@ end
 
 # A file's identity from its ASDF tree (`af`, an ASDFFile, or the bytes of its head).
 _identity(tree_bytes::AbstractVector{UInt8}, path, size, md5, etag) = _identity(_asdf_from_bytes(tree_bytes, path; blocks = false), path, size, md5, etag)
-function _identity(af, path, size, md5, etag)
-    meta = get(_roman_tree(af, path), "meta", Dict())
-    s(x) = x === nothing ? "" : string(x)
-    crds = get(get(meta, "ref_file", Dict()), "crds", Dict())
-    return (; name = _mast_product(path), size, md5, etag, sdf_software_version = s(get(meta, "sdf_software_version", nothing)),
-            calibration_software_version = s(get(meta, "calibration_software_version", nothing)), crds_context = s(get(crds, "context", nothing)))
-end
+_identity(af, path, size, md5, etag) = (; name = _mast_product(path), size, md5, etag, _provenance(af, path)...)
 
 """
     mast_identity(path) -> NamedTuple

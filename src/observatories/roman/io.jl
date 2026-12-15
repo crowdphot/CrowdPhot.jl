@@ -32,6 +32,28 @@ function _roman_tree(af, path::AbstractString)
     return af["roman"]
 end
 
+# The three values that say how a Roman file was made, from its ASDF tree `af` ([`provenance`](@ref)).
+function _provenance(af, path)
+    meta = get(_roman_tree(af, path), "meta", Dict())
+    s(x) = x === nothing ? "" : string(x)
+    crds = get(get(meta, "ref_file", Dict()), "crds", Dict())
+    return (; sdf_software_version = s(get(meta, "sdf_software_version", nothing)),
+            calibration_software_version = s(get(meta, "calibration_software_version", nothing)), crds_context = s(get(crds, "context", nothing)))
+end
+
+"""
+    provenance(path) -> NamedTuple
+
+The three values in a Roman file's metadata that together say how it was made: `sdf_software_version`,
+`calibration_software_version` and `crds_context` (`meta.ref_file.crds.context`), each `""` when the file lacks it.
+`path` is a local file (its tree alone is read) or `mast:<product name>` (from the identity the process pinned,
+[`mast_identity`](@ref)).
+"""
+function provenance(path::AbstractString)
+    is_mast(path) && return (id = mast_identity(path); (; id.sdf_software_version, id.calibration_software_version, id.crds_context))
+    return _provenance(_load_asdf(path), path)
+end
+
 "The DQ flags [`load_image`](@ref) masks by default."
 const DEFAULT_DQ_FLAGS = (:DO_NOT_USE, :NO_LIN_CORR, :HOT)
 

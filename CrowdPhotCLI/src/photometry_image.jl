@@ -782,8 +782,7 @@ function image_stage_run(ctx, u, dir)
                                         write_stpsf(joinpath(dir, "psf.fits"), written; kw...)
     @info "  wrote $(length(R.catalog)) sources in $(round(time() - t_write; digits = 1)) s"
     # the CRDS references, when any was used
-    crds = context === nothing ? nothing : Dict{String, Any}("context" => context, "context_requested" => r.crds_context_requested,
-                                                             (k => basename(refs[k]) for k in ("epsf", "area", "abvegaoffset", "apcorr") if haskey(refs, k))...)
+    crds = roman ? crds_record(r, context, refs) : nothing
     start = model !== nothing ? Dict{String, Any}("kind" => "model", "profile" => model.profile) :
             pf === nothing && wfc3 ? Dict{String, Any}("kind" => "reference", "entry" => refs["psf"], "reference_set" => s.wfc3ir.reference_set) :
             Dict{String, Any}("kind" => pf === nothing ? "crds" : "file", "file" => pf === nothing ? basename(path) : path)

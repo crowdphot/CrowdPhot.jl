@@ -23,9 +23,8 @@ function joint_settings(cfg::Config)
     format = setting(t, "photometry.joint", "format", String; default = "fits")
     format in JOINT_FORMATS || cli_error("[photometry.joint].format must be \"fits\" or \"asdf\", not $(repr(format))")
     keep_tiles = setting(t, "photometry.joint", "keep_tiles", Bool; default = false)
-    roman = s.loader in ("auto", "roman") ? first(roman_loader_settings(cfg)) : nothing
     wfc3ir = s.loader in ("auto", "wfc3ir") ? first(wfc3ir_loader_settings(cfg)) : nothing
-    return (; images = Dict(im.name => im for im in s.images), loader = s.loader, roman, wfc3ir, generic = s.generic, plan_record = plan_rec,
+    return (; images = Dict(im.name => im for im in s.images), loader = s.loader, s.roman, wfc3ir, generic = s.generic, plan_record = plan_rec,
             reference = s.reference, apply = s.apply, format, keep_tiles, budgets = s.budgets, cache = Dict{Symbol, Any}()),
            Dict{String, Any}("photometry.joint" => Dict{String, Any}("format" => format))
 end
@@ -163,10 +162,11 @@ function joint_image(ctx, entry, cal; wings::Bool = false)
     image_available(entry) || cli_error("image $(entry.name): the file $(repr(path)) is not found")
     loader = s.loader == "auto" ? string(CrowdPhot.image_loader(path)) : s.loader
     refs = Dict{String, String}()
-    ext = nothing
+    ext = crds = nothing
     img = if loader == "roman"
         md = CrowdPhot.load_metadata(path; loader = :roman)
-        _, refs = roman_references(s.roman, md.meta, wings ? ["epsf"] : String[])
+        context, refs = roman_references(s.roman, md.meta, wings ? ["epsf"] : String[])
+        crds = crds_record(s.roman, context, refs)
         if wings                                         # which of the file's PSFs: the plan's choice (plan_resolve!)
             c = cal["wings_choice"]
             haskey(cal, "wings_epsf") && cal["wings_epsf"] != basename(refs["epsf"]) &&
@@ -203,7 +203,7 @@ function joint_image(ctx, entry, cal; wings::Bool = false)
                                     wings = ext)
     zs = get(img, :zeropoint_source, nothing)
     haskey(refs, "abvegaoffset") && (zs = "the AB-Vega offset of $(basename(refs["abvegaoffset"]))")
-    return ji, (; band = img.band, flux_unit = img.flux_unit, mag_system = img.mag_system, zeropoint = img.zeropoint, zeropoint_source = zs)
+    return ji, (; band = img.band, flux_unit = img.flux_unit, mag_system = img.mag_system, zeropoint = img.zeropoint, zeropoint_source = zs, crds)
 end
 
 # The cell `w` (`joint_units`' `where`) as read_cell reads it, with its images loaded: kept for the cell's tiles, which
@@ -315,6 +315,8 @@ function joint_fit_tile(ctx, w, k, wdir)
                                                   "zeropoint_source" => something(f.zeropoint_source, ""))
     end
     meta["bands"] = bands
+    # each image's CRDS context and the references taken from it, for the cell's record
+    meta["crds"] = Dict{String, Any}(n => C.facts[n].crds for n in R.image_names if C.facts[n].crds !== nothing)
     t_write = @elapsed CrowdPhot.Joint.write_tile(wdir, R; meta)
     @info "  $(length(R.catalog)) sources over the padded tile; saved in $(round(t_write; digits = 1)) s"
     return
@@ -397,7 +399,7 @@ function joint_run(ctx, u, dir)
     cell["plan_hash"] = plan.hash
     @info "photometry joint $(w.cell) (cell $(w.number)): $(length(w.tiles)) tile$(length(w.tiles) == 1 ? "" : "s")"
     tdir = mkpath(joinpath(stage_dir(ctx.run_dir, ctx.stage), "tiles"))
-    results = Any[]; tiles = Dict{String, Any}[]; facts = Dict{Symbol, Any}()
+    results = Any[]; tiles = Dict{String, Any}[]; facts = Dict{Symbol, Any}(); crds = Dict{String, Any}()
     # saves an earlier attempt left unfinished (killed while writing), beside the tiles' folders; the cell's claim keeps
     # any other process from saving its tiles now
     for n in readdir(tdir)
@@ -416,10 +418,11 @@ function joint_run(ctx, u, dir)
         R, tmeta = joint_read_tile(wdir)
         push!(results, R)
         tr = merge(Dict{String, Any}("tile" => k, "hash" => h, "reused" => reused, "status" => R === nothing ? "empty" : "fitted"),
-                   Dict{String, Any}(k2 => v for (k2, v) in tmeta if k2 != "bands"))
+                   Dict{String, Any}(k2 => v for (k2, v) in tmeta if k2 ∉ ("bands", "crds")))
         if R !== nothing
             merge!(tr, Dict{String, Any}("converged" => R.converged, "sources" => length(R.catalog), "passes" => R.passes,
                                          "seconds_cutouts" => R.t_cutout, "seconds_setup" => R.t_setup, "seconds_final" => R.t_final))
+            merge!(crds, get(tmeta, "crds", Dict{String, Any}()))      # none in a tile saved before they were recorded
             for (b, f) in tmeta["bands"]
                 get!(facts, Symbol(b), (; flux_unit = f["flux_unit"], mag_system = f["mag_system"], zeropoint = f["zeropoint"],
                                         zeropoint_source = f["zeropoint_source"]))
@@ -467,8 +470,16 @@ function joint_run(ctx, u, dir)
     n_dup = sum(m.n_dedup; init = 0)
     @info "  joined in $(round(t_join; digits = 1)) s: $(length(kept)) sources ($(n_dup) duplicates between tiles removed, $(length(own) - length(kept)) " *
           "outside the cell left to its neighbors); written in $(round(t_write; digits = 1)) s"
+    # how each image the cell's tiles fitted was made (a cell's inputs are its tiles, not its images, so run_unit's
+    # record has none of its own)
+    used = sort!(unique!([n for R in results if R !== nothing && hasproperty(R, :image_names) for n in R.image_names]))
+    # hashed first, which brings an index from before provenance was recorded up to date (the file's tree alone is read)
+    foreach(n -> haskey(s.images, n) && image_hash(ctx.run_dir, s.images[n]), used)
+    prov = Dict{String, Any}(n => p for n in used for p in (image_provenance(ctx.run_dir, n),) if !isempty(p))
     return Dict{String, Any}("cell" => cell, "tiles" => tiles, "products" => products,
-                             "sources" => Dict{String, Any}("kept" => length(kept), "duplicates_removed" => n_dup, "outside_cell" => length(own) - length(kept)))
+                             "sources" => Dict{String, Any}("kept" => length(kept), "duplicates_removed" => n_dup, "outside_cell" => length(own) - length(kept)),
+                             (isempty(prov) ? () : ("image_provenance" => prov,))...,
+                             (isempty(crds) ? () : ("crds" => crds,))...)
 end
 
 # Once the cell's outputs are in place: its tiles' working files are removed, unless keep_tiles.

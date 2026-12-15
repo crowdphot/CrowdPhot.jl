@@ -37,7 +37,7 @@ include("skycells.jl")
 
 # The loader API every loader module provides, called qualified (`Roman.load_image`), so not exported.
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :recognizes, :load_image, :load_metadata, :is_mast, :mast_identity, :mast_fetch, :mast_head, :mast_url, :mast_metadata_tree, :MAST_LOCATOR, :MAST_PARTS, :write_image, :band_limit, :encircled_energy, :calibrate_psf, :REFERENCE_BORDER, :DEFAULT_DQ_FLAGS))
+    eval(Expr(:public, :recognizes, :load_image, :load_metadata, :is_mast, :mast_identity, :mast_fetch, :provenance, :mast_head, :mast_url, :mast_metadata_tree, :MAST_LOCATOR, :MAST_PARTS, :write_image, :band_limit, :encircled_energy, :calibrate_psf, :REFERENCE_BORDER, :DEFAULT_DQ_FLAGS))
 end
 
 end # module Roman

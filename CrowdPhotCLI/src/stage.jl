@@ -139,6 +139,15 @@ function _record(ctx::Context, u::Unit, inputs, started, seconds, warnings)
                             "options" => ctx.options, "inputs" => inputs, "warnings" => warnings)
     d = device!(ctx)
     d === nothing || (rec["backend"] = device_record(d))
+    # how each image the unit read was made (a Roman file's sdf_software_version, calibration_software_version and
+    # crds_context), as its index recorded it when the unit's inputs were hashed
+    prov = Dict{String, Any}()
+    for k in keys(inputs)
+        startswith(k, "image ") || continue
+        p = image_provenance(ctx.run_dir, k[7:end])
+        isempty(p) || (prov[k[7:end]] = p)
+    end
+    isempty(prov) || (rec["image_provenance"] = prov)
     return rec
 end
 

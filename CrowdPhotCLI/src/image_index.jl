@@ -12,7 +12,8 @@ image_index_file(run_dir::AbstractString, name::AbstractString) = joinpath(run_d
 The content hash (SHA-256, in hex) of image `im`'s file, resolving through symbolic links when necessary.
 
 The image's index file (`<run_dir>/images/<name>.toml`) records the file's path, size, modification time and hash from
-when it was last hashed.  If the file's path, size, and modification time are still the same as recorded, the recorded
+when it was last hashed, and, for a Roman file, its provenance: the three values that say how it was made
+(`CrowdPhot.Roman.provenance`), which each unit's record copies (`image_provenance`).  If the file's path, size, and modification time are still the same as recorded, the recorded
 hash is returned without reading the file.  Otherwise the file is read and hashed, and the index file is rewritten with
 the new values, through a temporary file and a rename, so that units running at once never see half of one.
 
@@ -28,18 +29,38 @@ function image_hash(run_dir::AbstractString, im::ImageEntry)
     st = stat(path)
     file = image_index_file(run_dir, im.name)
     rec = read_toml(file)
-    rec !== nothing && get(rec, "path", nothing) == path && get(rec, "size", nothing) == st.size && get(rec, "mtime", nothing) == st.mtime &&
-        get(rec, "sha256", nothing) isa String && return rec["sha256"]
-    h = file_hash(path)
+    same = rec !== nothing && get(rec, "path", nothing) == path && get(rec, "size", nothing) == st.size && get(rec, "mtime", nothing) == st.mtime &&
+        get(rec, "sha256", nothing) isa String
+    same && get(rec, "provenance", nothing) isa AbstractDict && return rec["sha256"]
+    # an index from before provenance was recorded: the hash stands, and the provenance is read (the file's tree alone)
+    h = same ? rec["sha256"] : file_hash(path)
+    prov = file_provenance(path)
     st2 = stat(path)
     (st2.size, st2.mtime) == (st.size, st.mtime) ||
         cli_error("image $(im.name): the file $(repr(path)) changed while it was read; an image must not change while a stage runs")
-    entry = Dict{String, Any}("path" => path, "size" => st.size, "mtime" => st.mtime, "sha256" => h)
+    entry = Dict{String, Any}("path" => path, "size" => st.size, "mtime" => st.mtime, "sha256" => h, "provenance" => prov)
     mkpath(dirname(file))
     tmp = file * ".tmp-" * randstring(8)
     open(io -> TOML.print(io, entry; sorted = true), tmp, "w")
     Base.Filesystem.rename(tmp, file)
     return h
+end
+
+# The values that say how the local file `path` was made, a Roman file's (`CrowdPhot.Roman.provenance`); none for
+# another kind of file.
+function file_provenance(path::AbstractString)
+    CrowdPhot.Roman.recognizes(path) || return Dict{String, Any}()
+    p = CrowdPhot.Roman.provenance(path)
+    return Dict{String, Any}(string(k) => v for (k, v) in pairs(p))
+end
+
+"The values that say how image `name`'s file was made, as its index file records them, by name (none if it records none)."
+function image_provenance(run_dir::AbstractString, name::AbstractString)
+    rec = read_toml(image_index_file(run_dir, name))
+    rec === nothing && return Dict{String, Any}()
+    get(rec, "source", nothing) == "mast" &&
+        return Dict{String, Any}(k => rec[k] for k in ("sdf_software_version", "calibration_software_version", "crds_context") if haskey(rec, k))
+    return Dict{String, Any}(get(rec, "provenance", Dict{String, Any}()))
 end
 
 # The identity's values a MAST image's hash is made of, in order: the file's name and size, its content (the archive's

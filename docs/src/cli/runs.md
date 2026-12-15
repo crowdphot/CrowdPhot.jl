@@ -58,9 +58,10 @@ writing a tool that reads a run's outputs, or working on CrowdPhot.
   claim, live or dead), or not started (neither).
 - **Recorded.** Each output folder has a `record.toml`: the format version, the versions of CrowdPhot, the command
   line and Julia, the host, the backend the unit ran on and its threads, the outputs with their sizes and content hashes, the options
-  used (every one, defaults included), the inputs with their content hashes, timings and status, and every warning
-  the unit gave (those given before the units started, such as a backend's fallback, included), so that `crowdphot
-  report` can list them after the logs are gone.
+  used (every one, defaults included), the inputs with their content hashes, how each Roman image it read was made
+  (`image_provenance`, [below](@ref cli_image_provenance)), timings and status, and every warning the unit gave (those
+  given before the units started, such as a backend's fallback, included), so that `crowdphot report` can list them
+  after the logs are gone.
 - **Checked.** A content hash covers each output; a stage refuses inputs whose hash doesn't match, or whose format
   version it doesn't know.
 - **Formats.** Records are TOML. Catalogs are Parquet: flat columns of numbers and strings, with units and other values
@@ -99,6 +100,41 @@ read first, and the whole file's MD5 against the archive's.
 An image is identified by its content, and its path is only where to find it, so an image given by a symbolic link is
 hashed through the link. Two images of the run with the same content are an error naming both, in the stages that
 read every image (`query`, `plan`): one exposure listed twice would count its measurements twice.
+
+### [How each image was made](@id cli_image_provenance)
+
+A unit's record also says how each Roman image it read was made, in a table `image_provenance` keyed by the image's
+name. It holds the three values in the file's metadata that together say so: `sdf_software_version`,
+`calibration_software_version` and `crds_context` (the file's `meta.ref_file.crds.context`, the context whose darks,
+flats and other references it was calibrated with), each `""` when the file lacks it:
+
+```toml
+[image_provenance.r0105501001001001001_0001_wfi02_f213_cal]
+calibration_software_version = "1.2.0"
+crds_context = "roman_0104.pmap"
+sdf_software_version = "2026.4.2"
+```
+
+The values come from the image's `images/<image>.toml`. For a local file they are read when the file is hashed, and
+kept there in a table `provenance`; an index file from before CrowdPhot recorded them keeps its hash, and gets them
+by reading only the file's ASDF tree. For a file streamed from MAST they are part of the identity already there.
+Images that aren't Roman files have no entry, and a unit that read none leaves the table out. In `query`, `photometry
+image`, `register` and `plan` the images are the unit's `image <name>` inputs; a `photometry joint` cell, whose inputs
+are its tiles, names the images its tiles fitted. The values are informational: they never make a unit stale, since a
+file made differently has a different hash already. In Julia, [`provenance`](@ref CrowdPhot.Roman.provenance) gives
+them for a file.
+
+The references CrowdPhot itself takes from CRDS are another matter, recorded apart, in the table `crds`: the `context`
+they come from, by default the newest ([`[images.roman].crds_context`](@ref cli_roman_loader), whose value is
+`context_requested`), and the name of each file (`epsf`, `apcorr`, `area`, `abvegaoffset`) the unit used. `photometry
+image` records one such table; a `photometry joint` cell records one per image, by name:
+
+```toml
+[crds.r0105501001001001001_0001_wfi02_f213_cal]
+apcorr = "roman_wfi_apcorr_0019.asdf"
+context = "roman_0104.pmap"
+context_requested = "latest"
+```
 
 ## [What makes a unit stale](@id cli_stale_rules)
 
