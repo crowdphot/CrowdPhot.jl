@@ -1,12 +1,13 @@
 # Roman WFI files streamed from MAST's archive on S3 instead of read from local files (docs/src/cli/images.md,
 # "Streaming from MAST").  An image named `mast:<product name>` (`mast:r0105501001001001001_0001_wfi02_f213_cal.asdf`)
-# is located through MAST's locator, which answers with a presigned S3 URL, and read over HTTP into memory: its
+# is located through MAST's locator, which answers with an S3 URL, and read over HTTP into memory: its
 # metadata from the file's head alone (the ASDF tree, about 70 kB of a 200 MB file), its pixels by fetching the whole
 # file in parallel ranged requests.  Nothing is written to disk.
 #
-# Each of the locator's URLs says in its signature when it expires, and lives differ.  The locator caches its URLs, and can
-# hand one out with seconds left, or minutes after it expired.  A URL is never kept beyond one read: each read asks the
-# locator, waits for a new URL when the one given has under 5 s left, and replaces one S3 refuses (403).
+# A file in the open data bucket (most L2) has a static URL, which never expires.  Any other has a presigned one, which
+# says in its signature when it expires, and lives differ.  The locator caches those, and can hand one out with seconds
+# left, or minutes after it expired.  A URL is never kept beyond one read: each read asks the locator, waits for a new
+# URL when the one given has under 5 s left, and replaces a presigned one S3 refuses (403).
 #
 # A file's identity (`mast_identity`): its size, its MD5 (S3's `x-amz-meta-content-md5`, the archive's own; else its
 # ETag), and the three values in its metadata that say how it was made: `meta.sdf_software_version`,
@@ -21,7 +22,7 @@ const MAST_PREFIX = "mast:"
 
 """
 The URL of MAST's locator for Roman WFI files, to which a product's name is appended; it answers with JSON whose `url`
-is a presigned S3 URL of the file.  A `Ref`, so that tests can point it at a local server.
+is an S3 URL of the file.  A `Ref`, so that tests can point it at a local server.
 """
 const MAST_LOCATOR = Ref("https://mast.stsci.edu/search/roman_wfi/api/v0.1/get_product_dl_info?product_name=")
 
@@ -56,10 +57,11 @@ end
 """
     mast_url(path; min_life = 5, refused = nothing, wait = MAST_WAIT[]) -> String
 
-A presigned URL of the file `path` (`mast:<product name>`) from MAST's locator, with at least `min_life` seconds left
-before it expires (by its signature), and not `refused` (one S3 just refused).  The locator keeps answering with the
-same URL for a while, even past its expiry, so a URL too close to its end, or the one refused, is asked for again after
-the time it has left (1 to 15 s), until the locator gives a new one or `wait` seconds ([`MAST_WAIT`](@ref)) have passed.
+An S3 URL of the file `path` (`mast:<product name>`) from MAST's locator: a static one, or a presigned one with at least
+`min_life` seconds left before it expires (by its signature), and not `refused` (one S3 just refused).  A static URL that
+S3 refused is an error at once, as the locator has no other.  The locator keeps answering with the same presigned URL
+for a while, even past its expiry, so one too close to its end, or refused, is asked for again after the time it has
+left (1 to 15 s), until the locator gives a new one or `wait` seconds ([`MAST_WAIT`](@ref)) have passed.
 """
 function mast_url(path::AbstractString; min_life::Real = 5, refused::Union{Nothing, AbstractString} = nothing, wait::Real = MAST_WAIT[])
     _check_online(path)
@@ -70,6 +72,8 @@ function mast_url(path::AbstractString; min_life::Real = 5, refused::Union{Nothi
         url, expires = _locate(name)
         left = expires === nothing ? Inf : Dates.value(expires - Dates.now(Dates.UTC)) / 1000
         url != refused && left >= min_life && return url
+        expires === nothing &&            # only a refused one gets here: a URL that doesn't expire isn't replaced
+            throw(ArgumentError("S3 refused (403) the URL MAST's locator gives for $name, which doesn't expire, so waiting for a new one wouldn't help: $(first(split(url, '?')))"))
         pause = clamp(left + 2, 1, 15)
         time() + pause > deadline &&
             throw(ArgumentError("MAST's locator gave no new URL with $(min_life) s to live for $name in $(round(Int, wait)) s"))
@@ -143,7 +147,8 @@ function Base.write(w::_Window, x::UInt8)
 end
 
 # The bytes `a:b` (0-based, inclusive) of the file `path` written into `buf[a+1:b+1]`, from `url` (a fresh one from the
-# locator when nothing); a URL S3 refuses (403: it expired) is replaced by a new one, once.  Returns the response's headers, by lowercase name.
+# locator when nothing); a URL S3 refuses (403: it expired) is replaced by a new one, once, unless it is static.
+# Returns the response's headers, by lowercase name.
 function _get_range!(buf::Vector{UInt8}, path, a::Integer, b::Integer; url::Union{Nothing, String} = nothing)
     name = _mast_product(path)
     for renew in (false, true)

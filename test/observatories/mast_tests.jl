@@ -34,6 +34,7 @@ Base.@kwdef mutable struct FakeMAST
     md5::Dict{String, String} = Dict()          # the archive's MD5 header, by name (absent: none)
     life::Int = 300                             # X-Amz-Expires of the URLs the locator signs
     stale::Int = 0                              # how many locator answers to come give a URL that expired a minute ago
+    static::Bool = false                        # whether the locator gives static URLs, as for the open data bucket
     refused::Set{String} = Set()                # signatures S3 answers 403 to
     locates::Int = 0
     gets::Int = 0
@@ -67,14 +68,16 @@ function serve(f::FakeMAST)
                 f.stale > 0 && (f.stale -= 1)
                 d = Dates.format(t, Dates.dateformat"yyyymmdd\THHMMSS") * "Z"
                 url = "http://127.0.0.1:$port/s3/$name?X-Amz-Date=$d&X-Amz-Expires=$(f.life)&X-Amz-Signature=s$(f.n)"
+                f.static ? reply(200, [], "{\"url\": \"http://127.0.0.1:$port/s3/$name\", \"type\": \"public\", \"expires_at\": null}") :
                 reply(200, [], "{\"url\": \"$url\", \"type\": \"presigned\", \"expires_at\": \"$(t + Dates.Second(f.life))+00:00\"}")
             elseif startswith(target, "/s3/")
                 f.gets += 1
                 name = split(split(target, '?')[1], '/')[3]
-                sig = match(r"X-Amz-Signature=(\w+)", target)[1]
-                d = DateTime(match(r"X-Amz-Date=(\w+)Z", target)[1], Dates.dateformat"yyyymmdd\THHMMSS")
-                ex = parse(Int, match(r"X-Amz-Expires=(\d+)", target)[1])
-                if sig in f.refused || Dates.now(Dates.UTC) > d + Dates.Second(ex) || !haskey(f.files, name)
+                signed = occursin("X-Amz-Signature=", target)
+                sig = signed ? match(r"X-Amz-Signature=(\w+)", target)[1] : "static"
+                expired = signed && Dates.now(Dates.UTC) > DateTime(match(r"X-Amz-Date=(\w+)Z", target)[1], Dates.dateformat"yyyymmdd\THHMMSS") +
+                                                           Dates.Second(parse(Int, match(r"X-Amz-Expires=(\d+)", target)[1]))
+                if sig in f.refused || expired || !haskey(f.files, name)
                     reply(403, [], "AccessDenied")
                 else
                     b = f.files[name]
@@ -167,6 +170,15 @@ end
         f.life = 2                                               # under 30 s to live, every time: none comes within the wait
         @test_throws ArgumentError mast_url(p; min_life = 30, wait = 3)
         f.life = 300
+
+        # a static URL (the open data bucket's) is used as it is; S3 refusing it is an error at once, with no wait for another
+        f.static = true; empty!(MAST_PINNED)
+        @test mast_url(p) == "http://127.0.0.1:$port/s3/$(split(p, ':')[2])"
+        @test mast_identity(p).size == filesize(local_path)
+        push!(f.refused, "static"); empty!(MAST_PINNED)
+        t = @elapsed @test_throws "doesn't expire" mast_identity(p)
+        @test t < 5
+        f.static = false; delete!(f.refused, "static"); empty!(MAST_PINNED)
 
         # without the archive's MD5: the ETag stands for it, and the bytes' MD5 is computed
         put!(read(local_path); md5 = false); empty!(MAST_PINNED)
