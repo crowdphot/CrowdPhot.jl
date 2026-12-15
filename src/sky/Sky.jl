@@ -21,7 +21,6 @@ include("regions.jl")
 include("footprints.jl")
 include("tap.jl")
 include("gaia.jl")
-include("gaia_dr4.jl")
 include("propagation.jl")
 
 @static if VERSION >= v"1.11.0-DEV.469"
