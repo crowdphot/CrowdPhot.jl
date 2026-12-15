@@ -12,22 +12,28 @@ const LOADERS = ("roman", "wfc3ir", "generic_fits")
 """
     images_settings(cfg) -> NamedTuple
 
-The `[images]` table: `list` (the list file, required), `data_dir` (`""` without one) and `loader` (`"auto"`, the
-default: each file's loader by its content; or a loader's name for every file).  Each loader's own table
-(`[images.roman]`, `[images.wfc3ir]`, `[images.generic_fits]`) is that loader's to read.
+The `[images]` table: `list` (the list file, required), `source` (`"files"`, the default: the list's lines are paths;
+or `"mast"`: they are the file names of Roman WFI products, streamed from MAST's archive), `data_dir` (`""` without
+one; files only) and `loader` (`"auto"`, the default: each file's loader by its content; or a loader's name for every
+file; MAST's files are Roman's).  Each loader's own table (`[images.roman]`, `[images.wfc3ir]`,
+`[images.generic_fits]`) is that loader's to read.
 """
 function images_settings(cfg::Config)
     t = subtable(cfg, "images")
     t === nothing && cli_error("[images] is required: the run's images")
-    check_keys(t, "images", ("list", "data_dir", "loader", LOADERS...))
+    check_keys(t, "images", ("list", "source", "data_dir", "loader", LOADERS...))
     list = resolve_path(cfg, setting(t, "images", "list", String; required = true))
+    source = setting(t, "images", "source", String; default = "files")
+    source in ("files", "mast") || cli_error("[images].source must be \"files\" (the list's lines are paths) or \"mast\" (they are the names of Roman WFI files on MAST), not $(repr(source))")
     dd = setting(t, "images", "data_dir", String; default = "")
+    source == "mast" && !isempty(dd) && cli_error("[images].data_dir is for local files; with source = \"mast\" the list's lines are file names on MAST")
     loader = setting(t, "images", "loader", String; default = "auto")
     loader in ("auto", LOADERS...) || cli_error("[images].loader must be one of $(join(repr.(("auto", LOADERS...)), ", ")), not $(repr(loader))")
+    source == "mast" && !(loader in ("auto", "roman")) && cli_error("[images].loader = $(repr(loader)) can't read MAST's files, which are Roman's: \"auto\" or \"roman\"")
     for k in LOADERS
         haskey(t, k) && !(t[k] isa AbstractDict) && cli_error("[images.$k] must be a table")
     end
-    return (; list, data_dir = isempty(dd) ? "" : resolve_path(cfg, dd), loader)
+    return (; list, source, data_dir = isempty(dd) ? "" : resolve_path(cfg, dd), loader)
 end
 
 
@@ -36,7 +42,8 @@ end
 
 The run's images from `[images].list`, one path per line (blank lines and lines starting with `#` skipped).  With
 `[images].data_dir` every path is relative to it (a leading `/` included); without, a relative path is relative to
-the configuration's folder.  Names must be unique, not only digits (which `--image` reads as an index), and not in the
+the configuration's folder.  With `[images].source = "mast"` each line is a file's name on MAST, and its path is
+`mast:<name>` (CrowdPhot.Roman's streaming, roman/mast.jl).  Names must be unique, not only digits (which `--image` reads as an index), and not in the
 forms of the run's bookkeeping beside each output (`reserved_name`).
 """
 function read_images(cfg::Config)
@@ -46,7 +53,8 @@ function read_images(cfg::Config)
     for line in eachline(s.list)
         p = strip(line)
         (isempty(p) || startswith(p, '#')) && continue
-        path = isempty(s.data_dir) ? resolve_path(cfg, p) : normpath(joinpath(s.data_dir, lstrip(p, ['/', '\\'])))
+        path = s.source == "mast" ? mast_path(p, s.list) :
+               isempty(s.data_dir) ? resolve_path(cfg, p) : normpath(joinpath(s.data_dir, lstrip(p, ['/', '\\'])))
         push!(images, ImageEntry(CrowdPhot.image_name(path), path))
     end
     isempty(images) && cli_error("[images].list $(repr(s.list)) lists no images")
@@ -64,6 +72,19 @@ function read_images(cfg::Config)
                                    "the names of the run's bookkeeping beside each output: $(join(repr.(reserved), ", "))")
     return images
 end
+
+# The path of a line of a MAST image list: `mast:` and the file's name, which is one name, without folders.
+function mast_path(line::AbstractString, list::AbstractString)
+    occursin(r"[/\\?&#\s]", line) && cli_error("[images].list $(repr(list)): $(repr(line)) is not a file's name; with source = \"mast\" each line is a Roman WFI file's name on MAST, such as r0105501001001001001_0001_wfi02_f213_cal.asdf")
+    return CrowdPhot.Roman.MAST_PREFIX * line
+end
+
+"""
+    image_available(im) -> Bool
+
+Whether the image `im` can be read: its file exists, or it is streamed from MAST (whose files are found when read).
+"""
+image_available(im::ImageEntry) = CrowdPhot.Roman.is_mast(im.path) || isfile(im.path)
 
 """
     find_image(images, s) -> Int

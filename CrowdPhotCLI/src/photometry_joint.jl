@@ -160,7 +160,7 @@ joint_inputs(ctx, u) = Dict{String, Any}("tiles" => sort(ctx.settings.cache[:whe
 function joint_image(ctx, entry, cal; wings::Bool = false)
     s = ctx.settings; rd = ctx.run_dir
     path = entry.path
-    isfile(path) || cli_error("image $(entry.name): the file $(repr(path)) is not found")
+    image_available(entry) || cli_error("image $(entry.name): the file $(repr(path)) is not found")
     loader = s.loader == "auto" ? string(CrowdPhot.image_loader(path)) : s.loader
     refs = Dict{String, String}()
     ext = nothing

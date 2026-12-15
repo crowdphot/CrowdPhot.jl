@@ -88,6 +88,14 @@ changes while it is hashed is an error naming it, and one that changes later in 
 Deleting `images/`, or one image's file in it, makes the
 next stage hash every file it reads again.
 
+An image streamed from MAST ([Streaming from MAST](@ref cli_images_mast)) is hashed by its identity instead: its name,
+size, the archive's MD5 of its content, and the three values that say how it was made (`sdf_software_version`,
+`calibration_software_version`, `ref_file.crds.context`), read from the file's head at each stage's start, with no
+download of the file. Its `images/<image>.toml` records them, with the hash. Its hash differs from the SHA-256 of
+the same bytes on disk, so moving a run's images between a disk and MAST makes its units stale. A file replaced on MAST
+while a stage runs is an error, not missed: the stage's process checks every read of the file against the identity it
+read first, and the whole file's MD5 against the archive's.
+
 An image is identified by its content, and its path is only where to find it, so an image given by a symbolic link is
 hashed through the link. Two images of the run with the same content are an error naming both, in the stages that
 read every image (`query`, `plan`): one exposure listed twice would count its measurements twice.

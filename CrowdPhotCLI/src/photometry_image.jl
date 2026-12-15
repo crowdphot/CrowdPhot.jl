@@ -333,7 +333,7 @@ function resolve_images!(s)
                  p.band_prior || "epoch" in s.columns || !isempty(p.extended_orientation)
     bands, absent, formats, oriented = Set{String}(), String[], Dict{String, String}(), Set{String}()
     for im in s.images
-        isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
+        image_available(im) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
         loader = s.loader == "auto" ? string(CrowdPhot.image_loader(im.path)) : s.loader
         generic, wfc3 = loader == "generic_fits", loader == "wfc3ir"
         md = if generic
@@ -580,7 +580,7 @@ end
 function image_stage_run(ctx, u, dir)
     s = ctx.settings
     im = s.images[u.index]
-    isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
+    image_available(im) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
     rs = resolve_images!(s)[im.name]
     loader, pf, r, p = rs.loader, rs.psf, s.roman, s.psf
     roman, wfc3 = loader == "roman", loader == "wfc3ir"

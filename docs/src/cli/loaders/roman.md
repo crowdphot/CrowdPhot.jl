@@ -199,6 +199,17 @@ bad = Roman.parse_dq_mask(dq_array; flags = (:DO_NOT_USE, :DEAD, :NON_SCIENCE))
 
 An unrecognized flag name raises an `ArgumentError` and lists the valid names.
 
+## Files streamed from MAST
+
+A path `mast:<file name>` names a Roman WFI file in MAST's archive, read over HTTP into memory rather than from disk
+([Streaming from MAST](@ref cli_images_mast)): [`load_metadata`](@ref) reads the file's head (its ASDF tree),
+[`load_image`](@ref) the whole file, with the same results as from a local copy of it.
+
+```julia
+img = Roman.load_image("mast:r0105501001001001001_0001_wfi02_f213_cal.asdf")
+Roman.mast_identity("mast:r0105501001001001001_0001_wfi02_f213_cal.asdf").calibration_software_version   # "1.2.0"
+```
+
 ## Public API
 
 ```@docs
@@ -207,6 +218,14 @@ uniform_delta
 load_area
 load_metadata
 recognizes
+is_mast
+mast_identity
+mast_fetch
+mast_head
+mast_url
+mast_metadata_tree
+MAST_LOCATOR
+MAST_PARTS
 jansky_per_flux_unit
 abvega_offset
 encircled_energy

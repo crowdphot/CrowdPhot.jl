@@ -1,6 +1,7 @@
 # The run's image index (docs/src/cli/index.md, "Images as inputs"): each image file's content hash, kept in
 # `<run_dir>/images/<image>.toml` with the size and modification time it had when hashed, so that a stage reads a file
-# whole only when it is new or its size or time changed.
+# whole only when it is new or its size or time changed.  An image streamed from MAST is hashed by its identity
+# instead (`mast_image_hash`), which is read from the file's head at each stage's start.
 
 "The index file of image `name` in the run `run_dir`."
 image_index_file(run_dir::AbstractString, name::AbstractString) = joinpath(run_dir, "images", name * ".toml")
@@ -21,6 +22,7 @@ paths, resolved against the configuration's folder).  A missing file, or one who
 while it was read, is an error naming the image.
 """
 function image_hash(run_dir::AbstractString, im::ImageEntry)
+    CrowdPhot.Roman.is_mast(im.path) && return mast_image_hash(run_dir, im)
     isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
     path = realpath(im.path)
     st = stat(path)
@@ -33,6 +35,51 @@ function image_hash(run_dir::AbstractString, im::ImageEntry)
     (st2.size, st2.mtime) == (st.size, st.mtime) ||
         cli_error("image $(im.name): the file $(repr(path)) changed while it was read; an image must not change while a stage runs")
     entry = Dict{String, Any}("path" => path, "size" => st.size, "mtime" => st.mtime, "sha256" => h)
+    mkpath(dirname(file))
+    tmp = file * ".tmp-" * randstring(8)
+    open(io -> TOML.print(io, entry; sorted = true), tmp, "w")
+    Base.Filesystem.rename(tmp, file)
+    return h
+end
+
+# The identity's values a MAST image's hash is made of, in order: the file's name and size, its content (the archive's
+# MD5, or its ETag when the archive holds none), and the three values that say how the file was made.
+const MAST_HASHED = (:name, :size, :content, :sdf_software_version, :calibration_software_version, :crds_context)
+
+"""
+    mast_image_hash(run_dir, im::ImageEntry) -> String
+
+The hash of image `im`, streamed from MAST (`mast:<name>`): the SHA-256, in hex, of its identity
+(`CrowdPhot.Roman.mast_identity`): its name, size, content (the archive's MD5 of the file, or its ETag when the archive
+holds none), and the three values that say how it was made, `sdf_software_version`, `calibration_software_version` and
+`crds_context` (`meta.ref_file.crds.context`).  As a local image's hash, it is every unit's input for the image, so
+that what was made from one version of the file is never used with another.
+
+The identity is read from the file's head, once per process (the process keeps it, and checks every later read of the
+file against it), and written to the image's index file (`<run_dir>/images/<name>.toml`), with the hash.  A file whose
+identity differs from the one the index recorded is a warning naming what changed (a new calibration, say): the units
+made from the old file are stale.
+"""
+function mast_image_hash(run_dir::AbstractString, im::ImageEntry)
+    id = try
+        CrowdPhot.Roman.mast_identity(im.path)
+    catch err
+        err isa InterruptException && rethrow()
+        cli_error("image $(im.name): $(im.path) can't be read from MAST: $(sprint(showerror, err))")
+    end
+    content = isempty(id.md5) ? "etag:" * id.etag : "md5:" * id.md5
+    vals = merge(id, (; content))
+    h = bytes2hex(sha256(join((string(getfield(vals, k)) for k in MAST_HASHED), '\n')))
+    file = image_index_file(run_dir, im.name)
+    rec = read_toml(file)
+    rec !== nothing && get(rec, "sha256", nothing) == h && return h
+    if rec !== nothing && get(rec, "source", nothing) == "mast"
+        changed = ["$k $(repr(get(rec, string(k), "(none)"))) → $(repr(string(getfield(vals, k))))" for k in MAST_HASHED[2:end]
+                   if string(get(rec, string(k), "")) != string(getfield(vals, k))]
+        @warn "image $(im.name): the file on MAST is not the one this run read before ($(join(changed, ", "))); what was made from the old file is stale"
+    end
+    entry = Dict{String, Any}("source" => "mast", "path" => im.path, "sha256" => h, "etag" => id.etag,
+                              (string(k) => getfield(vals, k) for k in MAST_HASHED)...)
     mkpath(dirname(file))
     tmp = file * ".tmp-" * randstring(8)
     open(io -> TOML.print(io, entry; sorted = true), tmp, "w")

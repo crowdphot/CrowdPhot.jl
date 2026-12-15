@@ -214,6 +214,23 @@ end
     @test images_settings(load_config(f)).loader == "auto"
     _, f = scratch_run(replace(BASE, "list = \"images.txt\"\n" => ""))
     @test_throws "[images].list is required" images_settings(load_config(f))
+    # streamed from MAST: the lines are file names, the paths mast:<name>, the names as a local file's
+    MBASE = replace(BASE, "data_dir = \"data\"\n" => "source = \"mast\"\n")
+    dir, f = scratch_run(MBASE)
+    write(joinpath(dir, "images.txt"), "r0105501001001001001_0001_wfi02_f213_cal.asdf\n# skipped\nr0105501001001001001_0002_wfi02_f213_cal.asdf\n")
+    ims = read_images(load_config(f))
+    @test [im.path for im in ims] == ["mast:r0105501001001001001_0001_wfi02_f213_cal.asdf", "mast:r0105501001001001001_0002_wfi02_f213_cal.asdf"]
+    @test [im.name for im in ims] == ["r0105501001001001001_0001_wfi02_f213_cal", "r0105501001001001001_0002_wfi02_f213_cal"]
+    @test all(CrowdPhotCLI.image_available, ims)
+    write(joinpath(dir, "images.txt"), "data/r01_cal.asdf\n")
+    @test_throws "is not a file's name" read_images(load_config(f))
+    _, f = scratch_run(MBASE * "data_dir = \"data\"\n")
+    @test_throws "[images].data_dir is for local files" images_settings(load_config(f))
+    _, f = scratch_run(MBASE * "loader = \"generic_fits\"\n")
+    @test_throws "can't read MAST's files" images_settings(load_config(f))
+    _, f = scratch_run(replace(BASE, "data_dir = \"data\"\n" => "source = \"s3\"\n"))
+    @test_throws "[images].source must be" images_settings(load_config(f))
+    @test images_settings(load_config(scratch_run(BASE)[2])).source == "files"
 end
 
 @testset "backends" begin
@@ -358,6 +375,50 @@ end
         @eval CrowdPhotCLI file_hash(path::AbstractString) = open(io -> bytes2hex(sha256(io)), path)
     end
     @test !any(f -> occursin(".tmp-", f), readdir(joinpath(run_dir, "images")))
+end
+@testset "image index: streamed from MAST" begin
+    using CrowdPhotCLI: image_hash, image_hashes, image_index_file
+    run_dir = joinpath(mktempdir(), "run")
+    p = "mast:r0105501001001001001_0001_wfi02_f213_cal.asdf"
+    im = ImageEntry("r0105501001001001001_0001_wfi02_f213_cal", p)
+    id = (; name = "r0105501001001001001_0001_wfi02_f213_cal.asdf", size = 208524877, md5 = "0d0f72acbfc09e82524bbe35f27c50db",
+          etag = "aad3c531fe2f84b7b6680028649c9b2e-25", sdf_software_version = "2026.4.2", calibration_software_version = "1.2.0",
+          crds_context = "roman_0104.pmap")
+    pinned = CrowdPhot.Roman.MAST_PINNED
+    try
+        pinned[p] = id                                    # as the process read it from the file's head: no network here
+        h = image_hash(run_dir, im)
+        rec = TOML.parsefile(image_index_file(run_dir, im.name))
+        @test rec["source"] == "mast" && rec["sha256"] == h && rec["content"] == "md5:" * id.md5 && rec["size"] == id.size
+        @test (rec["sdf_software_version"], rec["calibration_software_version"], rec["crds_context"]) == ("2026.4.2", "1.2.0", "roman_0104.pmap")
+        @test image_hash(run_dir, im) == h
+        # the same bytes uploaded again (a new ETag, the archive's MD5 the same): the same file
+        pinned[p] = merge(id, (; etag = "ffff-1"))
+        @test image_hash(run_dir, im) == h
+        # each of the three values, and the content, makes another file: a new hash, and a warning naming what changed
+        for (k, v) in ((:calibration_software_version, "1.3.0"), (:sdf_software_version, "2027.1.0"), (:crds_context, "roman_0110.pmap"),
+                       (:md5, "1"^32))
+            pinned[p] = merge(id, NamedTuple{(k,)}((v,)))
+            h2 = @test_logs (:warn, Regex("is not the one this run read before.*$(k === :md5 ? "content" : k).*$v")) image_hash(run_dir, im)
+            @test h2 != h
+            pinned[p] = id
+            @test (@test_logs (:warn,) image_hash(run_dir, im)) == h
+        end
+        # without the archive's MD5, the ETag stands for the content
+        pinned[p] = merge(id, (; md5 = ""))
+        @test (@test_logs (:warn,) image_hash(run_dir, im)) != h && TOML.parsefile(image_index_file(run_dir, im.name))["content"] == "etag:" * id.etag
+        # one file listed twice under two names is caught, as for local files
+        pinned[p] = id
+        q = "mast:r0105501001001001001_0001_wfi02_f213_cal.ASDF"
+        pinned[q] = id
+        @test_throws "images with the same content" image_hashes(run_dir, [im, ImageEntry("other", q)])
+        # a file MAST can't give: an error naming the image
+        withenv("CROWDPHOT_OFFLINE" => "1") do
+            @test_throws "image x: mast:x.asdf can't be read from MAST" image_hash(run_dir, ImageEntry("x", "mast:x.asdf"))
+        end
+    finally
+        delete!(pinned, p); delete!(pinned, "mast:r0105501001001001001_0001_wfi02_f213_cal.ASDF")
+    end
 end
 
 @testset "stale" begin
