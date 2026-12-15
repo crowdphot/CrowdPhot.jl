@@ -162,6 +162,8 @@ end
         push!(f.refused, "s$(f.n + 1)"); empty!(MAST_PINNED)       # the next URL: S3 refuses it, and a new one is asked for
         n = f.locates
         @test mast_identity(p).size == filesize(local_path) && f.locates == n + 2
+        f.life = 12                                              # S3 checks a URL when a request starts: seconds are enough
+        @test (@elapsed mast_url(p)) < 3
         f.life = 2                                               # under 30 s to live, every time: none comes within the wait
         @test_throws ArgumentError mast_url(p; min_life = 30, wait = 3)
         f.life = 300
