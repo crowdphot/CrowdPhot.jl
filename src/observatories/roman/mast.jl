@@ -4,9 +4,10 @@
 # metadata from the file's head alone (the ASDF tree, about 70 kB of a 200 MB file), its pixels by fetching the whole
 # file in parallel ranged requests.  Nothing is written to disk.
 #
-# The locator's URLs live 5 minutes, and it hands out the same one, cached, until (and for some seconds past) its
-# expiry, so that a URL it gives may have seconds left.  A URL is never kept beyond one read: each read asks the
-# locator, waits for a new URL when the one given has under 5 s left, and replaces one S3 refuses (403).
+# The locator's URLs live 5 minutes, now and then less (51 s and 140 s were seen), and it hands out the same one,
+# cached, for 5 minutes either way, so that a URL it gives may have seconds left, or have expired minutes ago.  A URL is
+# never kept beyond one read: each read asks the locator, waits for a new URL when the one given has under 5 s left,
+# and replaces one S3 refuses (403).
 #
 # A file's identity (`mast_identity`): its size, its MD5 (S3's `x-amz-meta-content-md5`, the archive's own; else its
 # ETag), and the three values in its metadata that say how it was made: `meta.sdf_software_version`,
@@ -48,17 +49,19 @@ function _check_online(path)
 end
 
 """
-    mast_url(path; min_life = 5, refused = nothing, wait = 120) -> String
+    mast_url(path; min_life = 5, refused = nothing, wait = 330) -> String
 
 A presigned URL of the file `path` (`mast:<product name>`) from MAST's locator, with at least `min_life` seconds left
 before it expires (by its signature), and not `refused` (one S3 just refused).  The locator keeps answering with the
-same URL until it expires, and for some seconds after, so a URL too close to its end, or the one refused, is asked for
-again after the time it has left (1 to 15 s), until the locator gives a new one or `wait` seconds have passed.
+same URL for 5 minutes from its signing, also when the URL lives less, so a URL too close to its end, or the one
+refused, is asked for again after the time it has left (1 to 15 s), until the locator gives a new one or `wait` seconds
+have passed (by default, more than those 5 minutes).
 """
-function mast_url(path::AbstractString; min_life::Real = 5, refused::Union{Nothing, AbstractString} = nothing, wait::Real = 120)
+function mast_url(path::AbstractString; min_life::Real = 5, refused::Union{Nothing, AbstractString} = nothing, wait::Real = 330)
     _check_online(path)
     name = _mast_product(path)
     deadline = time() + wait
+    told = false
     while true
         url, expires = _locate(name)
         left = expires === nothing ? Inf : Dates.value(expires - Dates.now(Dates.UTC)) / 1000
@@ -66,6 +69,8 @@ function mast_url(path::AbstractString; min_life::Real = 5, refused::Union{Nothi
         pause = clamp(left + 2, 1, 15)
         time() + pause > deadline &&
             throw(ArgumentError("MAST's locator gave no new URL with $(min_life) s to live for $name in $(round(Int, wait)) s"))
+        told || @info "MAST's locator gave a URL for $name that has $(url == refused ? "been refused" : "$(round(Int, left)) s left"); waiting for a new one, up to $(round(Int, wait)) s"
+        told = true
         sleep(pause)
     end
 end
@@ -86,7 +91,7 @@ function _locate(name)
 end
 
 # When a presigned URL's signature expires: its X-Amz-Date (UTC) plus X-Amz-Expires seconds; nothing without them.  The
-# signature is what S3 checks; the locator's `expires_at` has been seen a minute earlier than it, and is the fallback.
+# signature is what S3 checks; the locator's `expires_at`, which has agreed with it to a second, is the fallback.
 function _signed_expiry(url)
     d, e = match(r"[?&]X-Amz-Date=(\d{8}T\d{6})Z", url), match(r"[?&]X-Amz-Expires=(\d+)", url)
     (d === nothing || e === nothing) && return nothing

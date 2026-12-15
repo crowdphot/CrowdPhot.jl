@@ -158,7 +158,7 @@ end
 
         # a URL S3 refuses (expired) is replaced; a URL the locator gives already expired is waited out
         f.stale = 1
-        @test mast_identity(p).size == filesize(local_path)
+        @test (@test_logs (:info, r"has -6\d s left; waiting for a new one") match_mode = :any mast_identity(p)).size == filesize(local_path)
         push!(f.refused, "s$(f.n + 1)"); empty!(MAST_PINNED)       # the next URL: S3 refuses it, and a new one is asked for
         n = f.locates
         @test mast_identity(p).size == filesize(local_path) && f.locates == n + 2
