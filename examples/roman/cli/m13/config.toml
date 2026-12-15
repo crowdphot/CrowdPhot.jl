@@ -1,8 +1,8 @@
 # The example's run (README.md). Every relative path here is relative to this file's folder.
 #   crowdphot check config.toml               # read the whole configuration, report every problem
-#   crowdphot query config.toml               # query Gaia DR3 over the images' footprints
+#   crowdphot query config.toml               # fetch Gaia DR4 over the images' footprints
 #   crowdphot photometry image config.toml    # run each image individually
-#   crowdphot register config.toml            # align all the images on each other and on Gaia DR3
+#   crowdphot register config.toml            # align all the images on each other and on Gaia DR4
 #   crowdphot plan config.toml                # divide the skycells the images reach into tiles for the joint fit
 #   crowdphot photometry joint config.toml    # fit all the images together, cell by cell
 
@@ -25,7 +25,7 @@ ramp_weights = "uniform"
 # The brightest magnitude used in the astrometric fits, by band. Brighter stars are partly saturated in these exposures
 mag_min = { F087 = 16.7, F146 = 15.7, F158 = 16.4, F213 = 15.6 }
 
-[astrometry.reference.gaia_dr3]  # Gaia DR3 is the astrometric reference (no options in section = all defaults). `crowdphot query` fetches catalog
+[astrometry.reference.gaia_dr4]  # Gaia DR4 is the astrometric reference (no options in section = all defaults). `crowdphot query` fetches catalog
 
 # The fitting options every fitting stage starts from. The values below are CrowdPhot's defaults, written out for the
 # ones most worth tuning; a stage overrides any of them in its own tables ([photometry.image.loop], ...).

@@ -30,7 +30,7 @@ using CairoMakie
 c_built, c_opt, c_plan, ink = "#0072B2", "#D55E00", "#888888", "#222222"
 stages = [
     (name = "query", mode = "once for the run", kind = :optional, note = ("optional: runs only to fetch", "Gaia as the reference"),
-     out = ("query/gaia_dr3/", "catalog.parquet: the Gaia catalog")),
+     out = ("query/gaia_dr4/", "catalog.parquet: the Gaia catalog")),
     (name = "photometry image", mode = "per image: --image k or --task i/n", kind = :built,
      out = ("photometry/image/<image>/", "catalog.parquet, psf.fits, and astrometry.toml (with a reference)")),
     (name = "register", mode = "once for the run", kind = :optional, note = ("optional: runs only with an", "astrometric reference"),
@@ -181,7 +181,7 @@ loader = "auto"
 [images.roman]                # the loader's options
 dq_flags = ["DO_NOT_USE", "SATURATED"]
 
-[astrometry.reference.gaia_dr3]   # the astrometric reference
+[astrometry.reference.gaia_dr4]   # the astrometric reference
 g_max = 20.5
 
 [loop]                        # fitting options every stage starts from
@@ -229,7 +229,7 @@ name (`list`), a key of the table that section describes.
 | `precision` | required: `"float32"` or `"float64"`, the floating-point type of the fits ([below](@ref cli_backend)). A stage may set its own |
 | `[images]` | `list`, a text file of image paths, one per line (required); `data_dir`, the folder paths are relative to (default `""`); `loader`, how each image's loader is chosen (`"auto"`, the default: by the file's content; or a loader's name for every image) ([Images](@ref cli_images)) |
 | `[images.<loader>]` | each loader's options, for the images it reads ([Loaders](@ref cli_loaders)) |
-| `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr3]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
+| `[astrometry]` | how the images are tied to an astrometric reference: the reference (`[astrometry.reference.gaia_dr4]`, for example) and the options of the fits ([Astrometry](@ref cli_astrometry)). Without a reference, no stage fits astrometry, and every image's file WCS is used as it is ([using the files' WCSs](@ref cli_astrometry_none)) |
 | `fit_proper_motions` | `true` (the default) or `false`: where the images span two or more epochs, fit each star's motion, in `register` ([Stars' motions](@ref cli_register_motions)); `photometry joint` fits one position per star; `false` keeps every star fixed |
 | `[loop]`, `[fit]`, `[detection]` | the fitting options every fitting stage starts from |
 

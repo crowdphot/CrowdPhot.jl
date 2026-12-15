@@ -1815,12 +1815,12 @@ end
 """
     register_images(catalogs, images, gaia; maps = fill(nothing, length(images)),
                     options = AstrometryOptions(max_order = 5), register = RegisterOptions(),
-                    reference = GaiaDR3Reference(), observer_fallback = :earth, preselected = false) -> (; maps, report)
+                    reference = GaiaDR4Reference(), observer_fallback = :earth, preselected = false) -> (; maps, report)
 
 The registration of many images' catalogs in one solve (docs/src/cli/register.md): each image's final astrometric map,
 its map from the single-image fit (`maps[e]`, an [`AstrometricMap`](@ref) or `nothing`) plus an increment fitted here
-with every star the images share and the reference `gaia` (Gaia DR3's columns, as [`fit_image_astrometry`](@ref) takes
-them).  `images[e]` is a loader's metadata (`name`, `band`, `ny`, `nx`, `pixel_origin`, `to_sky`, `epoch`, `observer`,
+with every star the images share and the reference `gaia` (Gaia DR3's or DR4's columns, as [`fit_image_astrometry`](@ref) takes
+them, and `reference` its options).  `images[e]` is a loader's metadata (`name`, `band`, `ny`, `nx`, `pixel_origin`, `to_sky`, `epoch`, `observer`,
 and optionally `instrument` and `detector`, which give each detector its own common part: [`detector_key`](@ref
 CrowdPhot.Astrometry.detector_key)) and `catalogs[e]` its catalog (the columns `fit_image_astrometry` takes, and `mag_<band>`), in `pixel_origin`.
 
@@ -1848,7 +1848,7 @@ covariance), and the `report`: the per-image table (`images`), the per-detection
 (`memberships`, `nothing` without motions), and what the record holds.
 """
 function register_images(catalogs, images, gaia; maps = fill(nothing, length(images)), options::AstrometryOptions = AstrometryOptions(max_order = 5),
-                         register::RegisterOptions = RegisterOptions(), reference::GaiaDR3Reference = GaiaDR3Reference(),
+                         register::RegisterOptions = RegisterOptions(), reference::GaiaReference = GaiaDR4Reference(),
                          observer_fallback::Symbol = :earth, preselected::Bool = false)
     o = options; ro = register
     Joint.check_options(o); Joint.check_options(ro)
@@ -1916,6 +1916,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     _linearize!(R, Θ0)
 
     # 2. the reference at the middle of the epochs, seen from the barycenter, on the frame
+    check_reference_columns(reference, gaia)
     gm = Sky.gaia_at_epoch(gaia, gaia_years(t_mid, reference.epoch), zeros(3))
     ra0 = Float64.(gaia.ra); dec0 = Float64.(gaia.dec)
     near = [isfinite(ra0[i]) && isfinite(dec0[i]) && dot(Sky.sky_vector(ra0[i], dec0[i]), Sky.sky_vector(frame.ra0, frame.dec0)) > cosd(10) for i in eachindex(ra0)]
@@ -1925,7 +1926,7 @@ function _register_images(::Val{D}, catalogs, images, gaia, maps, o, ro, referen
     gi = Int[]; G = V2[]; gD = SVector{D, Float64}[]; CgD = SMatrix{D, D, Float64, D * D}[]
     dt0 = gaia_years(t_mid, reference.epoch)
     for i in eachindex(ra0)
-        (near[i] && lonely[i] && isfinite(gm.ra[i]) && all(isfinite, gm.cov[i]) && gaia.phot_g_mean_mag[i] <= reference.g_max && gaia.ruwe[i] <= reference.ruwe_max) || continue
+        (near[i] && lonely[i] && isfinite(gm.ra[i]) && all(isfinite, gm.cov[i]) && reference_cut(reference, gaia, i)) || continue
         u, v = world_to_grid(frame, gm.ra[i], gm.dec[i])
         Js = inv(3.6e6 * Joint._sky_jacobian(frame, u, v))            # frame px per mas
         push!(gi, i); push!(G, V2(u, v))

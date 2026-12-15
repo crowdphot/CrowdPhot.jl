@@ -11,7 +11,7 @@ joint`.
 | `install.sh` | installs everything the example needs and downloads the images |
 | `download.py` | downloads them from MAST into `data/` |
 | `config.toml` | the run's configuration: every stage reads it |
-| `00_gaia_regions.py` | a DS9 region file of the Gaia DR3 stars, moved to the images' epoch, to overplot on the images and coadds |
+| `00_gaia_regions.py` | a DS9 region file of the Gaia DR4 stars, moved to the images' epoch, to overplot on the images and coadds |
 | `01_photometry_image_residuals.py` | figures of each image's fit: the image, the model, and the residual |
 | `02_register.py` | figures of the registration: per-image statistics, relative astrometry, and the fit against Gaia |
 | `03_joint_catalog.py` | figures of the joint catalog: color-magnitude (Hess) diagrams and the shape statistics |
@@ -48,15 +48,16 @@ From this folder (`examples/roman/cli/m13` in the clone):
 
 ```
 crowdphot check config.toml                 # reads the whole configuration and reports every problem
-crowdphot query config.toml                 # Gaia DR3 over the images' footprints, for the astrometry
+crowdphot query config.toml                 # Gaia DR4 over the images' footprints, for the astrometry
 crowdphot photometry image config.toml      # photometry and astrometry of each image alone
-crowdphot register config.toml              # one astrometric solution for all the images, tied to Gaia DR3
+crowdphot register config.toml              # one astrometric solution for all the images, tied to Gaia DR4
 crowdphot plan config.toml                  # the skycells the images reach, and their tiles for the joint fit
 crowdphot photometry joint config.toml      # all 18 images fitted together, cell by cell
 ```
 
 Every output goes under `run/`, one folder per stage (`run/query/`, `run/photometry/image/<image>/`, `run/register/`,
-`run/plan/`, and `run/photometry/joint/cells/<cell>/`). A command skips what it has already finished, so it can be run
+`run/plan/`, and `run/photometry/joint/cells/<cell>/`). `query` downloads the one file of Gaia DR4's bulk download that
+holds M13 (135 MB, from the Flatiron Institute's mirror) into `run/query/cache/` and keeps it there. A command skips what it has already finished, so it can be run
 again after an interruption, and it stops with an error naming anything a change to `config.toml` has made out of
 date.
 
@@ -84,7 +85,7 @@ The numbered Python scripts make figures from a stage's outputs, into `figures/`
 run each, in a terminal where the Python environment is active ([Installing](#installing)).
 
 ```
-python 00_gaia_regions.py                            # after query: figures/gaia_dr3.reg
+python 00_gaia_regions.py                            # after query: figures/gaia_dr4.reg
 python 01_photometry_image_residuals.py              # after photometry image: the first image's fit
 python 01_photometry_image_residuals.py --image 5    # the fifth image of images.txt (or an image by its name)
 python 01_photometry_image_residuals.py --all        # every image fitted so far
@@ -102,7 +103,7 @@ against the same stars in the other images with the fitted error floor, the band
 against all of them together), and the image's photometric offset from the others in its band. The second shows the
 relative astrometry against S/N, and the third the same residuals in detail: their distributions in three S/N ranges,
 how each image's offset changes with brightness, and how the offset depends on where a star falls within a pixel. The
-fourth shows the residuals across the detector, where any pattern left is distortion the maps don't model. The last compares each image's scatter against Gaia DR3 through `photometry image`'s
+fourth shows the residuals across the detector, where any pattern left is distortion the maps don't model. The last compares each image's scatter against Gaia DR4 through `photometry image`'s
 maps, each fitted to Gaia alone, with its scatter through `register`'s maps.
 
 `03_joint_catalog.py` reads the cells' catalogs as one table and makes four pages. The first three are color-magnitude
@@ -133,7 +134,7 @@ ds9 -multiframe run/photometry/joint/cells/249p38x37y29/coadd_F146.fits \
 
 The data and the model share one stretch, the range of the data's central 97%, so the two compare directly; the
 residual, centered on 0, has its own linear scale. Pixels no image covers are magenta. Adding
-`-regions load all figures/gaia_dr3.reg` (from `00_gaia_regions.py`) circles the Gaia DR3 stars in every frame, moved
+`-regions load all figures/gaia_dr4.reg` (from `00_gaia_regions.py`) circles the Gaia DR4 stars in every frame, moved
 by their proper motions to the images' epoch: green where Gaia's astrometric fit is good (RUWE < 1.4), red where it is
 not. They should sit on stars in both the data and the model; the script also reports their offsets from the joint
 catalog's sources (a fraction of a mas in the median here).
@@ -170,7 +171,7 @@ the same scale.
   that CrowdPhot achieves. The uniform fit keeps the whole ramp, and on these images it lowers
   `register`'s scatter at every S/N.
 - `[astrometry]`: the per-band magnitude above which stars are partly saturated in these exposures, so the
-  astrometric fits leave them out; `[astrometry.reference.gaia_dr3]` makes Gaia DR3 the reference.
+  astrometric fits leave them out; `[astrometry.reference.gaia_dr4]` makes Gaia DR4 the reference.
 - `[loop]`, `[loop.background]`, `[fit]`, and `[detection]`: the fitting options every stage starts from. The values
   written are CrowdPhot's defaults, the ones most worth tuning: the detection threshold, how close a new source may
   be to a known one, the background mesh, and the fit stamp's size. A stage overrides any of them in its own tables
@@ -183,7 +184,7 @@ the same scale.
   and F213 and leaves F087's unchanged, and refining at all matters much more: without it the floors are 1.8 to 3.5
   times higher.
 - `register` runs with its defaults, so the file has no `[register]` table. It aligns the images on each other through
-  the stars they share, and on Gaia DR3, refining each image's astrometric map from `photometry image`; it also measures
+  the stars they share, and on Gaia DR4, refining each image's astrometric map from `photometry image`; it also measures
   each image's photometric offset from the others in its band.
 - `plan` runs with its defaults, so the file has no `[plan]` table: every skycell the images reach, each image's
   refined ePSF from `photometry image`, `register`'s maps and flux scales, and the joint fit's source density from the
