@@ -64,7 +64,7 @@ Pages: [Background Estimation](background.md), [Detection](detection.md), and
 
 [`register_images`](@ref CrowdPhot.Astrometry.register_images) fits a map from each image's pixels to the sky for a set
 of overlapping images at once, tied to a reference catalog such as Gaia, and, across epochs, the stars' proper motions.
-The sky tools describe areas and image footprints on the sky and query Gaia DR3.
+The sky tools describe areas and image footprints on the sky and query Gaia DR3 and DR4.
 
 Pages: [Astrometric Correction](@ref astrometry) and [Sky Areas and Gaia](@ref sky).
 

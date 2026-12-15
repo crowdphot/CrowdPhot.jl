@@ -4,25 +4,29 @@
 crowdphot query <config.toml>
 ```
 
-Fetches the reference catalog for the run's area from a TAP service and writes it as a Parquet file (CrowdPhot's
-standard catalog format). The catalog queried is determined by the name of the configuration's reference table,
-`[astrometry.reference.<reference_name>]`, with [`[astrometry.reference.gaia_dr3]`](@ref cli_reference_gaia) the
-only supported external catalog at present, indicating the query will search MAST's copy of Gaia DR3.
+Fetches the reference catalog for the run's area and writes it as a Parquet file (CrowdPhot's standard catalog
+format). The catalog fetched is determined by the name of the configuration's reference table,
+`[astrometry.reference.<reference_name>]`:
+
+- [`[astrometry.reference.gaia_dr4]`](@ref cli_reference_gaia_dr4): Gaia DR4, read from a mirror of the release's
+  bulk download, the Flatiron Institute's by default ([Gaia DR4](@ref cli_query_dr4));
+- [`[astrometry.reference.gaia_dr3]`](@ref cli_reference_gaia): Gaia DR3, queried from MAST's TAP service.
+
 `photometry image` and `register` use the catalog saved by the `query` step for their astrometric registrations.
-Using `query` is an error in a run without a [`[astrometry.reference.gaia_dr3]`](@ref cli_reference_gaia) table,
-with another reference (`[astrometry.reference.catalog]`, `[astrometry.reference.mean]` or
-`[astrometry.reference.image]`), or when the table sets `[astrometry.reference.gaia_dr3].file`, since then there is
-nothing to fetch. A Gaia file made another way works as well, as long as it has the same columns
+Using `query` is an error in a run without one of these tables, with another reference
+(`[astrometry.reference.catalog]`, `[astrometry.reference.mean]` or `[astrometry.reference.image]`), or when the
+table sets `file`, since then there is nothing to fetch. A Gaia file made another way works as well, as long as it has the same columns
 ([below](@ref cli_query_columns)).
 
 The query is a single unit (it takes no `--image` or `--cell`), and like every stage it is skipped when
 finished and checked for staleness ([stale units](@ref cli_stale)): it runs again only when its options, the image
 list, or the loader's settings that decide the footprints change ([below](@ref cli_query_stale)). It will *not* run
 again if the images' WCSs change, or other files replace them under the same names; to rerun in this situation,
-delete `query/gaia_dr3/`.
+delete `query/gaia_dr4/` (or `query/gaia_dr3/`).
 
-The work is done by CrowdPhot's [`CrowdPhot.Sky.query_gaia_dr3`](@ref) on a [`SkyArea`](@ref CrowdPhot.Sky.SkyArea),
-so a script can fetch the same catalog without the command line ([Sky areas and Gaia](@ref sky)).
+The work is done by CrowdPhot's [`CrowdPhot.Sky.query_gaia_dr4`](@ref) or [`CrowdPhot.Sky.query_gaia_dr3`](@ref) on a
+[`SkyArea`](@ref CrowdPhot.Sky.SkyArea), so a script can fetch the same catalog without the command line
+([Sky areas and Gaia](@ref sky)). The rest of this page describes DR3's TAP query, then what differs for DR4.
 
 ## Overview
 
@@ -58,17 +62,17 @@ concurrency = 4    # queries run at once
 | `margin` | number, arcmin, 0 or more | `1.0` | the distance around each footprint within which every Gaia source is fetched and kept ([steps 1, 2 and 6](@ref cli_query_steps)); with `area`, it has no effect, and setting it warns |
 | `level` | integer, 0 to 12 | `10` | the HEALPix level of the pixels that cover the area. At level ``N`` the sky is split into ``12 \cdot 4^N`` pixels of equal area, about ``58.6° / 2^N`` across: level 8 pixels are about 14′, level 10 about 3.4′, level 12 about 0.86′ (HEALPix's nested scheme [Gorski2005](@cite); [Sky areas and Gaia](@ref sky)). A finer level fetches less beyond the area, a coarser one makes fewer queries. 12 is the finest, as Gaia's `source_id` encodes level-12 pixels |
 | `where` | string, an ADQL condition | none | added to every count and fetch with `AND`, on the columns of the service's table (`"phot_g_mean_mag < 21"`), for very large or dense areas ([below](@ref cli_query_cuts)) |
-| `concurrency` | integer, 1 or more | `4` | the number of queries run at once |
+| `concurrency` | integer, 1 or more | `4` (DR3), `2` (DR4) | the number of queries (DR4: downloads) run at once |
+| `cache` | string, a folder | `<run_dir>/query/cache/gaia_dr4` | DR4 only: where the mirror's files are kept, relative to the configuration file. A folder shared by several runs downloads each file once |
 
-Of the reference table ([`[astrometry.reference.gaia_dr3]`](@ref cli_reference_gaia), the only one it fetches),
-this stage reads only its name and whether it sets `file`, and checks its keys, so changing the table's cuts leaves a
-finished query as it is. `gaia_dr3` is MAST's Gaia DR3 TAP service
+Of the reference table, this stage reads only its name and whether it sets `file`, and checks its keys, so changing
+the table's cuts leaves a finished query as it is. `gaia_dr3` is MAST's Gaia DR3 TAP service
 (`https://mast.stsci.edu/vo-tap/api/v0.1/gaiadr3`, table `dbo.gaia_source`).
 
 ### [No cuts at query time](@id cli_query_cuts)
 
 The query keeps every source in the area. Which Gaia stars are used (`g_max`, `ruwe_max`, `isolation`) is decided
-where they are used, in `[astrometry.reference.gaia_dr3]`. The isolation test needs every neighbor, faint and
+where they are used, in the reference table. The isolation test needs every neighbor, faint and
 high-RUWE ones included, so a cut at query time would weaken it without saying so. Keeping the full catalog also means
 that changing a cut never needs a new query. `where` (for example `"phot_g_mean_mag < 21"`) can shrink the result in a
 very large or dense area; it applies to the counts and the fetches alike, the record and the file note it, and the
@@ -76,8 +80,8 @@ isolation test then sees only the sources it kept.
 
 ### [When a finished query is stale](@id cli_query_stale)
 
-The options recorded and compared are `level`, `where` (when set), and `margin` or `area`. `concurrency` is not
-among them: it changes how fast the catalog comes, not the catalog. With the images' footprints as the area, the
+The options recorded and compared are `level`, `where` (when set), and `margin` or `area`. `concurrency` and `cache`
+are not among them: they change how fast the catalog comes, not the catalog. With the images' footprints as the area, the
 inputs compared are the images' names (as a set; a name is an image's identity in the run,
 [Images](@ref cli_images)) with `[images].loader` and `[images.generic_fits].science`, the settings that
 decide which footprints are read. The images' contents are not read, since that would read every image's WCS on every
@@ -86,8 +90,7 @@ rewritten in place with another WCS, leave the query finished; to fetch again, d
 
 ## Outputs
 
-`<run_dir>/query/<catalog>/`, where `<catalog>` is the reference table's name (`gaia_dr3`; a later release, its own
-table, writes beside it):
+`<run_dir>/query/<catalog>/`, where `<catalog>` is the reference table's name (`gaia_dr4` or `gaia_dr3`):
 
 | File | Content |
 |:--|:--|
@@ -111,9 +114,13 @@ The record's `[query]` table:
 | `row_groups` | integer | the number of row groups ([below](@ref cli_query_rowgroups)) |
 | `queried` | string | when the query started (ISO 8601, UTC) |
 
-`photometry image` and `register` read this file, unless `[astrometry.reference.gaia_dr3].file` names another.
+`photometry image` and `register` read this file, unless the reference table's `file` names another.
 
-### [`catalog.parquet` for `gaia_dr3`](@id cli_query_columns)
+### [`catalog.parquet` for `gaia_dr3` and `gaia_dr4`](@id cli_query_columns)
+
+DR4's catalog has DR3's columns (DR4's `gaia_source` has them all, under the same names), at DR4's epoch, 2017.5,
+every float as `Float64`, and one more column, `unreliable_astrometry` (`Bool`; null in DR4 is written `false`, as it
+is null exactly where `ruwe` is, below). DR3's:
 
 | Column | Type | Unit | |
 |:--|:--|:--|:--|
@@ -175,8 +182,8 @@ The file's key-value metadata, whose values are all strings, as Parquet's are:
 
 The astropy and pandas keys are written as the photometry catalogs' are.
 
-A Gaia file made another way (a query of ESA's archive, say) can be given as
-`[astrometry.reference.gaia_dr3].file`: a Parquet file with these columns and units. Without a `row_groups` index,
+A Gaia file made another way (a query of ESA's archive, say) can be given as the reference table's `file`: a
+Parquet file with these columns and units (for DR4, `unreliable_astrometry` may also be an integer, 1 for flagged). Without a `row_groups` index,
 every job reads it whole.
 
 ## [How it works](@id cli_query_steps)
@@ -238,9 +245,34 @@ sky is 9 points along each edge of the image's pixels (their outer edges, half a
 centers), joined by great-circle arcs. Reading a Roman file's footprint takes about 0.24 s. On Roman files the
 outline's corners agree with the files' own `s_region` to 0.08″.
 
+## [Gaia DR4](@id cli_query_dr4)
+
+DR4 is not queried from a TAP service: at its release (2026-12), MAST had no DR4 service and ESA's archive was
+overloaded. `query` reads it instead from a mirror of the bulk download, by default the Flatiron Institute's public
+one (`https://users.flatironinstitute.org/~gaia/dr4/GaiaSource`, [`GAIA_DR4_FLATIRON`](@ref CrowdPhot.Sky.GAIA_DR4_FLATIRON)).
+The download splits `gaia_source` into Parquet files by nested HEALPix region (`data/region=<name>/sector_<k>/...`,
+`<name>` the base pixel in hexadecimal and then one base-4 digit per level, regions as deep as level 6), listed with
+their MD5 sums in `_MD5SUM.txt`. DR4's `source_id` encodes the level-12 HEALPix pixel as DR3's does, so the catalog
+is written, and read by later stages, as DR3's is.
+
+1. **The index** (`_MD5SUM.txt`, 0.3 MB) is read from the cache, or downloaded into it.
+2. **The area and its pixels**, as for DR3 (steps 1 and 2 below, the extra 1′ included), at `level` 6 to 12.
+3. **The files** whose regions hold those pixels are downloaded into the cache, `concurrency` at a time, unless
+   already there; they do not change within the release. Each is checked against its MD5 sum in the index: a cached
+   file that fails is downloaded again, and a download that fails is tried again. A file is 100 to 300 MB: M13, with
+   18 images, needs one, of 135 MB, and checking it takes a quarter of a second. A transient failure is tried again,
+   as a TAP query is.
+4. **Read** each file's columns, the floats as `Float64` with nulls as `NaN`.
+5. **Filter** to the area by position, check that every `source_id` is unique, and **write** the catalog, as
+   steps 6 and 7 below.
+
+`where` is refused (there is no ADQL to add it to); the reference's own cuts do the same. The record's `[query]`
+table has `catalog`, `format_version`, `service` (the mirror's URL), `index`, `healpix_level`, `area`, `rows`,
+`queried` and `row_groups` as DR3's, and `files`, an array of tables each holding a file's `path` in the mirror,
+its `md5` (the index's, which the file matched), and its `rows` before the filter. The catalog's metadata has `epoch`, `2017.5`.
+On M13 (18 images, 1′ margin) the query keeps 44,905 sources and takes about a minute once the file is cached.
+
 ## Other catalogs
 
-**Open:** releases beyond `gaia_dr3`. Gaia DR4 will be added as its own table once its schema is known, including
-whether its `source_id` still encodes the HEALPix index (the query above depends on it) and which services host it.
-A catalog whose identifiers do not encode HEALPix would need region queries instead (cones of at most 1° at MAST,
-with duplicates removed by identifier).
+**Open:** catalogs whose identifiers do not encode HEALPix would need region queries instead (cones of at most 1° at
+MAST, with duplicates removed by identifier).

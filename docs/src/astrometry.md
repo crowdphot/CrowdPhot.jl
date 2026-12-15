@@ -17,8 +17,11 @@ Coordinate Conventions](@ref pixel_coords)): `m(y, x)` returns `(dy, dx)`.
 using CrowdPhot
 using CrowdPhot.Astrometry
 
+using Parquet2                               # query_gaia_dr4 reads the mirror's Parquet files
 image = CrowdPhot.Roman.load_metadata("image_cal.asdf")
-gaia = CrowdPhot.Sky.query_gaia_dr3(CrowdPhot.Sky.SkyArea([CrowdPhot.Sky.footprint_polygon(image)]; margin = 1 / 60)).columns
+area = CrowdPhot.Sky.SkyArea([CrowdPhot.Sky.footprint_polygon(image)]; margin = 1 / 60)
+gaia = CrowdPhot.Sky.query_gaia_dr4(area; cache = "gaia_dr4_files").columns
+# or Gaia DR3: query_gaia_dr3(area).columns, with `reference = GaiaDR3Reference()` in the fit below
 # `stars`: the image's catalog in its pixels (1-based) with its fluxes, from a fit of the image alone, `R0`
 c = R0.catalog
 stars = merge(CrowdPhot.Joint.image_positions(c, only(R0.maps)), (; flux_F158 = c.flux_F158, flux_err_F158 = c.flux_err_F158))
@@ -73,6 +76,8 @@ read_astrometry
 ```@docs
 fit_image_astrometry
 AstrometryOptions
+GaiaReference
+GaiaDR4Reference
 GaiaDR3Reference
 observer_position
 gaia_years

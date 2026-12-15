@@ -25,7 +25,7 @@ CrowdPhot measures the brightnesses and positions of stars in crowded fields by 
 - CrowdPhot can refine each image's PSF from its own stars during the fit, or build PSF models
   from scratch when no good PSF exists. It calibrates the PSFs to the observatory's encircled-energy curves, so the fluxes it
   measures are total fluxes, in nanojanskys.
-- CrowdPhot produces calibrated astrometry tied to Gaia. Before the joint fit, a registration step aligns all the overlapping images on Gaia DR3
+- CrowdPhot produces calibrated astrometry tied to Gaia. Before the joint fit, a registration step aligns all the overlapping images on Gaia DR4 (or DR3)
   by fitting a polynomial correction for each image. When the images span several epochs, it also fits the motions of
   the stars it aligns them with, so that stars that moved between epochs don't bend the corrections. The joint fit then
   measures every star through these corrected maps.

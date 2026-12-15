@@ -22,7 +22,7 @@ using StaticArrays: MMatrix, SMatrix, SVector
 using Statistics: mean, median, quantile
 import TOML
 
-export AstrometricMap, AstrometryOptions, PhaseBias, phase_bias, GaiaDR3Reference, RegisterOptions, register_images, fit_image_astrometry, corrected_to_sky, offset_covariance, write_astrometry, read_astrometry
+export AstrometricMap, AstrometryOptions, PhaseBias, phase_bias, GaiaReference, GaiaDR3Reference, GaiaDR4Reference, RegisterOptions, register_images, fit_image_astrometry, corrected_to_sky, offset_covariance, write_astrometry, read_astrometry
 
 include("map.jl")
 include("phase.jl")

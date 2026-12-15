@@ -14,7 +14,7 @@ generic image's WCS and epoch).
 """
 function register_settings(cfg::Config)
     astrometry_reference(cfg) === nothing &&
-        cli_error("register ties the images to the astrometric reference, and the run has none: configure [astrometry.reference.gaia_dr3] " *
+        cli_error("register ties the images to the astrometric reference, and the run has none: configure [astrometry.reference.gaia_dr4] (or gaia_dr3) " *
                   "(without a reference the files' WCSs are used as they are, and register is not run)")
     t = subtable(cfg, "register")
     check_keys(t, "register", REGISTER_KEYS)
