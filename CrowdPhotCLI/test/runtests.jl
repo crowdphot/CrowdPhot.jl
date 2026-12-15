@@ -996,7 +996,7 @@ end
         sel = gaia_pixel.(ids, 4) .== c
         mkpath(dirname(joinpath(mirror, path)))
         write_catalog(joinpath(mirror, path), [col => cat[col][sel] for col in GAIA_DR4_COLUMNS])
-        push!(lines, "$(string(c; base = 16, pad = 32))  ./$path")
+        push!(lines, "$(CrowdPhot.Sky._md5(joinpath(mirror, path)))  ./$path")
     end
     write(joinpath(mirror, "_MD5SUM.txt"), join(lines, "\n") * "\n")
     fetched = String[]

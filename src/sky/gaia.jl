@@ -291,6 +291,9 @@ function download_file(url::AbstractString, path::AbstractString; timeout::Real 
     return path
 end
 
+# A file's MD5 sum, as lowercase hex (the form of the DR4 index's sums).
+_md5(path) = bytes2hex(open(MD5.md5, path))
+
 # A column as the catalog keeps it: floats as Float64 with NaN for null, the flag as Bool with false for null (DR4 has
 # it null exactly where `ruwe` is null, and a reference cut on `ruwe` drops those), source_id as Int64.
 function _dr4_column(name, v)
@@ -314,9 +317,10 @@ Flatiron Institute's by default):
 2. The nested HEALPix pixels at `level` that cover the area grown by `pad` (degrees; 1′ by default, more than a
    level-12 pixel's radius, so that a source whose `source_id` encodes a pixel a little away from its position is
    still found, as [`query_gaia_dr3`](@ref) explains), and the index's files whose regions hold them.
-3. Each file not in `cache` (at its path in the mirror) downloaded, `concurrency` at a time.  A file in `cache` is
-   used as it is: the release's files do not change.  A transient failure is tried again, `attempts` times in all,
-   waiting `wait` seconds and twice as long each time after.
+3. Each file not in `cache` (at its path in the mirror) downloaded, `concurrency` at a time, and checked against its
+   MD5 sum in the index.  A file in `cache` is used if its sum matches (the release's files do not change), and
+   downloaded again if not.  A transient failure, a download whose sum does not match among them, is tried again,
+   `attempts` times in all, waiting `wait` seconds and twice as long each time after.
 4. Each file's columns ([`GAIA_DR4_COLUMNS`](@ref)) read (`CrowdPhot.read_catalog`, which needs Parquet2 loaded):
    floats as Float64 with NaN for null, `unreliable_astrometry` with false for null (it is null exactly where
    `ruwe` is, which a reference's `ruwe_max` cut drops).
@@ -325,7 +329,7 @@ Flatiron Institute's by default):
 `download(url, path)` fetches one file ([`download_file`](@ref)).
 
 Returns `(; columns, units, files, mirror, rows)`: the catalog as a NamedTuple of vectors, each column's unit, the
-files read as `(; path, md5, rows)` (rows before filtering; `md5` as the index gives it), the mirror, and the row count.
+files read as `(; path, md5, rows)` (rows before filtering; `md5` as the index gives it, and checked), the mirror, and the row count.
 """
 function query_gaia_dr4(area::SkyArea; cache::AbstractString, mirror = GAIA_DR4_FLATIRON, level::Integer = 10, pad::Real = 1 / 60,
                         concurrency::Integer = 2, download = download_file, attempts::Integer = 5, wait::Real = 2.0)
@@ -333,14 +337,30 @@ function query_gaia_dr4(area::SkyArea; cache::AbstractString, mirror = GAIA_DR4_
     concurrency >= 1 || throw(ArgumentError("concurrency must be at least 1"))
     attempts >= 1 || throw(ArgumentError("attempts must be at least 1"))
     url(p) = rstrip(mirror.url, '/') * "/" * p
-    fetch(p) = (dest = joinpath(cache, p); isfile(dest) ? dest :
-                _with_retries(() -> download(url(p), dest), "the download of $(url(p))"; attempts, wait))
+    # a file the index lists is checked against its MD5 sum: one in the cache that fails is downloaded again, and a
+    # download that fails is a transient error, tried again.  The index itself has no sum to check.
+    function fetch(p, md5 = nothing)
+        dest = joinpath(cache, p)
+        if isfile(dest)
+            (md5 === nothing || _md5(dest) == lowercase(md5)) && return dest
+            @warn "Gaia DR4: the cached $dest does not match its MD5 sum in the index; downloading it again"
+            rm(dest)
+        end
+        _with_retries("the download of $(url(p))"; attempts, wait) do
+            download(url(p), dest)
+            if md5 !== nothing && (got = _md5(dest)) != lowercase(md5)
+                rm(dest; force = true)
+                throw(TAPError("$(url(p)): its MD5 sum is $got, not the index's $md5", true))
+            end
+            dest
+        end
+    end
     index = gaia_dr4_index(read(fetch(mirror.index), String))
     isempty(index) && throw(ArgumentError("the Gaia DR4 index $(url(mirror.index)) lists no region files"))
     cover = healpix_cover(area, level; pad)
     files = gaia_dr4_files(index, keys(cover), level)
     @info "Gaia DR4: $(length(cover)) level-$level HEALPix pixels in $(length(files)) file$(length(files) == 1 ? "" : "s") of $(mirror.url)"
-    paths = _each(f -> fetch(f.path), files, concurrency)
+    paths = _each(f -> fetch(f.path, f.md5), files, concurrency)
     parts = map(paths) do path
         t, _ = parentmodule(@__MODULE__).read_catalog(path; columns = GAIA_DR4_COLUMNS)
         missing_cols = setdiff(Symbol.(GAIA_DR4_COLUMNS), keys(t))

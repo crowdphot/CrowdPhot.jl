@@ -7,6 +7,7 @@ footprints, Gaia DR3 from a TAP service by ranges of `source_id`, and Gaia DR4 f
 module Sky
 
 import Downloads
+import MD5
 using ..CrowdPhot: _offline
 import FITSIO
 import GWCS
