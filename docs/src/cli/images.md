@@ -63,7 +63,7 @@ source = "mast"            # the default, "files", reads the lines as paths
 extension, as for a local file, so outputs are named the same whichever way the file is read. In Julia, the same
 files are `mast:<name>` paths to the loader functions (`CrowdPhot.load_image("mast:r0105…_cal.asdf")`).
 
-Each read asks MAST's locator for the file's presigned S3 URL, which lives 5 minutes at most, and is never kept. A stage
+Each read asks MAST's locator for the file's presigned S3 URL, which expires within minutes, and is never kept. A stage
 that needs only the image's metadata (its footprint, WCS, epoch and band) reads the file's head, its ASDF tree:
 about 70 kB of a 200 MB file. A stage that needs pixels reads the whole file into memory in 8 ranged requests at once,
 and nothing is written to disk. Measured within AWS's us-east-1, beside the archive: 0.1-0.2 s for a head and

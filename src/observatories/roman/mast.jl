@@ -4,10 +4,9 @@
 # metadata from the file's head alone (the ASDF tree, about 70 kB of a 200 MB file), its pixels by fetching the whole
 # file in parallel ranged requests.  Nothing is written to disk.
 #
-# The locator's URLs live 5 minutes, now and then less (51 s and 140 s were seen), and it hands out the same one,
-# cached, for 5 minutes either way, so that a URL it gives may have seconds left, or have expired minutes ago.  A URL is
-# never kept beyond one read: each read asks the locator, waits for a new URL when the one given has under 5 s left,
-# and replaces one S3 refuses (403).
+# Each of the locator's URLs says in its signature when it expires, and lives differ.  The locator caches its URLs, and can
+# hand one out with seconds left, or minutes after it expired.  A URL is never kept beyond one read: each read asks the
+# locator, waits for a new URL when the one given has under 5 s left, and replaces one S3 refuses (403).
 #
 # A file's identity (`mast_identity`): its size, its MD5 (S3's `x-amz-meta-content-md5`, the archive's own; else its
 # ETag), and the three values in its metadata that say how it was made: `meta.sdf_software_version`,
@@ -30,6 +29,12 @@ const MAST_LOCATOR = Ref("https://mast.stsci.edu/search/roman_wfi/api/v0.1/get_p
 const MAST_PARTS = Ref(8)
 
 """
+How many seconds a read waits for MAST's locator to replace a URL that has expired, or that S3 refuses, before it fails
+([`mast_url`](@ref)): 600.  Only a limit: a new URL is used as soon as the locator gives one.
+"""
+const MAST_WAIT = Ref(600.0)
+
+"""
     is_mast(path) -> Bool
 
 Whether `path` names an image streamed from MAST (`mast:<product name>`) rather than a local file.
@@ -49,15 +54,14 @@ function _check_online(path)
 end
 
 """
-    mast_url(path; min_life = 5, refused = nothing, wait = 330) -> String
+    mast_url(path; min_life = 5, refused = nothing, wait = MAST_WAIT[]) -> String
 
 A presigned URL of the file `path` (`mast:<product name>`) from MAST's locator, with at least `min_life` seconds left
 before it expires (by its signature), and not `refused` (one S3 just refused).  The locator keeps answering with the
-same URL for 5 minutes from its signing, also when the URL lives less, so a URL too close to its end, or the one
-refused, is asked for again after the time it has left (1 to 15 s), until the locator gives a new one or `wait` seconds
-have passed (by default, more than those 5 minutes).
+same URL for a while, even past its expiry, so a URL too close to its end, or the one refused, is asked for again after
+the time it has left (1 to 15 s), until the locator gives a new one or `wait` seconds ([`MAST_WAIT`](@ref)) have passed.
 """
-function mast_url(path::AbstractString; min_life::Real = 5, refused::Union{Nothing, AbstractString} = nothing, wait::Real = 330)
+function mast_url(path::AbstractString; min_life::Real = 5, refused::Union{Nothing, AbstractString} = nothing, wait::Real = MAST_WAIT[])
     _check_online(path)
     name = _mast_product(path)
     deadline = time() + wait
