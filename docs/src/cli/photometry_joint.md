@@ -94,10 +94,13 @@ more memory, divides the cells between the array's tasks:
 #SBATCH --time=24:00:00
 #SBATCH --signal=TERM@120
 #SBATCH --output=logs/%x_%A_%a.out
+export JULIA_CPU_TARGET=$(julia --startup-file=no -e 'print(Sys.CPU_NAME)')   # compiled code kept per CPU type
 srun crowdphot -t $SLURM_CPUS_PER_TASK,1 -- photometry joint config.toml --task $SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT
 ```
 
-The rules for the array's numbering are those of `photometry image`'s script. Submitting the same script again after
+The rules for the array's numbering are those of `photometry image`'s script, and its `export` line keeps Julia's
+compiled code for each kind of CPU apart, which clusters whose nodes have different CPUs need
+([Nodes with different CPUs](@ref cli_slurm_cpus)). Submitting the same script again after
 some tasks failed or ran out of time fits only the cells left, and of a cell left unfinished, only its tiles left.
 
 ## Configuration

@@ -165,6 +165,7 @@ from an environment variable. A script that divides `photometry image` between 2
 #SBATCH --time=04:00:00     # each task's time limit
 #SBATCH --signal=TERM@120   # the SIGTERM 120 s before the time limit, not at it, so a task can stop cleanly
 #SBATCH --output=logs/%x_%A_%a.out   # each task's log: job name, array number, task number (make logs/ first)
+export JULIA_CPU_TARGET=$(julia --startup-file=no -e 'print(Sys.CPU_NAME)')   # compiled code kept per CPU type
 srun crowdphot -t $SLURM_CPUS_PER_TASK,1 -- photometry image config.toml --task $SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT
 ```
 
@@ -172,7 +173,10 @@ srun crowdphot -t $SLURM_CPUS_PER_TASK,1 -- photometry image config.toml --task 
 of `--task`, and `SLURM_CPUS_PER_TASK` the CPUs `--cpus-per-task` gave the task, which `-t` makes its threads. `srun`
 runs the command as a *job step*, which is what `--signal` sends its early SIGTERM to; a command
 started by the script without it would not receive that signal. Each task then fits about one twentieth of the images, and pays the start-up cost once. If some tasks fail,
-or run out of time, submitting the same script again fits only the images left.
+or run out of time, submitting the same script again fits only the images left. The `export` line has Julia keep its
+compiled code separately for each kind of CPU. It is needed on clusters whose nodes have different CPUs (Intel and AMD
+nodes, or GPU nodes whose CPUs differ from the CPU nodes', as is common on cloud clusters), and is harmless where every
+node has the same CPU ([Nodes with different CPUs](@ref cli_slurm_cpus)).
 
 SLURM writes each task's output to a log, by default `slurm-<array number>_<task number>.out` in the folder the job was
 submitted from, or where `--output` says (as in the script above, which also names the logs after the job). A log
@@ -188,7 +192,7 @@ its partitions, GPU types and limits, which set the values above; `--partition` 
 - The resource lines differ between clusters: some ask for GPUs with `--gres` rather than `--gpus`, and some require a
   `--partition` or an `--account`.
 
-#### Nodes with different CPUs
+#### [Nodes with different CPUs](@id cli_slurm_cpus)
 
 Julia compiles packages for the CPU it runs on and keeps them in its depot (`~/.julia/compiled`), under file names that
 do not depend on that CPU. On a cluster whose nodes have different CPU architectures, this causes costly recompiling.
@@ -196,7 +200,7 @@ Consider: node *A* has an Intel CPU and compiles CrowdPhot and its dependencies 
 which has an AMD CPU; it cannot use the code node *A* compiled, so it recompiles, overwriting node *A*'s files in place.
 The next job, on node *C*, an Intel node like *A*, finds node *B*'s files and recompiles in turn. Each switch costs
 several minutes at the start of a task. **Naming the node's CPU keeps a set of files for each CPU side by side in the
-depot, each compiled once.** One line in the script, after the `#SBATCH` lines, does it:
+depot, each compiled once.** The `export` line in the script above, after the `#SBATCH` lines, does it:
 
 ```bash
 export JULIA_CPU_TARGET=$(julia --startup-file=no -e 'print(Sys.CPU_NAME)')
