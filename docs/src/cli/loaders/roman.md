@@ -225,13 +225,6 @@ recognizes
 is_mast
 mast_identity
 provenance
-mast_fetch
-mast_head
-mast_url
-mast_metadata_tree
-MAST_LOCATOR
-MAST_PARTS
-MAST_WAIT
 jansky_per_flux_unit
 abvega_offset
 encircled_energy

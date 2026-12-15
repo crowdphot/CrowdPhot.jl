@@ -417,34 +417,20 @@ end
     run_dir = joinpath(mktempdir(), "run")
     p = "mast:r0105501001001001001_0001_wfi02_f213_cal.asdf"
     im = ImageEntry("r0105501001001001001_0001_wfi02_f213_cal", p)
-    id = (; name = "r0105501001001001001_0001_wfi02_f213_cal.asdf", size = 208524877, md5 = "0d0f72acbfc09e82524bbe35f27c50db",
-          etag = "aad3c531fe2f84b7b6680028649c9b2e-25", sdf_software_version = "2026.4.2", calibration_software_version = "1.2.0",
-          crds_context = "roman_0104.pmap")
+    prov = (; sdf_software_version = "2026.4.2", calibration_software_version = "1.2.0", crds_context = "roman_0104.pmap")
+    id = (; name = "r0105501001001001001_0001_wfi02_f213_cal.asdf", size = 208524877, md5 = "0d0f72acbfc09e82524bbe35f27c50db", prov...)
     pinned = CrowdPhot.Roman.MAST_PINNED
     try
         pinned[p] = id                                    # as the process read it from the file's head: no network here
         h = image_hash(run_dir, im)
         rec = TOML.parsefile(image_index_file(run_dir, im.name))
-        @test rec["source"] == "mast" && rec["sha256"] == h && rec["content"] == "md5:" * id.md5 && rec["size"] == id.size
-        @test (rec["sdf_software_version"], rec["calibration_software_version"], rec["crds_context"]) == ("2026.4.2", "1.2.0", "roman_0104.pmap")
-        @test CrowdPhotCLI.image_provenance(run_dir, "r0105501001001001001_0001_wfi02_f213_cal") ==
-              Dict("sdf_software_version" => "2026.4.2", "calibration_software_version" => "1.2.0", "crds_context" => "roman_0104.pmap")
-        @test image_hash(run_dir, im) == h
-        # the same bytes uploaded again (a new ETag, the archive's MD5 the same): the same file
-        pinned[p] = merge(id, (; etag = "ffff-1"))
-        @test image_hash(run_dir, im) == h
-        # each of the three values, and the content, makes another file: a new hash, and a warning naming what changed
-        for (k, v) in ((:calibration_software_version, "1.3.0"), (:sdf_software_version, "2027.1.0"), (:crds_context, "roman_0110.pmap"),
-                       (:md5, "1"^32))
-            pinned[p] = merge(id, NamedTuple{(k,)}((v,)))
-            h2 = @test_logs (:warn, Regex("is not the one this run read before.*$(k === :md5 ? "content" : k).*$v")) image_hash(run_dir, im)
-            @test h2 != h
-            pinned[p] = id
-            @test (@test_logs (:warn,) image_hash(run_dir, im)) == h
+        @test rec["path"] == p && rec["sha256"] == h && rec["md5"] == id.md5 && rec["size"] == id.size
+        @test CrowdPhotCLI.image_provenance(run_dir, im.name) == Dict(string(k) => v for (k, v) in pairs(prov))
+        # each of the three values, and the content, makes another file
+        for c in ((; calibration_software_version = "1.3.0"), (; sdf_software_version = "2027.1.0"), (; crds_context = "roman_0110.pmap"), (; md5 = "1"^32))
+            pinned[p] = merge(id, c)
+            @test image_hash(run_dir, im) != h
         end
-        # without the archive's MD5, the ETag stands for the content
-        pinned[p] = merge(id, (; md5 = ""))
-        @test (@test_logs (:warn,) image_hash(run_dir, im)) != h && TOML.parsefile(image_index_file(run_dir, im.name))["content"] == "etag:" * id.etag
         # one file listed twice under two names is caught, as for local files
         pinned[p] = id
         q = "mast:r0105501001001001001_0001_wfi02_f213_cal.ASDF"

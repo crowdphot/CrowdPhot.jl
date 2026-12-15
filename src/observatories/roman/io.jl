@@ -16,7 +16,7 @@
 # warning is expected for every Roman file, so it is suppressed rather than
 # printed on every load.
 function _load_asdf(path::AbstractString)
-    is_mast(path) && return _asdf_from_bytes(mast_fetch(path).bytes, path)     # the whole file, in memory (mast.jl)
+    is_mast(path) && return _asdf_from_bytes(_mast_fetch(path), path)     # the whole file, in memory (mast.jl)
     # A file that is not ASDF (a FITS image given to this loader, say) is an error saying so: ASDF.load goes through
     # FileIO, which would hand it to FileIO's other readers and fail with a message about those
     open(io -> String(read(io, 5)) == "#ASDF", path) || throw(ArgumentError("$path is not an ASDF file; is this a Roman file?"))
@@ -351,7 +351,7 @@ Whether `path` is a file this loader reads: an ASDF file whose tree has a top-le
 [`load_image`](@ref) requires.  Only the file's YAML header is read, up to that key.
 """
 function recognizes(path::AbstractString)
-    is_mast(path) && return haskey(mast_metadata_tree(path).metadata, "roman")
+    is_mast(path) && return haskey(_mast_tree(path).metadata, "roman")
     isfile(path) || return false
     open(path) do io
         String(read(io, 5)) == "#ASDF" || return false     # before any line is read: a FITS file has no newlines

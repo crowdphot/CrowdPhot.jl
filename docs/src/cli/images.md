@@ -63,26 +63,23 @@ source = "mast"            # the default, "files", reads the lines as paths
 extension, as for a local file, so outputs are named the same whichever way the file is read. In Julia, the same
 files are `mast:<name>` paths to the loader functions (`CrowdPhot.load_image("mast:r0105…_cal.asdf")`).
 
-Each read asks MAST's locator for the file's S3 URL, and never keeps it: a static URL for a file in the open data
-bucket, or a presigned one, which expires within minutes. A stage
-that needs only the image's metadata (its footprint, WCS, epoch and band) reads the file's head, its ASDF tree:
-about 70 kB of a 200 MB file. A stage that needs pixels reads the whole file into memory in 8 ranged requests at once,
-and nothing is written to disk. Measured within AWS's us-east-1, beside the archive: 0.1-0.2 s for a head and
-about 1 s for a whole 200 MB file, MD5 included, against the 3.5 s the Roman loader takes to read the file once fetched. The raw
-bytes (the file's size) are held only while the loader reads them, beside its own working memory (about 1.8 GB for a
-4088 × 4088 file). `CROWDPHOT_OFFLINE` forbids streaming, as it does every network access.
+Each read asks MAST's locator for the file's S3 URL. A stage that needs only the image's metadata (its footprint, WCS,
+epoch and band) reads the file's head, its ASDF tree: about 70 kB of a 200 MB file. A stage that needs pixels reads
+the whole file into memory in 8 ranged requests at once, and nothing is written to disk. Within AWS's us-east-1,
+beside the archive, that takes about 1 s for a 200 MB file, which is held in memory only while the loader reads it.
+`CROWDPHOT_OFFLINE` forbids streaming, as it does every network access.
 
-**The same file throughout.** A file on MAST can be replaced, by a new calibration, between one stage and the next.
-An image streamed from MAST is identified by its size, the archive's MD5 of its content (its ETag when the archive
-holds none), and the three values in its metadata that say how it was made: `meta.sdf_software_version`,
-`meta.calibration_software_version` and `meta.ref_file.crds.context`. Every stage reads this identity from the file's head when it
-starts, records it in the run's image index (`<run>/images/<name>.toml`), and uses its hash as the image's input, as
-a local file's content hash is. Each unit's record copies the three values, as it does a local Roman file's
-(`image_provenance`, [How each image was made](@ref cli_image_provenance)). So what one stage made from one version
-of the file is stale for a stage that reads another, and `register` and `plan` refuse earlier outputs made from another version, as they do for local files ([Stale units](@ref cli)). A
-file whose identity differs from the one the index recorded is a warning naming the values that changed. Within a
-process, the first identity read is kept, and every later read of the file is checked against it, the whole file's MD5
-computed from the bytes read: a file replaced while a stage runs is an error, never a mix of the two versions.
+**The same file throughout.** A file on MAST can be replaced, by a new calibration, between one stage and the next. An
+image streamed from MAST is identified by its size, the archive's MD5 of its content, and the three values in its
+metadata that say how it was made: `meta.sdf_software_version`, `meta.calibration_software_version` and
+`meta.ref_file.crds.context`. Every stage reads this identity from the file's head when it starts, records it in the
+run's image index (`<run>/images/<name>.toml`), and uses its hash as the image's input, as a local file's content hash
+is. Each unit's record copies the three values, as it does a local Roman file's (`image_provenance`, [How each image
+was made](@ref cli_image_provenance)). So what one stage made from one version of the file is stale for a stage that
+reads another, and `register` and `plan` refuse earlier outputs made from another version, as they do for local files
+([Stale units](@ref cli)). Within a process, the first identity read is kept, and every later read of the file is
+checked against it, the whole file's MD5 computed from the bytes read: a file replaced while a stage runs is an error,
+never a mix of the two versions.
 
 ## [Epochs](@id cli_images_epoch)
 
