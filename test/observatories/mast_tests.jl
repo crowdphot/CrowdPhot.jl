@@ -1,6 +1,6 @@
 # Streaming Roman files from MAST (roman/mast.jl), against a local server that plays MAST's locator and S3.  No network.
 import CrowdPhot
-using CrowdPhot.Roman: is_mast, mast_identity, load_image, load_metadata, provenance, _mast_fetch, MAST_LOCATOR, MAST_PINNED
+using CrowdPhot.Roman: is_mast, mast_identity, load_image, load_metadata, provenance, _mast_fetch, MAST_LOCATOR, MAST_PINNED, MAST_URLS
 using ASDF
 import GWCS
 import MD5
@@ -26,11 +26,14 @@ function synthetic_l2(dir; cal = "1.2.0", sdf = "2026.4.2", context = "roman_010
     return path
 end
 
-# The server: `files` by name, with the MD5 the archive gives for each; `gets` counts S3's requests.
+# The server: `files` by name, with the MD5 the archive gives for each; `gets` counts S3's requests and `asks` the
+# locator's, which refuses the next `busy` as too many.
 Base.@kwdef mutable struct FakeMAST
     files::Dict{String, Vector{UInt8}} = Dict()
     md5::Dict{String, String} = Dict()
     gets::Int = 0
+    asks::Int = 0
+    busy::Int = 0
 end
 
 function serve(f::FakeMAST)
@@ -45,7 +48,11 @@ function serve(f::FakeMAST)
             lines = collect(Iterators.takewhile(!isempty, eachline(sock)))
             target = split(lines[1])[2]
             reply(status, hs, body) = (write(sock, "HTTP/1.1 $status X\r\n" * join(("$k: $v\r\n" for (k, v) in hs)) * "Content-Length: $(length(body))\r\nConnection: close\r\n\r\n"); write(sock, body))
-            if startswith(target, "/locate?product_name=")
+            if startswith(target, "/locate?product_name=") && f.busy > 0
+                f.busy -= 1
+                reply(429, [], "Too Many Requests")
+            elseif startswith(target, "/locate?product_name=")
+                f.asks += 1
                 reply(200, [], "{\"url\": \"http://127.0.0.1:$port/s3/$(split(target, '=')[2])\", \"type\": \"public\", \"expires_at\": null}")
             else
                 f.gets += 1
@@ -98,6 +105,15 @@ end
         @test mast_identity(p) === id && f.gets == g
         @test provenance(p) == provenance(local_path)
 
+        # the S3 URL, kept: the locator is asked once
+        a = f.asks
+        load_metadata(p); load_image(p; area = nothing)
+        @test f.asks == a
+
+        # too many requests: asked again
+        empty!(MAST_PINNED); empty!(MAST_URLS); f.busy = 1
+        @test mast_identity(p) == id && f.busy == 0 && f.asks == a + 1
+
         # metadata and pixels as the local file's
         md, ml = load_metadata(p), load_metadata(local_path)
         @test (md.ny, md.nx, md.band) == (ml.ny, ml.nx, ml.band) && md.to_sky(3.0, 4.0) == ml.to_sky(3.0, 4.0)
@@ -129,7 +145,7 @@ end
         @test mast_identity(p).calibration_software_version == "1.3.0"
     finally
         MAST_LOCATOR[] = locator
-        empty!(MAST_PINNED)
+        empty!(MAST_PINNED); empty!(MAST_URLS)
         close(server)
     end
 end

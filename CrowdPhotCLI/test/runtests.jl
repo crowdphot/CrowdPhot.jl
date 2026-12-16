@@ -426,11 +426,32 @@ end
         rec = TOML.parsefile(image_index_file(run_dir, im.name))
         @test rec["path"] == p && rec["sha256"] == h && rec["md5"] == id.md5 && rec["size"] == id.size
         @test CrowdPhotCLI.image_provenance(run_dir, im.name) == Dict(string(k) => v for (k, v) in pairs(prov))
-        # each of the three values, and the content, makes another file
+        # another process takes the identity from the index, without asking MAST, and keeps to it
+        delete!(pinned, p)
+        withenv("CROWDPHOT_OFFLINE" => "1") do
+            @test image_hash(run_dir, im) == h && pinned[p] == id
+        end
+        # the S3 URL too, when the index has one
+        urls = CrowdPhot.Roman.MAST_URLS
+        @test !haskey(urls, p)
+        rm(image_index_file(run_dir, im.name)); urls[p] = "https://s3/f.asdf"; image_hash(run_dir, im); delete!(urls, p)
+        @test image_hash(run_dir, im) == h && pop!(urls, p) == "https://s3/f.asdf"
+        pinned[p] = merge(id, (; md5 = "1"^32))
+        @test_throws "changed on MAST" image_hash(run_dir, im)
+        # an index file that was edited, or is of another path, is not taken
+        file = image_index_file(run_dir, im.name); text = read(file, String)
+        write(file, replace(text, "1.2.0" => "1.2.1"))
+        delete!(pinned, p)
+        @test CrowdPhotCLI.use_mast_index!(run_dir, im) === nothing && !haskey(pinned, p)
+        write(file, text)
+        @test CrowdPhotCLI.use_mast_index!(run_dir, im) == h && pinned[p] == id
+        @test CrowdPhotCLI.use_mast_index!(run_dir, ImageEntry(im.name, p * "x")) === nothing
+        # each of the three values, and the content, makes another file, once the index file is deleted
         for c in ((; calibration_software_version = "1.3.0"), (; sdf_software_version = "2027.1.0"), (; crds_context = "roman_0110.pmap"), (; md5 = "1"^32))
-            pinned[p] = merge(id, c)
+            pinned[p] = merge(id, c); rm(file)
             @test image_hash(run_dir, im) != h
         end
+        rm(file)
         # one file listed twice under two names is caught, as for local files
         pinned[p] = id
         q = "mast:r0105501001001001001_0001_wfi02_f213_cal.ASDF"

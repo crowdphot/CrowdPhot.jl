@@ -261,7 +261,7 @@ function image_stage_settings(cfg::Config)
     astrometry === nothing || merge!(record, astrometry.record)
     # each image's loader, PSF file and planes (`resolve_images!`), and the metadata read for them, filled by `image_units`
     # and kept for the image's run, so that a process reads each only once
-    return (; images = read_images(cfg), loader, roman, wfc3ir, generic, psf, resolved = Dict{String, Any}(), metadata = Dict{String, Any}(), options,
+    return (; run_dir = run_dir(cfg), images = read_images(cfg), loader, roman, wfc3ir, generic, psf, resolved = Dict{String, Any}(), metadata = Dict{String, Any}(), options,
             astrometry, products, columns), record
 end
 
@@ -327,10 +327,10 @@ function resolve_images!(s)
     isempty(out) || return out
     p, g = s.psf, s.generic
     f = p.file
-    # a Roman image's metadata is read only for its band or detector (a path or a table by band that needs them), or for
-    # its epoch, when `columns` asks for `epoch`
+    # a Roman image's metadata is read only for its band or detector (a path or a table by band that needs them, or
+    # band_prior with a cutoff of the user's), or for its epoch, when `columns` asks for `epoch`
     roman_meta = f isa AbstractDict || (f isa String && occursin(r"\{(band|detector)\}", f)) || p.broaden isa AbstractDict || p.band_limit isa AbstractDict ||
-                 p.band_prior || "epoch" in s.columns || !isempty(p.extended_orientation)
+                 (p.band_prior && p.band_limit !== :default) || "epoch" in s.columns || !isempty(p.extended_orientation)
     bands, absent, formats, oriented = Set{String}(), String[], Dict{String, String}(), Set{String}()
     for im in s.images
         image_available(im) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
@@ -341,7 +341,7 @@ function resolve_images!(s)
         elseif wfc3
             get!(() -> CrowdPhot.WFC3IR.load_metadata(im.path), s.metadata, im.name)
         else
-            roman_meta ? get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name) : nothing
+            roman_meta ? get!(() -> roman_metadata(s.run_dir, im), s.metadata, im.name) : nothing
         end
         if generic
             what = "image $(im.name) (a FITS image read by [images.generic_fits])"
@@ -588,7 +588,7 @@ function image_stage_run(ctx, u, dir)
     model = p.model
     t_load = @elapsed begin
         if roman
-            md = get!(() -> CrowdPhot.load_metadata(im.path; loader = :roman), s.metadata, im.name)
+            md = get!(() -> roman_metadata(s.run_dir, im), s.metadata, im.name)
             model === nothing && p.file !== nothing && pf === nothing && @info "  band $(md.band) is not in [photometry.image.psf].file: starting from its CRDS ePSF"
             # the CRDS ePSF: the start, the wings of the bootstrap or of an STDPSF file, or spike_ratio's (its extended PSF)
             context, refs = roman_references(r, md.meta, (model === nothing && pf === nothing) || (p.bootstrap !== nothing && p.extended) ||
