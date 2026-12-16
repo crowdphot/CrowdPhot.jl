@@ -63,7 +63,7 @@ source = "mast"            # the default, "files", reads the lines as paths
 extension, as for a local file, so outputs are named the same whichever way the file is read. In Julia, the same
 files are `mast:<name>` paths to the loader functions (`CrowdPhot.load_image("mast:r0105…_cal.asdf")`).
 
-Each read asks MAST's locator for the file's S3 URL. A stage that needs only the image's metadata (its footprint, WCS,
+MAST's locator gives each file's S3 URL, which the run keeps, so that later reads go straight to S3. A stage that needs only the image's metadata (its footprint, WCS,
 epoch and band) reads the file's head, its ASDF tree: about 70 kB of a 200 MB file. A stage that needs pixels reads
 the whole file into memory in 8 ranged requests at once, and nothing is written to disk. Within AWS's us-east-1,
 beside the archive, that takes about 1 s for a 200 MB file, which is held in memory only while the loader reads it.
@@ -72,14 +72,19 @@ beside the archive, that takes about 1 s for a 200 MB file, which is held in mem
 **The same file throughout.** A file on MAST can be replaced, by a new calibration, between one stage and the next. An
 image streamed from MAST is identified by its size, the archive's MD5 of its content, and the three values in its
 metadata that say how it was made: `meta.sdf_software_version`, `meta.calibration_software_version` and
-`meta.ref_file.crds.context`. Every stage reads this identity from the file's head when it starts, records it in the
-run's image index (`<run>/images/<name>.toml`), and uses its hash as the image's input, as a local file's content hash
-is. Each unit's record copies the three values, as it does a local Roman file's (`image_provenance`, [How each image
-was made](@ref cli_image_provenance)). So what one stage made from one version of the file is stale for a stage that
-reads another, and `register` and `plan` refuse earlier outputs made from another version, as they do for local files
-([Stale units](@ref cli)). Within a process, the first identity read is kept, and every later read of the file is
-checked against it, the whole file's MD5 computed from the bytes read: a file replaced while a stage runs is an error,
-never a mix of the two versions.
+`meta.ref_file.crds.context`. The first stage to use an image reads this identity from the file's head and records it in
+the run's image index (`<run>/images/<name>.toml`). Every later stage, and every other process, takes it and the file's
+S3 URL from there without asking MAST, and uses its hash as the image's input, as a local file's content hash is. Each
+unit's record copies the three values, as it does a local Roman file's (`image_provenance`, [How each image was
+made](@ref cli_image_provenance)). Every read of the file is checked against the recorded identity, the whole file's MD5
+computed from the bytes read, so a run uses one version of each file: one replaced on MAST after the run first read it
+is an error when it is next read, never a mix of the two versions. To use the new version, delete the image's file in
+`<run>/images/` (or the folder, for every image): what was made from the old one is then stale ([Stale
+units](@ref cli)).
+
+**Many processes.** Before starting a stage as many processes, let one process write the index: `query` does, when it
+finds the sky area from the images. Otherwise each process asks MAST for every image at its start, and MAST answers too
+many requests at once with HTTP 429. Such a request is tried again for up to about 10 minutes, then is an error.
 
 ## [Epochs](@id cli_images_epoch)
 

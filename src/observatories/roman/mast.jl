@@ -5,7 +5,8 @@
 #
 # The first identity a process sees of a file (`mast_identity`) is kept, and every later read is checked against it: a
 # file replaced on MAST while a process uses it is an error, never a mix of two versions.  Across processes, the command
-# line hashes the identity as each unit's input (CrowdPhotCLI's image_index.jl).
+# line keeps each file's identity in the run's image index, and hashes it as each unit's input (CrowdPhotCLI's
+# image_index.jl).
 
 "The prefix of an image streamed from MAST: `mast:<product name>`."
 const MAST_PREFIX = "mast:"
@@ -19,7 +20,11 @@ const MAST_PARTS = 8
 
 # Each file's identity, as the process first read it, by `mast:` path.
 const MAST_PINNED = Dict{String, NamedTuple}()
+# Each file's S3 URL, by `mast:` path, so that MAST's locator is asked for it once.
+const MAST_URLS = Dict{String, String}()
 const MAST_PIN_LOCK = ReentrantLock()
+
+const NEW_FILE = "a crowdphot run keeps to the version it first read: to use a new one, delete the image's file in the run's images/ folder"
 
 """
     is_mast(path) -> Bool
@@ -28,19 +33,24 @@ Whether `path` names an image streamed from MAST (`mast:<product name>`) rather 
 """
 is_mast(path::AbstractString) = startswith(path, MAST_PREFIX)
 
-# `f()`, tried again after 1, 2 and 4 seconds when the network or the server (a 5xx) fails.
-_retry(f) = retry(f; delays = (1, 2, 4), check = (_, e) -> e isa Downloads.RequestError && (e.code != 0 || e.response.status >= 500))()
+# `f()`, tried again after 1, 2 and 4 seconds when the network or the server (a 5xx) fails.  When the server answers that it
+# has too many requests (429), as when many processes start at once, for up to 10 minutes more, at times that differ between
+# processes.
+_retry(f) = retry(f; delays = (1.0, 2.0, 4.0, ((30, 60, 120, 240) .* (1 + rand() / 2))...),
+                  check = (next, e) -> e isa Downloads.RequestError && (e.response.status == 429 || next <= 4 && (e.code != 0 || e.response.status >= 500)))()
 
-# The S3 URL of the file `path`, from MAST's locator.
+# The S3 URL of the file `path`: the one kept, or from MAST's locator.
 function _mast_url(path)
     _offline() && throw(ArgumentError("$path is streamed from MAST, and CROWDPHOT_OFFLINE forbids network access"))
+    kept = lock(() -> get(MAST_URLS, path, nothing), MAST_PIN_LOCK)
+    kept === nothing || return kept
     name = chopprefix(path, MAST_PREFIX)
     occursin(r"^[^/\\?&#\s]+$", name) || throw(ArgumentError("$(repr(path)): an image streamed from MAST is mast: and a product's file name"))
     body = _retry(() -> String(take!(Downloads.download(MAST_LOCATOR[] * name, IOBuffer()))))
     j = ASDF.YAML.load(body)                # JSON is YAML
     url = j isa AbstractDict ? get(j, "url", nothing) : nothing
     url isa AbstractString || throw(ArgumentError("MAST's locator gave no URL for $name: $(first(body, 300))"))
-    return String(url)
+    return lock(() -> MAST_URLS[path] = String(url), MAST_PIN_LOCK)
 end
 
 # The bytes `a:b` (0-based, inclusive; b clipped to the file's end) of the file at `url`, written in place into
@@ -53,7 +63,7 @@ function _get_range!(buf::Vector{UInt8}, path, url, a::Integer, b::Integer)
         r.status >= 500 && throw(Downloads.RequestError(url, 0, "HTTP $(r.status)", r))
         r, position(io)
     end
-    r.status == 206 || throw(ArgumentError("$path: S3 answered $(r.status) to a request for bytes $a-$b"))
+    r.status == 206 || throw(ArgumentError("$path: S3 answered $(r.status) to a request for bytes $a-$b; $NEW_FILE"))
     h = Dict(lowercase(k) => v for (k, v) in r.headers)
     size = parse(Int, last(split(h["content-range"], '/')))
     n == min(b + 1, size) - a || throw(ArgumentError("$path: S3 sent $n bytes for bytes $a-$b of $size"))
@@ -84,7 +94,7 @@ end
 function _pin!(path, id)
     old = lock(() -> get!(MAST_PINNED, path, id), MAST_PIN_LOCK)
     changed = ["$k $(repr(old[k])) → $(repr(id[k]))" for k in keys(id) if old[k] != id[k]]
-    isempty(changed) || throw(ArgumentError("$path changed on MAST while this process used it: $(join(changed, ", ")); run the stage again, to use the new file throughout"))
+    isempty(changed) || throw(ArgumentError("$path changed on MAST since its identity was read: $(join(changed, ", ")); $NEW_FILE"))
     return
 end
 
@@ -111,7 +121,7 @@ function _mast_fetch(path)
         @async _get_range!(bytes, path, url, edges[k], edges[k + 1] - 1)
     end
     md5 = bytes2hex(MD5.md5(bytes))
-    md5 == id.md5 || throw(ArgumentError("$path: the bytes read have MD5 $md5, not $(id.md5): the file changed on MAST while this process used it, or was damaged on the way; run the stage again"))
+    md5 == id.md5 || throw(ArgumentError("$path: the bytes read have MD5 $md5, not $(id.md5): the file changed on MAST since its identity was read, or was damaged on the way (run the stage again); $NEW_FILE"))
     return bytes
 end
 

@@ -1,7 +1,7 @@
 # The run's image index (docs/src/cli/index.md, "Images as inputs"): each image file's content hash, kept in
 # `<run_dir>/images/<image>.toml` with the size and modification time it had when hashed, so that a stage reads a file
 # whole only when it is new or its size or time changed.  An image streamed from MAST is hashed by its identity
-# instead (`mast_image_hash`), which is read from the file's head at each stage's start.
+# instead (`mast_image_hash`), read from the file's head once for the whole run.
 
 "The index file of image `name` in the run `run_dir`."
 image_index_file(run_dir::AbstractString, name::AbstractString) = joinpath(run_dir, "images", name * ".toml")
@@ -63,8 +63,14 @@ The hash of image `im`, streamed from MAST (`mast:<name>`): the SHA-256, in hex,
 (`CrowdPhot.Roman.mast_identity`): its name, size, the archive's MD5 of it, and the three values that say how it was
 made.  As a local image's hash, it is every unit's input for the image, so that what was made from one version of the
 file is never used with another.  The image's index file (`<run_dir>/images/<name>.toml`) records it and what it is of.
+
+The index file is the run's word on the file: once written, every process takes the identity and the file's S3 URL from it
+and reads S3 without asking MAST, which many of them starting at once on many images would flood, and checks every read
+of the file against that identity.
 """
 function mast_image_hash(run_dir::AbstractString, im::ImageEntry)
+    h = use_mast_index!(run_dir, im)
+    h === nothing || return h
     id = try
         CrowdPhot.Roman.mast_identity(im.path)
     catch err
@@ -72,10 +78,36 @@ function mast_image_hash(run_dir::AbstractString, im::ImageEntry)
         cli_error("image $(im.name): $(im.path) can't be read from MAST: $(sprint(showerror, err))")
     end
     prov = CrowdPhot.Roman.provenance(im.path)
-    h = bytes2hex(sha256(join((id.name, id.size, "md5:" * id.md5, prov...), '\n')))
-    write_image_index(run_dir, im.name, Dict{String, Any}("path" => im.path, "size" => id.size, "md5" => id.md5, "sha256" => h,
-                                                          "provenance" => Dict{String, Any}(string(k) => v for (k, v) in pairs(prov))))
+    h = mast_hash(id)
+    entry = Dict{String, Any}("path" => im.path, "size" => id.size, "md5" => id.md5, "sha256" => h,
+                              "provenance" => Dict{String, Any}(string(k) => v for (k, v) in pairs(prov)))
+    url = lock(() -> get(CrowdPhot.Roman.MAST_URLS, im.path, nothing), CrowdPhot.Roman.MAST_PIN_LOCK)
+    url === nothing || (entry["url"] = url)
+    write_image_index(run_dir, im.name, entry)
     return h
+end
+
+mast_hash(id) = bytes2hex(sha256(join((id.name, id.size, "md5:" * id.md5, id.sdf_software_version, id.calibration_software_version, id.crds_context), '\n')))
+
+# Take the identity and the S3 URL of `im`, streamed from MAST, from its index file, for this process's later reads, without
+# any request.  Returns its hash, or `nothing` without an index file that is of this file and whole (its hash the one
+# recorded).
+function use_mast_index!(run_dir::AbstractString, im::ImageEntry)
+    rec = read_toml(image_index_file(run_dir, im.name))
+    rec !== nothing && get(rec, "path", nothing) == im.path && haskey(rec, "md5") && haskey(rec, "size") || return nothing
+    prov = get(rec, "provenance", Dict{String, Any}())
+    id = (; name = String(chopprefix(im.path, CrowdPhot.Roman.MAST_PREFIX)), size = rec["size"], md5 = rec["md5"],
+          (k => get(prov, string(k), "") for k in (:sdf_software_version, :calibration_software_version, :crds_context))...)
+    get(rec, "sha256", nothing) == mast_hash(id) || return nothing
+    CrowdPhot.Roman._pin!(im.path, id)
+    haskey(rec, "url") && lock(() -> CrowdPhot.Roman.MAST_URLS[im.path] = rec["url"], CrowdPhot.Roman.MAST_PIN_LOCK)
+    return rec["sha256"]
+end
+
+"The metadata of the Roman image `im`: one streamed from MAST is read from S3 at the URL in the run's image index, when it has one, without asking MAST."
+function roman_metadata(run_dir::AbstractString, im::ImageEntry)
+    CrowdPhot.Roman.is_mast(im.path) && use_mast_index!(run_dir, im)
+    return CrowdPhot.load_metadata(im.path; loader = :roman)
 end
 
 # Write image `name`'s index file, through a temporary file and a rename.

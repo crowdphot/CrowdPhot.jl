@@ -164,7 +164,7 @@ function joint_image(ctx, entry, cal; wings::Bool = false)
     refs = Dict{String, String}()
     ext = crds = nothing
     img = if loader == "roman"
-        md = CrowdPhot.load_metadata(path; loader = :roman)
+        md = roman_metadata(rd, entry)
         context, refs = roman_references(s.roman, md.meta, wings ? ["epsf"] : String[])
         crds = crds_record(s.roman, context, refs)
         if wings                                         # which of the file's PSFs: the plan's choice (plan_resolve!)
