@@ -440,7 +440,7 @@ and `meta` at `roman/meta/crowdphot`, with CrowdPhot's `version` added, which sa
 """
 function write_image(path::AbstractString, data::AbstractMatrix; wcs = nothing, meta::AbstractDict = Dict{String, Any}())
     a = permutedims(Float32.(data))
-    nd = ASDF.NDArray(ASDF.LazyBlockHeaders(), nothing, a, reverse(collect(size(a))), "float32", nothing)
+    nd = ASDF.NDArrayWrapper(a; compression = ASDF.C_None)      # an NDArray would convert the pixels one at a time
     m = Dict{String, Any}("crowdphot" => merge(Dict{String, Any}(meta), Dict{String, Any}("version" => string(pkgversion(parentmodule(@__MODULE__))))))
     wcs === nothing || (m["wcs"] = wcs)
     ASDF.save(path, Dict("roman" => Dict("meta" => m, "data" => nd)))
