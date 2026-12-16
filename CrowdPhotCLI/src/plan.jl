@@ -112,8 +112,8 @@ function plan_settings(cfg::Config)
     # each loader the run may use: its options set how a cell's fit loads the pixels (masks, errors, calibration), so they are
     # recorded (a change makes the plan stale) and carried in the plan, in every tile's identity
     loader = images_settings(cfg).loader
-    generic = nothing
-    loader in ("auto", "roman") && (record["images.roman"] = last(roman_loader_settings(cfg)))
+    roman = generic = nothing
+    loader in ("auto", "roman") && ((roman, record["images.roman"]) = roman_loader_settings(cfg))
     loader in ("auto", "wfc3ir") && (record["images.wfc3ir"] = last(wfc3ir_loader_settings(cfg)))
     loader in ("auto", "generic_fits") && ((generic, record["images.generic_fits"]) = generic_loader_settings(cfg))
     loaders = Dict{String, Any}(k => record[k] for k in keys(record) if startswith(k, "images."))
@@ -123,7 +123,7 @@ function plan_settings(cfg::Config)
                                        "apply_flux_scales" => something(apply, true), "exclude" => exclude)
     factor === nothing || (record["plan"]["density_factor"] = factor)
     record["photometry.joint"] = Dict{String, Any}("products" => products, "columns" => columns, "precision" => precision, "backend" => bnames)
-    return (; images, loader, loaders, generic, cells, area, frame_scale = fs, budgets, kinds, T, precision, density, factor, overlap, psf, apply,
+    return (; images, loader, loaders, roman, generic, cells, area, frame_scale = fs, budgets, kinds, T, precision, density, factor, overlap, psf, apply,
             exclude, options, products, columns, reference = astrometry_reference(cfg) !== nothing, resolved = Dict{String, Any}()), record
 end
 
@@ -216,7 +216,7 @@ function plan_resolve!(ctx)
         # spike_ratio's wings, a Roman image's CRDS ePSF's extended PSF, whatever PSF file the fit reads: which of its PSFs
         if "spike_ratio" in s.columns && loader === :roman
             # the image's CRDS ePSF, whose orientation entry is the wings', recorded for the plan's staleness check
-            cal["wings_epsf"] = basename(roman_references(first(roman_loader_settings(ctx.cfg)), md.meta, ["epsf"])[2]["epsf"])
+            cal["wings_epsf"] = basename(roman_references(s.roman, md.meta, ["epsf"])[2]["epsf"])
             cal["wings_choice"] = wings_choice(first(psf_start_settings(ctx.cfg)), cal["wings_epsf"])
             inputs["wings choice $(im.name)"] = toml_hash(cal["wings_choice"])
         end

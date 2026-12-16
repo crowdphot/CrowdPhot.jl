@@ -333,7 +333,7 @@ function resolve_images!(s)
                  p.band_prior || "epoch" in s.columns || !isempty(p.extended_orientation)
     bands, absent, formats, oriented = Set{String}(), String[], Dict{String, String}(), Set{String}()
     for im in s.images
-        isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
+        image_available(im) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
         loader = s.loader == "auto" ? string(CrowdPhot.image_loader(im.path)) : s.loader
         generic, wfc3 = loader == "generic_fits", loader == "wfc3ir"
         md = if generic
@@ -580,7 +580,7 @@ end
 function image_stage_run(ctx, u, dir)
     s = ctx.settings
     im = s.images[u.index]
-    isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
+    image_available(im) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
     rs = resolve_images!(s)[im.name]
     loader, pf, r, p = rs.loader, rs.psf, s.roman, s.psf
     roman, wfc3 = loader == "roman", loader == "wfc3ir"
@@ -782,8 +782,7 @@ function image_stage_run(ctx, u, dir)
                                         write_stpsf(joinpath(dir, "psf.fits"), written; kw...)
     @info "  wrote $(length(R.catalog)) sources in $(round(time() - t_write; digits = 1)) s"
     # the CRDS references, when any was used
-    crds = context === nothing ? nothing : Dict{String, Any}("context" => context, "context_requested" => r.crds_context_requested,
-                                                             (k => basename(refs[k]) for k in ("epsf", "area", "abvegaoffset", "apcorr") if haskey(refs, k))...)
+    crds = roman ? crds_record(r, context, refs) : nothing
     start = model !== nothing ? Dict{String, Any}("kind" => "model", "profile" => model.profile) :
             pf === nothing && wfc3 ? Dict{String, Any}("kind" => "reference", "entry" => refs["psf"], "reference_set" => s.wfc3ir.reference_set) :
             Dict{String, Any}("kind" => pf === nothing ? "crds" : "file", "file" => pf === nothing ? basename(path) : path)
