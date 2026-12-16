@@ -6,8 +6,9 @@
 
 An image's name, by which outputs, records and the command line's `--image` refer to it: its file name without
 folders, a compression suffix (`.gz`, `.fz`) or its extension, so `/data/x.fits.gz` is `x` and `y.v2.fits` is `y.v2`.
+A file streamed from MAST (`mast:<name>`, [`Roman.is_mast`](@ref CrowdPhot.Roman.is_mast)) is named by its file name the same way.
 """
-image_name(path::AbstractString) = first(splitext(replace(basename(path), r"\.(gz|fz)$"i => "")))
+image_name(path::AbstractString) = first(splitext(replace(basename(replace(path, r"^mast:" => "")), r"\.(gz|fz)$"i => "")))
 
 # The IAU's defining constants of TCG and TCB (IAU 2000 B1.9, IAU 2006 B3): 1977 January 1, 0h TAI (as a TT MJD), where
 # TT, TCG and TCB agree; and the rates L_G, L_B and offset TDB0 (s).

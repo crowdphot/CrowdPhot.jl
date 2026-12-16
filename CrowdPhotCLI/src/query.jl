@@ -88,7 +88,7 @@ function query_inputs(ctx, u)
 end
 
 function image_footprint(loader, im::ImageEntry)
-    isfile(im.path) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
+    image_available(im) || cli_error("image $(im.name): the file $(repr(im.path)) is not found")
     md = try
         CrowdPhot.load_metadata(im.path; loader = Symbol(loader.loader), generic_fits = (; loader.science))
     catch err

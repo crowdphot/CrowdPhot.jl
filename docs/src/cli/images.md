@@ -48,6 +48,39 @@ A stage that needs only where the images are on the sky (`query`, and `plan`) re
 size and its WCS, without its pixels ([`query`'s footprints](@ref cli_query_footprints)). Of the loaders' options,
 only the generic FITS loader's `science` decides it (the HDU whose header holds the WCS).
 
+## [Streaming from MAST](@id cli_images_mast)
+
+Roman WFI files can be read straight from MAST's archive on S3, without downloading them first. With
+`[images].source = "mast"` each line of the image list is a file's name on MAST, the name MAST's search gives it:
+
+```toml
+[images]
+list = "images.txt"        # r0105501001001001001_0001_wfi02_f213_cal.asdf, one per line
+source = "mast"            # the default, "files", reads the lines as paths
+```
+
+`data_dir` doesn't apply, and `loader` must be `"auto"` or `"roman"`. An image's name is the file name without its
+extension, as for a local file, so outputs are named the same whichever way the file is read. In Julia, the same
+files are `mast:<name>` paths to the loader functions (`CrowdPhot.load_image("mast:r0105…_cal.asdf")`).
+
+Each read asks MAST's locator for the file's S3 URL. A stage that needs only the image's metadata (its footprint, WCS,
+epoch and band) reads the file's head, its ASDF tree: about 70 kB of a 200 MB file. A stage that needs pixels reads
+the whole file into memory in 8 ranged requests at once, and nothing is written to disk. Within AWS's us-east-1,
+beside the archive, that takes about 1 s for a 200 MB file, which is held in memory only while the loader reads it.
+`CROWDPHOT_OFFLINE` forbids streaming, as it does every network access.
+
+**The same file throughout.** A file on MAST can be replaced, by a new calibration, between one stage and the next. An
+image streamed from MAST is identified by its size, the archive's MD5 of its content, and the three values in its
+metadata that say how it was made: `meta.sdf_software_version`, `meta.calibration_software_version` and
+`meta.ref_file.crds.context`. Every stage reads this identity from the file's head when it starts, records it in the
+run's image index (`<run>/images/<name>.toml`), and uses its hash as the image's input, as a local file's content hash
+is. Each unit's record copies the three values, as it does a local Roman file's (`image_provenance`, [How each image
+was made](@ref cli_image_provenance)). So what one stage made from one version of the file is stale for a stage that
+reads another, and `register` and `plan` refuse earlier outputs made from another version, as they do for local files
+([Stale units](@ref cli)). Within a process, the first identity read is kept, and every later read of the file is
+checked against it, the whole file's MD5 computed from the bytes read: a file replaced while a stage runs is an error,
+never a mix of the two versions.
+
 ## [Epochs](@id cli_images_epoch)
 
 Every image has an epoch, defined as the middle of its exposure; CrowdPhot uses the Modified Julian Date (MJD) in UTC.
