@@ -312,7 +312,7 @@ without being told. An explicit path in the configuration overrides it.
   plan/                         the plan folder
   photometry/joint/cells/<cell>/   one folder per cell, named by its skycell
   photometry/joint/tiles/<hash>/   each tile's working files while its cell is fitted, named by its identity hash
-  images/<image>.toml           each image file's content hash, size and modification time ([below](@ref cli_image_inputs))
+  images/<image>.toml           each image file's hash, size, modification time and provenance ([below](@ref cli_image_inputs))
   .cache/pocl/                  the CPU backend's compiled kernels (above), unless POCL_CACHE_DIR is set
 ```
 

@@ -82,7 +82,8 @@ repaired by each job. It covers every network access CrowdPhot makes:
 
 - CrowdPhot's own reference files: a file missing from the caches is an error naming it and the directories searched;
 - CRDS: CRDSClient.jl runs in its local mode, which never contacts the server, so a CRDS file missing from its cache
-  is an error, and so is a `crds_context` the server resolves (`"latest"`, or a date): name a context's file instead;
+  is an error, and so is a `crds_context` the server resolves (`"latest"`, the default, or a date): name a context's
+  file instead;
 - TAP queries, such as `crowdphot query`'s of Gaia DR3, and downloads of Gaia DR4's files: an error, not a request.
 
 Set it where the jobs run (a batch script, a container image, a group's shell profile), after the files are in a

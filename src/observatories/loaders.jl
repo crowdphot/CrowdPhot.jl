@@ -12,6 +12,7 @@ module's `recognizes(path)` is true, with the generic FITS loader asked last, si
 no loader recognizes is an error naming it.
 """
 function image_loader(path::AbstractString)
+    Roman.is_mast(path) && return :roman            # MAST streams Roman's files only (roman/mast.jl)
     isfile(path) || throw(ArgumentError("$path: no such file"))
     for (name, m) in pairs(LOADERS)
         m.recognizes(path) && return name
@@ -43,6 +44,7 @@ load_image(path::AbstractString; loader::Symbol = :auto, roman = (;), wfc3ir = (
 function _call_loader(f::Symbol, path, loader, options)
     name = loader === :auto ? image_loader(path) : loader
     haskey(LOADERS, name) || throw(ArgumentError("loader must be :auto or one of $(join(repr.(keys(LOADERS)), ", ")), not $(repr(loader))"))
+    Roman.is_mast(path) && name !== :roman && throw(ArgumentError("$path is streamed from MAST, which only the Roman loader reads, not $(repr(name))"))
     return getfield(LOADERS[name], f)(path; options[name]...)
 end
 
