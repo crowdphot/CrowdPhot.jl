@@ -9,6 +9,7 @@ import GWCS
 import Healpix
 import Parquet2
 using OrderedCollections: OrderedDict
+using Sockets: @ip_str, accept, listenany
 using StableRNGs: StableRNG
 using Test
 
@@ -416,14 +417,21 @@ end
         @test r.units["pmra"] == "mas / yr" && all(f -> f.md5 == CrowdPhot.Sky._md5(joinpath(cache, f.path)), r.files)
         @test fetched[1] == "https://mirror.example/dr4/_MD5SUM.txt" && length(fetched) == 1 + length(r.files)
         @test !isempty(r.files) && sum(f -> f.rows, r.files) >= r.rows
-        # the cache: nothing is downloaded again
+        # the cache: only the index is downloaded again, and offline nothing is
+        index_url = mirror.url * "/" * mirror.index
         empty!(fetched)
-        @test query_gaia_dr4(area; cache, mirror, download).columns.source_id == r.columns.source_id && isempty(fetched)
+        @test query_gaia_dr4(area; cache, mirror, download).columns.source_id == r.columns.source_id && fetched == [index_url]
+        empty!(fetched)
+        withenv("CROWDPHOT_OFFLINE" => "1") do
+            @test query_gaia_dr4(area; cache, mirror, download).columns.source_id == r.columns.source_id && isempty(fetched)
+        end
+        # the files hold more than the area's sources, and several files give one sorted catalog
+        @test length(r.files) > 1 && sum(f -> f.rows, r.files) > r.rows && issorted(r.columns.source_id)
         # a cached file that does not match its MD5 sum is downloaded again
         write(joinpath(cache, r.files[1].path), "not the file")
         empty!(fetched)
         r1 = @test_logs (:warn, r"does not match its MD5 sum") match_mode = :any query_gaia_dr4(area; cache, mirror, download)
-        @test r1.columns.source_id == r.columns.source_id && fetched == ["https://mirror.example/dr4/" * r.files[1].path]
+        @test r1.columns.source_id == r.columns.source_id && fetched == [index_url, "https://mirror.example/dr4/" * r.files[1].path]
         # a download that does not match is tried again, and is an error when it never does
         bad = Ref(0)
         corrupt(url, path) = (download(url, path); bad[] > 0 && endswith(url, ".parquet") && (bad[] -= 1; write(path, "truncated")); path)
@@ -440,6 +448,41 @@ end
         # an area outside the mirror's regions
         @test_throws "in no region" query_gaia_dr4(SkyArea(SkyCone(10.0, 10.0, 0.01)); cache, mirror, download)
         @test_throws "level must be 6 to 12" query_gaia_dr4(area; cache, mirror, download, level = 5)
+    end
+    # a connection cut partway through the file (its headers said 200), HTTP 429 and 5xx are worth trying again, a 404 is not;
+    # none leaves a file
+    reply = Ref("")
+    port, server = listenany(ip"127.0.0.1", 18080)
+    @async while isopen(server)
+        s = try accept(server) catch; break end
+        @async (while !isempty(readline(s)) end; write(s, reply[]); close(s))
+    end
+    mktempdir() do dir
+        url = "http://127.0.0.1:$port/f"; path = joinpath(dir, "f")
+        for (r, transient) in (("200 OK\r\nContent-Length: 1000\r\n\r\npart", true), ("429 Too Many Requests\r\nContent-Length: 0\r\n\r\n", true),
+                               ("503 Busy\r\nContent-Length: 0\r\n\r\n", true), ("404 Not Found\r\nContent-Length: 0\r\n\r\n", false))
+            reply[] = "HTTP/1.1 " * r
+            e = try CrowdPhot.Sky.download_file(url, path) catch err; err end
+            @test e isa TAPError && e.transient == transient && !isfile(path)
+        end
+        reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfile"
+        new = joinpath(dir, "new", "folder", "f")
+        @test read(CrowdPhot.Sky.download_file(url, new), String) == "file"
+        reply[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"          # a failure leaves the file there was
+        @test_throws TAPError CrowdPhot.Sky.download_file(url, new)
+        @test read(new, String) == "file" && readdir(dirname(new)) == ["f"]
+    end
+    close(server)
+    # two makers of one file at once: both succeed, and nothing else is left; one that fails its check leaves the old file
+    mktempdir() do dir
+        dest = joinpath(dir, "d", "f")
+        asyncmap(1:2) do k
+            CrowdPhot.Random.seed!(1)                  # as two processes that seed alike: their temporary files still differ
+            CrowdPhot._put_in_place(tmp -> (write(tmp, "made"); sleep(0.05k)), dest)
+        end
+        @test read(dest, String) == "made" && readdir(dirname(dest)) == ["f"]
+        @test_throws "bad" CrowdPhot._put_in_place(tmp -> (write(tmp, "x"); error("bad")), dest)
+        @test read(dest, String) == "made" && readdir(dirname(dest)) == ["f"]
     end
     # nulls: floats NaN, the flag false
     @test isequal(CrowdPhot.Sky._dr4_column("ruwe", Union{Missing, Float32}[1.5f0, missing]), [1.5, NaN])

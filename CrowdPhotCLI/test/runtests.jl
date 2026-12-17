@@ -902,7 +902,7 @@ end
         cols, meta = read_catalog(joinpath(out, "catalog.parquet"))
         @test !isempty(expected) && cols.source_id == expected && keys(cols) == Tuple(Symbol.(GAIA_DR3_COLUMNS))
         @test eltype(cols.ra) == Float64 && eltype(cols.ruwe) == Float32
-        @test meta["catalog"] == "gaia_dr3" && meta["healpix_level"] == "10" && meta["rows"] == string(length(expected)) && meta["format_version"] == "1"
+        @test meta["catalog"] == "gaia_dr3" && meta["epoch"] == "2016.0" && meta["healpix_level"] == "10" && meta["rows"] == string(length(expected)) && meta["format_version"] == "1"
         @test occursin("the footprints of 2 images, grown by 0.5 arcmin", meta["area"]) && occursin("\"level\": 8", meta["row_groups"])
         @test occursin("- {name: 'ra', unit: 'deg', datatype: float64}", meta["table_meta_yaml"])
         ngroups = count("\"level\"", meta["row_groups"])
@@ -1027,6 +1027,14 @@ end
         write(file, QBASE * "[query]\nmargin = 0.6\ncache = \"shared\"\n")
         code, text = runq("--rerun-stale")
         @test code == 0 && isfile(joinpath(dir, "shared", "_MD5SUM.txt")) && !isempty(fetched)
+        # a catalog of another release than its reference's is an error, whichever way round; one that doesn't say is read
+        a(kind, catalog) = (; kind, catalog, from_query = false)
+        f = joinpath(out, "catalog.parquet")
+        @test CrowdPhotCLI.read_reference(a("gaia_dr4", f)).source_id == read_catalog(f)[1].source_id
+        @test_throws "is gaia_dr4's, whose positions are at another epoch" CrowdPhotCLI.read_reference(a("gaia_dr3", f))
+        plain = joinpath(dir, "plain.parquet")
+        write_catalog(plain, ["source_id" => [1, 2]])
+        @test CrowdPhotCLI.read_reference(a("gaia_dr3", plain)).source_id == [1, 2]
         # what query refuses for DR4
         for (toml, msg) in ((QBASE * "[query]\nwhere = \"ruwe < 1.4\"\n", "Gaia DR4 is read from files"),
                             (QBASE * "[query]\nlevel = 5\n", "[query].level must be 6 to 12 for Gaia DR4"),

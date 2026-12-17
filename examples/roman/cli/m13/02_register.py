@@ -46,13 +46,16 @@ DETECTOR_PX = 4088      # a WFI detector's pixels on a side; positions are 0-bas
 
 
 def gaia_catalog(run):
-    """`crowdphot query`'s Gaia catalog in the run: (its reference's name, its path, its epoch as an MJD). DR4's if the
-    run has it, else DR3's."""
-    for kind, year in (("gaia_dr4", 2017.5), ("gaia_dr3", 2016.0)):        # Julian years (TCB) of the positions
-        path = os.path.join(run, "query", kind, "catalog.parquet")
-        if os.path.exists(path):
-            return kind, path, 51544.5 + (year - 2000) * 365.25           # MJD 51544.5 is J2000.0
-    raise SystemExit(f"no Gaia catalog in {os.path.join(run, 'query')}: run `crowdphot query config.toml` first")
+    """`crowdphot query`'s Gaia catalog of config.toml's reference: (the reference's name, its path, its epoch as an MJD)."""
+    with open(os.path.join(HERE, "config.toml"), "rb") as f:
+        (kind,) = tomllib.load(f)["astrometry"]["reference"]
+    path = os.path.join(run, "query", kind, "catalog.parquet")
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} is missing: run `crowdphot query config.toml` first")
+    year = (pq.read_schema(path).metadata or {}).get(b"epoch")             # the Julian year (TCB) of the positions
+    if year is None:
+        raise SystemExit(f"{path} does not give its epoch (an older crowdphot wrote it): delete its folder and run `crowdphot query config.toml` again")
+    return kind, path, 51544.5 + (float(year) - 2000) * 365.25            # MJD 51544.5 is J2000.0
 
 def detector_grid(cell):
     """The detector split into cells of about `cell` px: its lower edge, its upper edge, the number of cells per side,

@@ -1,4 +1,5 @@
-# Gaia DR3 and DR4 for an area of any size.  Gaia's `source_id` (the same in both releases) is 2^35 times the source's
+# Gaia DR3 and DR4 for an area of any size.  Gaia's `source_id` (made the same way in both releases, though a source's
+# identifier may differ between them) is 2^35 times the source's
 # level-12 nested HEALPix pixel plus a smaller number, so a level-N pixel p is exactly the source_ids from
 # p 2^(59 - 2N) to (p + 1) 2^(59 - 2N).
 #
@@ -16,6 +17,9 @@ const GAIA_DR3_COLUMNS = ["source_id", "ra", "dec", "parallax", "pmra", "pmdec",
                           "ra_dec_corr", "ra_parallax_corr", "ra_pmra_corr", "ra_pmdec_corr", "dec_parallax_corr",
                           "dec_pmra_corr", "dec_pmdec_corr", "parallax_pmra_corr", "parallax_pmdec_corr", "pmra_pmdec_corr",
                           "phot_g_mean_mag", "phot_bp_mean_mag", "phot_rp_mean_mag", "ruwe"]
+
+"Gaia DR3's reference epoch, the Julian year (TCB) of its positions."
+const GAIA_DR3_EPOCH = 2016.0
 
 "The `source_id` range of the nested HEALPix pixel `p` at `level` (12 or less): `[first, stop)`."
 gaia_source_range(level::Integer, p::Integer) = (s = 59 - 2level; (Int64(p) << s, Int64(p + 1) << s))
@@ -271,23 +275,22 @@ function gaia_dr4_files(index, pixels, level::Integer)
 end
 
 """
-    download_file(url, path; timeout = 3600)
+    download_file(url, path; timeout = Inf)
 
-Download `url` to `path`, through `path * ".part"`, so that `path` exists only when the whole file arrived.  With
+Download `url` to `path`, put in place only when the whole file arrived.  A connection that fails, also partway through the
+file, and HTTP 5xx and 429 throw a transient [`TAPError`](@ref), any other HTTP error one that is not.  `timeout` limits
+the whole download, in seconds (no limit by default, as [`tap_request`](@ref)'s responses, the files are large).  With
 `CROWDPHOT_OFFLINE` set, it is an error, not a download.
 """
-function download_file(url::AbstractString, path::AbstractString; timeout::Real = 3600)
+function download_file(url::AbstractString, path::AbstractString; timeout::Real = Inf)
     _offline() && throw(ArgumentError("downloading $url needs the network, and CROWDPHOT_OFFLINE forbids it"))
-    mkpath(dirname(path))
-    part = path * ".part"
     try
-        Downloads.download(url, part; timeout)
+        _put_in_place(tmp -> Downloads.download(url, tmp; timeout), path)
     catch err
-        rm(part; force = true)
-        err isa Downloads.RequestError && throw(TAPError("$url: $(err.message)", err.response.status == 0 || err.response.status >= 500))
-        rethrow()
+        err isa Downloads.RequestError || rethrow()
+        # a connection cut partway has the status of its headers, 200, and curl's error code
+        throw(TAPError("$url: $(err.message)", err.code != 0 || err.response.status >= 500 || err.response.status == 429))
     end
-    mv(part, path; force = true)
     return path
 end
 
@@ -295,7 +298,7 @@ end
 _md5(path) = bytes2hex(open(MD5.md5, path))
 
 # A column as the catalog keeps it: floats as Float64 with NaN for null, the flag as Bool with false for null (DR4 has
-# it null exactly where `ruwe` is null, and a reference cut on `ruwe` drops those), source_id as Int64.
+# it null only where `ruwe` is null, and a reference cut on `ruwe` drops those), source_id as Int64.
 function _dr4_column(name, v)
     if name == "source_id"
         any(ismissing, v) && throw(ArgumentError("a Gaia DR4 file has a null source_id"))
@@ -313,7 +316,7 @@ end
 Every Gaia DR4 source in `area` (a [`SkyArea`](@ref)), from a mirror of DR4's bulk download (`mirror`, the
 Flatiron Institute's by default):
 
-1. The mirror's index (`mirror.index`) read from `cache`, or downloaded into it.
+1. The mirror's index (`mirror.index`) downloaded into `cache`, or with `CROWDPHOT_OFFLINE` set read from it.
 2. The nested HEALPix pixels at `level` that cover the area grown by `pad` (degrees; 1′ by default, more than a
    level-12 pixel's radius, so that a source whose `source_id` encodes a pixel a little away from its position is
    still found, as [`query_gaia_dr3`](@ref) explains), and the index's files whose regions hold them.
@@ -321,10 +324,10 @@ Flatiron Institute's by default):
    MD5 sum in the index.  A file in `cache` is used if its sum matches (the release's files do not change), and
    downloaded again if not.  A transient failure, a download whose sum does not match among them, is tried again,
    `attempts` times in all, waiting `wait` seconds and twice as long each time after.
-4. Each file's columns ([`GAIA_DR4_COLUMNS`](@ref)) read (`CrowdPhot.read_catalog`, which needs Parquet2 loaded):
-   floats as Float64 with NaN for null, `unreliable_astrometry` with false for null (it is null exactly where
-   `ruwe` is, which a reference's `ruwe_max` cut drops).
-5. Filtered to the area by position, checked that every `source_id` is unique, and sorted by `source_id`.
+4. Each file's columns ([`GAIA_DR4_COLUMNS`](@ref)) read (`CrowdPhot.read_catalog`, which needs Parquet2 loaded),
+   and its sources in the area kept, by position, one file at a time: floats as Float64 with NaN for null,
+   `unreliable_astrometry` with false for null (it is null only where `ruwe` is, which a reference's `ruwe_max` cut drops).
+5. Checked that every `source_id` is unique, and sorted by `source_id`.
 
 `download(url, path)` fetches one file ([`download_file`](@ref)).
 
@@ -338,21 +341,19 @@ function query_gaia_dr4(area::SkyArea; cache::AbstractString, mirror = GAIA_DR4_
     attempts >= 1 || throw(ArgumentError("attempts must be at least 1"))
     url(p) = rstrip(mirror.url, '/') * "/" * p
     # a file the index lists is checked against its MD5 sum: one in the cache that fails is downloaded again, and a
-    # download that fails is a transient error, tried again.  The index itself has no sum to check.
+    # download that fails is a transient error, tried again.  The index itself has no sum to check, so it is downloaded
+    # each time, and the cache's is only for working offline.
     function fetch(p, md5 = nothing)
         dest = joinpath(cache, p)
         if isfile(dest)
-            (md5 === nothing || _md5(dest) == lowercase(md5)) && return dest
-            @warn "Gaia DR4: the cached $dest does not match its MD5 sum in the index; downloading it again"
-            rm(dest)
+            (md5 === nothing ? _offline() : _md5(dest) == lowercase(md5)) && return dest
+            md5 === nothing || @warn "Gaia DR4: the cached $dest does not match its MD5 sum in the index; downloading it again"
         end
         _with_retries("the download of $(url(p))"; attempts, wait) do
-            download(url(p), dest)
-            if md5 !== nothing && (got = _md5(dest)) != lowercase(md5)
-                rm(dest; force = true)
-                throw(TAPError("$(url(p)): its MD5 sum is $got, not the index's $md5", true))
+            _put_in_place(dest) do tmp
+                download(url(p), tmp)
+                md5 === nothing || (got = _md5(tmp)) == lowercase(md5) || throw(TAPError("$(url(p)): its MD5 sum is $got, not the index's $md5", true))
             end
-            dest
         end
     end
     index = gaia_dr4_index(read(fetch(mirror.index), String))
@@ -365,16 +366,16 @@ function query_gaia_dr4(area::SkyArea; cache::AbstractString, mirror = GAIA_DR4_
         t, _ = parentmodule(@__MODULE__).read_catalog(path; columns = GAIA_DR4_COLUMNS)
         missing_cols = setdiff(Symbol.(GAIA_DR4_COLUMNS), keys(t))
         isempty(missing_cols) || throw(ArgumentError("the Gaia DR4 file $path has no column $(join(missing_cols, ", "))"))
-        NamedTuple{Tuple(Symbol.(GAIA_DR4_COLUMNS))}(Tuple(_dr4_column(c, getproperty(t, Symbol(c))) for c in GAIA_DR4_COLUMNS))
+        # only the area's sources are kept from each file: a large area's files hold several times as many
+        keep = _in_area(area, cover, level, _dr4_column("ra", t.ra), _dr4_column("dec", t.dec))
+        (length(keep), [_dr4_column(c, getproperty(t, Symbol(c))[keep]) for c in GAIA_DR4_COLUMNS])
     end
-    counts = [length(p.source_id) for p in parts]
+    counts = first.(parts)
     columns = isempty(parts) ? [c == "source_id" ? Int64[] : c == "unreliable_astrometry" ? Bool[] : Float64[] for c in GAIA_DR4_COLUMNS] :
-              [reduce(vcat, [getproperty(p, Symbol(c)) for p in parts]) for c in GAIA_DR4_COLUMNS]
-    ids = columns[1]
-    keep = _in_area(area, cover, level, columns[2], columns[3])
-    allunique(ids[keep]) || throw(ArgumentError("a Gaia DR4 source_id came twice in the files read"))
-    order = sortperm(ids[keep])
-    columns = [c[keep][order] for c in columns]
+              [reduce(vcat, [p[2][k] for p in parts]) for k in eachindex(GAIA_DR4_COLUMNS)]
+    allunique(columns[1]) || throw(ArgumentError("a Gaia DR4 source_id came twice in the files read"))
+    order = sortperm(columns[1])
+    columns = [c[order] for c in columns]
     @info "Gaia DR4: $(length(order)) of the $(sum(counts; init = 0)) sources read are in the area"
     return (; columns = NamedTuple{Tuple(Symbol.(GAIA_DR4_COLUMNS))}(Tuple(columns)), units = copy(_GAIA_DR4_UNITS),
             files = [(; path = f.path, md5 = f.md5, rows = n) for (f, n) in zip(files, counts)], mirror, rows = length(order))
