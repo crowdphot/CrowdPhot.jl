@@ -50,29 +50,34 @@ only the generic FITS loader's `science` decides it (the HDU whose header holds 
 
 ## [Streaming from MAST](@id cli_images_mast)
 
-Roman WFI files can be read straight from MAST's archive on S3, without downloading them first. With
-`[images].source = "mast"` each line of the image list is a file's name on MAST, the name MAST's search gives it:
+Roman WFI files and HST WFC3/IR exposures can be read straight from MAST's archive on S3, without downloading them
+first. With `[images].source = "mast"` each line of the image list is a file's name on MAST, the name MAST's search
+gives it:
 
 ```toml
 [images]
-list = "images.txt"        # r0105501001001001001_0001_wfi02_f213_cal.asdf, one per line
+list = "images.txt"        # r0105501001001001001_0001_wfi02_f213_cal.asdf or idho07guq_flt.fits, one per line
 source = "mast"            # the default, "files", reads the lines as paths
 ```
 
-`data_dir` doesn't apply, and `loader` must be `"auto"` or `"roman"`. An image's name is the file name without its
+`data_dir` doesn't apply, and `loader` must be `"auto"` or a loader that streams (`"roman"` or `"wfc3ir"`). With
+`"auto"` each file's loader is chosen by its name, without asking MAST: a Roman WFI Level 2 file is `r…_cal.asdf`, and a
+WFC3 calibrated exposure `i…_flt.fits`. A WFC3/UVIS exposure's name looks like a WFC3/IR one's, and reading it is an
+error saying it isn't WFC3/IR. An image's name is the file name without its
 extension, as for a local file, so outputs are named the same whichever way the file is read. In Julia, the same
 files are `mast:<name>` paths to the loader functions (`CrowdPhot.load_image("mast:r0105…_cal.asdf")`).
 
 MAST's locator gives each file's S3 URL, and the file is read from S3. A stage that needs only the image's metadata (its
-footprint, WCS, epoch and band) reads the file's head, its ASDF tree: about 70 kB of a 200 MB file. A stage that needs
+footprint, WCS, epoch and band) reads a Roman file's head, its ASDF tree: about 70 kB of a 200 MB file. It reads a
+WFC3/IR exposure whole, since the file is only 16 MB. A stage that needs
 pixels reads the whole file into memory in 8 ranged requests at once, and nothing is written to disk. Within AWS's
 us-east-1, beside the archive, that takes about 1 s for a 200 MB file, which is held in memory only while the loader
 reads it. `CROWDPHOT_OFFLINE` forbids streaming, as it does every network access.
 
 **The same file throughout.** A file on MAST can be replaced, by a new calibration, between one stage and the next. An
-image streamed from MAST is identified by its size, the archive's MD5 of its content, and the three values in its
-metadata that say how it was made: `meta.sdf_software_version`, `meta.calibration_software_version` and
-`meta.ref_file.crds.context`. The first stage to use an image reads this identity from the file's head and records it in
+image streamed from MAST is identified by its size, the archive's MD5 of its content, and the values in its metadata
+that say how it was made ([How each image was made](@ref cli_image_provenance)). The first stage to use an image reads
+this identity from the file and records it in
 the run's image index (`<run>/images/<name>.toml`). Every later stage, and every other process, takes it from there
 without asking MAST, and uses its hash as the image's input, as a local file's content hash is. Each
 unit's record copies the three values, as it does a local Roman file's (`image_provenance`, [How each image was

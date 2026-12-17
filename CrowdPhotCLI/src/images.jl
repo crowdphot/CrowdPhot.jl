@@ -13,9 +13,9 @@ const LOADERS = ("roman", "wfc3ir", "generic_fits")
     images_settings(cfg) -> NamedTuple
 
 The `[images]` table: `list` (the list file, required), `source` (`"files"`, the default: the list's lines are paths;
-or `"mast"`: they are the file names of Roman WFI products, streamed from MAST's archive), `data_dir` (`""` without
-one; files only) and `loader` (`"auto"`, the default: each file's loader by its content; or a loader's name for every
-file; MAST's files are Roman's).  Each loader's own table (`[images.roman]`, `[images.wfc3ir]`,
+or `"mast"`: they are the names of files streamed from MAST's archive, Roman WFI or WFC3/IR), `data_dir` (`""` without
+one; files only) and `loader` (`"auto"`, the default: each file's loader by its content, or for a file on MAST by its
+name; or a loader's name for every file, one that streams with `"mast"`).  Each loader's own table (`[images.roman]`, `[images.wfc3ir]`,
 `[images.generic_fits]`) is that loader's to read.
 """
 function images_settings(cfg::Config)
@@ -24,12 +24,14 @@ function images_settings(cfg::Config)
     check_keys(t, "images", ("list", "source", "data_dir", "loader", LOADERS...))
     list = resolve_path(cfg, setting(t, "images", "list", String; required = true))
     source = setting(t, "images", "source", String; default = "files")
-    source in ("files", "mast") || cli_error("[images].source must be \"files\" (the list's lines are paths) or \"mast\" (they are the names of Roman WFI files on MAST), not $(repr(source))")
+    source in ("files", "mast") || cli_error("[images].source must be \"files\" (the list's lines are paths) or \"mast\" (they are the names of files on MAST), not $(repr(source))")
     dd = setting(t, "images", "data_dir", String; default = "")
     source == "mast" && !isempty(dd) && cli_error("[images].data_dir is for local files; with source = \"mast\" the list's lines are file names on MAST")
     loader = setting(t, "images", "loader", String; default = "auto")
     loader in ("auto", LOADERS...) || cli_error("[images].loader must be one of $(join(repr.(("auto", LOADERS...)), ", ")), not $(repr(loader))")
-    source == "mast" && !(loader in ("auto", "roman")) && cli_error("[images].loader = $(repr(loader)) can't read MAST's files, which are Roman's: \"auto\" or \"roman\"")
+    streaming = [String(k) for (k, m) in pairs(CrowdPhot.LOADERS) if CrowdPhot._streams(m)]
+    source == "mast" && !(loader in ("auto", streaming...)) &&
+        cli_error("[images].loader = $(repr(loader)) can't stream from MAST: \"auto\" or one of $(join(repr.(streaming), ", "))")
     for k in LOADERS
         haskey(t, k) && !(t[k] isa AbstractDict) && cli_error("[images.$k] must be a table")
     end
@@ -75,8 +77,8 @@ end
 
 # The path of a line of a MAST image list: `mast:` and the file's name, which is one name, without folders.
 function mast_path(line::AbstractString, list::AbstractString)
-    occursin(r"[/\\?&#\s]", line) && cli_error("[images].list $(repr(list)): $(repr(line)) is not a file's name; with source = \"mast\" each line is a Roman WFI file's name on MAST, such as r0105501001001001001_0001_wfi02_f213_cal.asdf")
-    return CrowdPhot.Roman.MAST_PREFIX * line
+    occursin(r"[/\\?&#\s]", line) && cli_error("[images].list $(repr(list)): $(repr(line)) is not a file's name; with source = \"mast\" each line is a file's name on MAST, such as r0105501001001001001_0001_wfi02_f213_cal.asdf or idho07guq_flt.fits")
+    return CrowdPhot.MAST.PREFIX * line
 end
 
 """
@@ -84,7 +86,7 @@ end
 
 Whether the image `im` can be read: its file exists, or it is streamed from MAST (whose files are found when read).
 """
-image_available(im::ImageEntry) = CrowdPhot.Roman.is_mast(im.path) || isfile(im.path)
+image_available(im::ImageEntry) = CrowdPhot.MAST.is_mast(im.path) || isfile(im.path)
 
 """
     find_image(images, s) -> Int

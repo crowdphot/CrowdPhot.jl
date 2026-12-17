@@ -339,7 +339,8 @@ function resolve_images!(s)
         md = if generic
             get!(() -> CrowdPhot.GenericFITS.load_metadata(im.path; generic_metadata_options(g)...), s.metadata, im.name)
         elseif wfc3
-            get!(() -> CrowdPhot.WFC3IR.load_metadata(im.path), s.metadata, im.name)
+            # a streamed file: its identity and URL from the run's index, when it has them, not from MAST
+            get!(() -> (CrowdPhot.MAST.is_mast(im.path) && use_mast_index!(s.run_dir, im); CrowdPhot.WFC3IR.load_metadata(im.path)), s.metadata, im.name)
         else
             roman_meta ? get!(() -> roman_metadata(s.run_dir, im), s.metadata, im.name) : nothing
         end

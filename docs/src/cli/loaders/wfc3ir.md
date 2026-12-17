@@ -180,10 +180,22 @@ cal.psf                         # each node scaled to STScI's encircled energy w
 cal.calibration.node_scale      # each node's factor
 ```
 
+A command-line run streams its images from MAST's archive with `[images].source = "mast"`, listing the files' names
+as they are ([Streaming from MAST](@ref cli_images_mast)). The loader reads each file over the network into memory
+instead of from disk, with the same results as from a local copy of it. In Julia, the path `mast:<file name>` names
+such a file. [`provenance`](@ref) gives the values that say how a file was made, `cal_ver`,
+`crds_ctx` and `opus_ver`, from its primary header.
+
+```julia
+im = WFC3IR.load_image("mast:idho07guq_flt.fits")
+WFC3IR.provenance("idho07guq_flt.fits").crds_ctx     # "hst_1339.pmap"
+```
+
 ```@docs
 recognizes
 load_metadata
 load_image
+provenance
 DQ_FLAGS
 DEFAULT_DQ_FLAGS
 band_limit

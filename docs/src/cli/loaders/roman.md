@@ -201,18 +201,21 @@ An unrecognized flag name raises an `ArgumentError` and lists the valid names.
 
 ## Files streamed from MAST
 
-A path `mast:<file name>` names a Roman WFI file in MAST's archive, read over HTTP into memory rather than from disk
-([Streaming from MAST](@ref cli_images_mast)): [`load_metadata`](@ref) reads the file's head (its ASDF tree),
-[`load_image`](@ref) the whole file, with the same results as from a local copy of it.
+A command-line run streams its images from MAST's archive with `[images].source = "mast"`, listing the files' names
+as they are ([Streaming from MAST](@ref cli_images_mast)). The loader reads each file over the network into memory
+instead of from disk, with the same results as from a local copy of it. In Julia, the path `mast:<file name>` names
+such a file. [`load_metadata`](@ref) reads only the file's head (its ASDF tree), and [`load_image`](@ref) the whole
+file.
 
 ```julia
 img = Roman.load_image("mast:r0105501001001001001_0001_wfi02_f213_cal.asdf")
-Roman.mast_identity("mast:r0105501001001001001_0001_wfi02_f213_cal.asdf").calibration_software_version   # "1.2.0"
+CrowdPhot.mast_identity("mast:r0105501001001001001_0001_wfi02_f213_cal.asdf").calibration_software_version   # "1.2.0"
 ```
 
-[`provenance`](@ref) gives the three values that say how a file was made (`sdf_software_version`,
-`calibration_software_version` and `crds_context`) for a local file, from its ASDF tree alone, or a `mast:` path, from
-its identity; the CLI copies them into each unit's record ([How each image was made](@ref cli_image_provenance)).
+[`provenance`](@ref) gives the three values that say how a file was made, `sdf_software_version`,
+`calibration_software_version` and `crds_context`. It reads them from a local file's ASDF tree alone, and for a `mast:`
+path from the identity the process read. The command line copies them into each unit's record ([How each image was
+made](@ref cli_image_provenance)).
 
 ## Public API
 
@@ -222,8 +225,6 @@ uniform_delta
 load_area
 load_metadata
 recognizes
-is_mast
-mast_identity
 provenance
 jansky_per_flux_unit
 abvega_offset

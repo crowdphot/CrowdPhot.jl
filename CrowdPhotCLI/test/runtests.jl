@@ -228,7 +228,9 @@ end
     _, f = scratch_run(MBASE * "data_dir = \"data\"\n")
     @test_throws "[images].data_dir is for local files" images_settings(load_config(f))
     _, f = scratch_run(MBASE * "loader = \"generic_fits\"\n")
-    @test_throws "can't read MAST's files" images_settings(load_config(f))
+    @test_throws "[images].loader = \"generic_fits\" can't stream from MAST: \"auto\" or one of \"roman\", \"wfc3ir\"" images_settings(load_config(f))
+    _, f = scratch_run(MBASE * "loader = \"wfc3ir\"\n")
+    @test images_settings(load_config(f)).loader == "wfc3ir"
     _, f = scratch_run(replace(BASE, "data_dir = \"data\"\n" => "source = \"s3\"\n"))
     @test_throws "[images].source must be" images_settings(load_config(f))
     @test images_settings(load_config(scratch_run(BASE)[2])).source == "files"
@@ -404,6 +406,23 @@ end
     rec = TOML.parsefile(image_index_file(run_dir, "r"))
     open(io -> TOML.print(io, Dict(k => v for (k, v) in merge(rec, Dict("sha256" => "planted")) if k != "provenance")), image_index_file(run_dir, "r"), "w")
     @test image_hash(run_dir, ImageEntry("r", r)) == "planted" && image_provenance(run_dir, "r") == prov
+    # a WFC3/IR file: its loader's values, from its primary header
+    w = joinpath(dir, "w_flt.fits")
+    FITSIO.FITS(w, "w") do g
+        write(g, zeros(Float32, 1); header = FITSIO.FITSHeader(["TELESCOP", "INSTRUME", "DETECTOR", "CAL_VER", "CRDS_CTX", "OPUS_VER"],
+                                                               ["HST", "WFC3", "IR", "3.7.3", "hst_1339.pmap", "HSTDP 2026_1"], fill("", 6)))
+        for n in ("SCI", "ERR", "DQ")
+            write(g, zeros(Float32, 2, 2); name = n)
+        end
+    end
+    wprov = Dict{String, Any}("cal_ver" => "3.7.3", "crds_ctx" => "hst_1339.pmap", "opus_ver" => "HSTDP 2026_1")
+    hw = image_hash(run_dir, ImageEntry("w", w))
+    @test image_provenance(run_dir, "w") == wprov && TOML.parsefile(image_index_file(run_dir, "w"))["loader"] == "wfc3ir"
+    # an index as PR #84 wrote one for a non-Roman file (an empty provenance, no loader): its hash stands, and the values
+    # are added
+    rec = TOML.parsefile(image_index_file(run_dir, "w"))
+    open(io -> TOML.print(io, merge(Dict(k => v for (k, v) in rec if k != "loader"), Dict("sha256" => "planted", "provenance" => Dict()))), image_index_file(run_dir, "w"), "w")
+    @test image_hash(run_dir, ImageEntry("w", w)) == "planted" && image_provenance(run_dir, "w") == wprov
     # another kind of file has none, nor does an image the run hasn't hashed
     f = joinpath(dir, "f.fits"); write(f, "pixels of f")
     image_hash(run_dir, ImageEntry("f", f))
@@ -416,10 +435,12 @@ end
     im = ImageEntry("r0105501001001001001_0001_wfi02_f213_cal", p)
     prov = (; sdf_software_version = "2026.4.2", calibration_software_version = "1.2.0", crds_context = "roman_0104.pmap")
     id = (; name = "r0105501001001001001_0001_wfi02_f213_cal.asdf", size = 208524877, md5 = "0d0f72acbfc09e82524bbe35f27c50db", prov...)
-    pinned = CrowdPhot.Roman.MAST_PINNED
+    pinned = CrowdPhot.MAST.PINNED
     try
         pinned[p] = id                                    # as the process read it from the file's head: no network here
         h = image_hash(run_dir, im)
+        # the hash a Roman file's identity had before the values depended on its loader: runs started then stay fresh
+        @test h == bytes2hex(CrowdPhotCLI.sha256(join((id.name, id.size, "md5:" * id.md5, id.sdf_software_version, id.calibration_software_version, id.crds_context), '\n')))
         rec = TOML.parsefile(image_index_file(run_dir, im.name))
         @test rec["path"] == p && rec["sha256"] == h && rec["md5"] == id.md5 && rec["size"] == id.size
         @test CrowdPhotCLI.image_provenance(run_dir, im.name) == Dict(string(k) => v for (k, v) in pairs(prov))
@@ -429,12 +450,12 @@ end
             @test image_hash(run_dir, im) == h && pinned[p] == id
         end
         # the S3 URL too, when the index has one
-        urls = CrowdPhot.Roman.MAST_URLS
+        urls = CrowdPhot.MAST.URLS
         @test !haskey(urls, p)
         rm(image_index_file(run_dir, im.name)); urls[p] = "https://s3/f.asdf"; image_hash(run_dir, im); delete!(urls, p)
         @test image_hash(run_dir, im) == h && pop!(urls, p) == "https://s3/f.asdf"
         # but not a presigned one (a file not yet in MAST's public bucket), which expires
-        signed = CrowdPhot.Roman.MAST_SIGNED; D = CrowdPhot.Roman.Dates          # Dates, without a test dependency
+        signed = CrowdPhot.MAST.SIGNED; D = CrowdPhot.MAST.Dates          # Dates, without a test dependency
         rm(image_index_file(run_dir, im.name)); signed[p] = ("https://s3/f.asdf?signed", D.now(D.UTC) + D.Hour(1))
         image_hash(run_dir, im); delete!(signed, p)
         @test !haskey(TOML.parsefile(image_index_file(run_dir, im.name)), "url")
@@ -463,8 +484,18 @@ end
         withenv("CROWDPHOT_OFFLINE" => "1") do
             @test_throws "image x: mast:x.asdf can't be read from MAST" image_hash(run_dir, ImageEntry("x", "mast:x.asdf"))
         end
+        # a WFC3/IR file: its loader's values, recorded by name and read back in its loader's order
+        w = "mast:idho07guq_flt.fits"; wim = ImageEntry("idho07guq_flt", w)
+        wprov = (; cal_ver = "3.7.3 (Jan-07-2026)", crds_ctx = "hst_1339.pmap", opus_ver = "HSTDP 2026_1")
+        pinned[w] = (; name = "idho07guq_flt.fits", size = 16600320, md5 = "646d688fda0867a34cc9d7d8377175f1", wprov...)
+        hw = image_hash(run_dir, wim)
+        @test CrowdPhotCLI.image_provenance(run_dir, wim.name) == Dict(string(k) => v for (k, v) in pairs(wprov))
+        wid = pop!(pinned, w)
+        withenv("CROWDPHOT_OFFLINE" => "1") do
+            @test image_hash(run_dir, wim) == hw && pinned[w] == wid
+        end
     finally
-        delete!(pinned, p); delete!(pinned, "mast:r0105501001001001001_0001_wfi02_f213_cal.ASDF")
+        delete!(pinned, p); delete!(pinned, "mast:r0105501001001001001_0001_wfi02_f213_cal.ASDF"); delete!(pinned, "mast:idho07guq_flt.fits")
     end
 end
 

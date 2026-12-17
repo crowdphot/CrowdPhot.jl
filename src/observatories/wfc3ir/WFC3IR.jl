@@ -12,6 +12,7 @@ module WFC3IR
 import FITSIO
 using ..CrowdPhot: image_name, _offline, _calibrate_nodes
 import ..CrowdPhot.GenericFITS
+import ..CrowdPhot.MAST
 import ..CrowdPhot.PSF
 import ..CrowdPhot.ReferenceData
 
@@ -49,6 +50,54 @@ const DEFAULT_DQ_FLAGS = (:SOFTERR, :DATALOST, :DETECTORPROB, :SATPIXEL, :BADZER
 # The header keywords of the epoch: the exposure's start (an MJD, UTC) plus half its length (s)
 const TIME_KEYS = (; band_key = "FILTER", time_key = nothing, start_time_key = "EXPSTART", exposure_time_key = "EXPTIME")
 
+"MAST's mission for HST files, whose locator finds them ([`CrowdPhot.MAST`](@ref))."
+const MAST_MISSION = "hst"
+
+"""
+The names of the files this loader streams from MAST: WFC3 calibrated exposures, `i<8 characters>_flt.fits`.  A
+WFC3/UVIS exposure's name matches too, and its header then says it isn't WFC3/IR.
+"""
+const MAST_NAME = r"^i[a-z0-9]{8}_flt\.fits$"i
+
+"The values that say how a WFC3/IR file was made, in the order [`provenance`](@ref) and a streamed file's identity give them."
+const PROVENANCE_KEYS = (:cal_ver, :crds_ctx, :opus_ver)
+
+# `f` applied to the file `path` opened: a local file, or one streamed from MAST, read whole into memory
+_open(f, path) = MAST.is_mast(path) ? FITSIO.FITS(f, _mast_bytes(path)) : FITSIO.FITS(f, path)
+
+# The values that say how the open file `f` was made, from its primary header
+function _provenance(f)
+    h = FITSIO.read_header(f[1])
+    card(k) = haskey(h, k) ? String(strip(string(h[k]))) : ""
+    return (; cal_ver = card("CAL_VER"), crds_ctx = card("CRDS_CTX"), opus_ver = card("OPUS_VER"))
+end
+
+"""
+    provenance(path) -> NamedTuple
+
+The three values in a WFC3/IR file's primary header that together say how it was made: `cal_ver` (`CAL_VER`, calwf3's
+version), `crds_ctx` (`CRDS_CTX`, the CRDS context it was calibrated with) and `opus_ver` (`OPUS_VER`, the pipeline's
+build), each `""` when the header lacks it.  `path` is a local file (its primary header alone is read) or
+`mast:<product name>` (from the identity the process pinned, [`CrowdPhot.MAST`](@ref)).
+"""
+provenance(path::AbstractString) = MAST.is_mast(path) ? NamedTuple{PROVENANCE_KEYS}(mast_identity(path)) : FITSIO.FITS(_provenance, path)
+
+# The whole file `path` streamed from MAST, in memory.  Its identity (size, the archive's MD5, provenance) is kept, or
+# checked against the one kept.  The whole file even for its metadata: a WFC3/IR exposure is 16 MB.
+function _mast_bytes(path)
+    r = MAST.fetch_file(path, MAST_MISSION)
+    MAST.pin!(path, MAST.file_identity(path, r.size, r.md5, FITSIO.FITS(_provenance, r.bytes)))
+    return r.bytes
+end
+
+# The identity of the file `path` (`mast:<product name>`): the one the process pinned, or read now.
+function mast_identity(path::AbstractString)
+    id = MAST.pinned(path)
+    id === nothing || return id
+    _mast_bytes(path)
+    return MAST.pinned(path)
+end
+
 """
     recognizes(path) -> Bool
 
@@ -57,14 +106,27 @@ Whether `path` is a WFC3/IR calibrated exposure: a FITS file whose primary heade
 one `SCI` per read; a drizzled one has no `ERR`).  Asked before the generic FITS loader, which reads any FITS image.
 """
 function recognizes(path::AbstractString)
-    GenericFITS.recognizes(path) || return false
-    FITSIO.FITS(path) do f
-        h = FITSIO.read_header(f[1])
-        card(k) = haskey(h, k) ? uppercase(strip(string(h[k]))) : ""
-        (card("TELESCOP") == "HST" && card("INSTRUME") == "WFC3" && card("DETECTOR") == "IR") || return false
+    MAST.is_mast(path) || GenericFITS.recognizes(path) || return false
+    _open(path) do f
+        _is_ir(f) || return false
         names = [uppercase(strip(string(get(FITSIO.read_header(f[i]), "EXTNAME", "")))) for i in 2:length(f)]
         return count(==("SCI"), names) == 1 && "ERR" in names && "DQ" in names
     end
+end
+
+# Whether the open file `f`'s primary header says WFC3/IR
+function _is_ir(f)
+    h = FITSIO.read_header(f[1])
+    card(k) = haskey(h, k) ? uppercase(strip(string(h[k]))) : ""
+    return card("TELESCOP") == "HST" && card("INSTRUME") == "WFC3" && card("DETECTOR") == "IR"
+end
+
+# A file streamed from MAST is given to this loader by its name alone, which a WFC3/UVIS exposure's matches too: its
+# header decides (a local file's loader is chosen by `recognizes`, which reads it)
+function _check_streamed(f, path)
+    MAST.is_mast(path) && !_is_ir(f) &&
+        throw(ArgumentError("$path is not a WFC3/IR exposure (its header says $(join(("$k = $(repr(strip(string(get(FITSIO.read_header(f[1]), k, "")))))" for k in ("INSTRUME", "DETECTOR")), ", "))); of HST's files, only WFC3/IR's stream from MAST"))
+    return nothing
 end
 
 """
@@ -78,7 +140,8 @@ Earth's center, 7000 km from HST at most), `instrument` and `detector` (`INSTRUM
 `"IR"`), and `meta` (the header).  [`load_image`](@ref) returns the same values.
 """
 function load_metadata(path::AbstractString)
-    FITSIO.FITS(path) do f
+    _open(path) do f
+        _check_streamed(f, path)
         return GenericFITS._metadata(f, GenericFITS._science_hdu(f, "SCI", path), path; TIME_KEYS..., strict = false)
     end
 end
@@ -135,7 +198,8 @@ function load_image(path::AbstractString; dq_flags = DEFAULT_DQ_FLAGS, mag_syste
     isempty(bad) || throw(ArgumentError("unknown WFC3/IR DQ flag$(length(bad) > 1 ? "s" : "") $(join(bad, ", ")); valid: $(join(sort!(collect(keys(DQ_FLAGS))), ", "))"))
     mask = reduce(|, (DQ_FLAGS[Symbol(k)] for k in dq_flags); init = zero(UInt16))
     set_name, set = ReferenceData.reference_set(:wfc3ir, reference_set)
-    FITSIO.FITS(path) do f
+    _open(path) do f
+        _check_streamed(f, path)
         md = GenericFITS._metadata(f, GenericFITS._science_hdu(f, "SCI", path), path; TIME_KEYS..., strict = true)
         md.band === nothing && throw(ArgumentError("$path has no band: its header has no FILTER"))
         md.to_sky === nothing && throw(ArgumentError("$path has no WCS in its SCI extension"))
@@ -299,7 +363,7 @@ function calibrate_psf(psf, img; radius::Real = NORM_RADIUS, reference_set::Unio
 end
 
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :recognizes, :load_metadata, :load_image, :band_limit, :default_psf, :encircled_energy, :calibrate_psf,
+    eval(Expr(:public, :recognizes, :load_metadata, :load_image, :provenance, :band_limit, :default_psf, :encircled_energy, :calibrate_psf,
               :DQ_FLAGS, :DEFAULT_DQ_FLAGS))
 end
 

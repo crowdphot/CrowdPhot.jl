@@ -90,8 +90,8 @@ Deleting `images/`, or one image's file in it, makes the
 next stage hash every file it reads again.
 
 An image streamed from MAST ([Streaming from MAST](@ref cli_images_mast)) is hashed by its identity instead: its name,
-size, the archive's MD5 of its content, and the three values that say how it was made (`sdf_software_version`,
-`calibration_software_version`, `ref_file.crds.context`), read from the file's head, with no download of the file. Its
+size, the archive's MD5 of its content, and the values that say how it was made ([How each image was
+made](@ref cli_image_provenance)), read from the file when a stage first uses it. Its
 `images/<image>.toml` records them, with the hash, and later stages take them from there. Its hash differs from the
 SHA-256 of the same bytes on disk, so moving a run's images between a disk and MAST makes its units stale. A file
 replaced on MAST after that is an error when it is next read: every read is checked against the recorded identity, and
@@ -103,8 +103,8 @@ read every image (`query`, `plan`): one exposure listed twice would count its me
 
 ### [How each image was made](@id cli_image_provenance)
 
-A unit's record also says how each Roman image it read was made, in a table `image_provenance` keyed by the image's
-name. It holds the three values in the file's metadata that together say so: `sdf_software_version`,
+A unit's record also says how each Roman or WFC3/IR image it read was made, in a table `image_provenance` keyed by
+the image's name. It holds the values in the file's metadata that together say so. For a Roman file they are `sdf_software_version`,
 `calibration_software_version` and `crds_context` (the file's `meta.ref_file.crds.context`, the context whose darks,
 flats and other references it was calibrated with), each `""` when the file lacks it:
 
@@ -117,12 +117,14 @@ sdf_software_version = "2026.4.2"
 
 The values come from the image's `images/<image>.toml`. For a local file they are read when the file is hashed, and
 kept there in a table `provenance`; an index file from before CrowdPhot recorded them keeps its hash, and gets them
-by reading only the file's ASDF tree. For a file streamed from MAST they are part of the identity already there.
-Images that aren't Roman files have no entry, and a unit that read none leaves the table out. In `query`, `photometry
+by reading only the file's ASDF tree. For a WFC3/IR file they are `cal_ver` (`CAL_VER`, calwf3's version), `crds_ctx`
+(`CRDS_CTX`, the CRDS context it was calibrated with) and `opus_ver` (`OPUS_VER`, the pipeline's build), from its
+primary header. For a file streamed from MAST they are part of the identity already there. Images whose loader records
+no such values (the generic FITS loader's) have no entry, and a unit that read none leaves the table out. In `query`, `photometry
 image`, `register` and `plan` the images are the unit's `image <name>` inputs; a `photometry joint` cell, whose inputs
 are its tiles, names the images its tiles fitted. The values are informational: they never make a unit stale, since a
-file made differently has a different hash already. In Julia, [`provenance`](@ref CrowdPhot.Roman.provenance) gives
-them for a file.
+file made differently has a different hash already. In Julia, [`CrowdPhot.provenance`](@ref) gives them for a
+file.
 
 The references CrowdPhot itself takes from CRDS are another matter, recorded apart, in the table `crds`: the `context`
 they come from, by default each file's own ([`[images.roman].crds_context`](@ref cli_roman_loader), whose value is

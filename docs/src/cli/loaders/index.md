@@ -73,10 +73,21 @@ loader recognizes is an error naming it. [`CrowdPhot.load_metadata`](@ref)`(path
 [`CrowdPhot.load_image`](@ref) call that loader's function, with each loader's options as a keyword named after it
 (`roman = (; area = :wcs)`). The command line's reading of an image is these functions with its tables.
 
+**Files on MAST.** A command-line run streams its images from MAST's archive with `[images].source = "mast"`,
+listing the files' names as they are ([Streaming from MAST](@ref cli_images_mast)). The Roman and WFC3/IR loaders can
+read such files. In Julia, the path `mast:<file name>` names one, and these functions read it over the network
+instead of from disk. Since the file isn't on disk to look at, its loader is chosen by the file's name
+([`CrowdPhot.mast_loader`](@ref)).
+
 ```@docs
 image_loader
 load_metadata
 load_image
 calibrate_psf
 image_name
+provenance
+mast_loader
+mast_identity
+MAST
+MAST.is_mast
 ```

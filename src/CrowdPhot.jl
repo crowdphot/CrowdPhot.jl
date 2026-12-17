@@ -24,9 +24,9 @@ export measure_star_shape, measure_star_shape_ref, measure_star_shapes, FlatWind
 export MultiPassPhotResult, fit_all_stars_multipass, fit_all_stars_simultaneous_multipass, to_table
 export CurveOfGrowth, curve_of_growth, encircled_energy, radius_at_energy, normalize, reference_cog
 # public, not exported: the catalog files' writer and reader (their methods are the Parquet2 extension's), and the
-# choice of an image's loader, and its calibration of a PSF
+# choice of an image's loader, its provenance and streaming from MAST, and its calibration of a PSF
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Expr(:public, :write_catalog, :read_catalog, :image_name, :image_loader, :load_metadata, :load_image, :calibrate_psf))
+    eval(Expr(:public, :write_catalog, :read_catalog, :image_name, :image_loader, :mast_loader, :mast_identity, :provenance, :MAST, :load_metadata, :load_image, :calibrate_psf))
 end
 
 include("correlation.jl")
@@ -55,6 +55,7 @@ include("catalogs.jl")
 # Observatory-specific code is grouped by observatory to keep
 # specialized code organized within their respective observatory submodules.
 include("observatories/common.jl")
+include("observatories/mast.jl")    # streaming from MAST: before the loaders that use it
 include("observatories/roman/Roman.jl")
 include("observatories/generic_fits/GenericFITS.jl")
 include("observatories/wfc3ir/WFC3IR.jl")   # after GenericFITS: it reads FITS files by its code
