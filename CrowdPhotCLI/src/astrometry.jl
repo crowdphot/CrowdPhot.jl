@@ -2,11 +2,12 @@
 # both read.
 
 const REFERENCE_KINDS = ("gaia_dr3", "gaia_dr4", "catalog", "mean", "image")
-const GAIA_DR3_KEYS = ("file", "epoch", "g_max", "ruwe_max", "isolation")
+const GAIA_DR3_KEYS = ("file", "source", "epoch", "g_max", "ruwe_max", "isolation")
 const GAIA_DR4_KEYS = (GAIA_DR3_KEYS..., "unreliable")
 
-# The Gaia references the fits take: each kind's keys and options type.
-const GAIA_REFERENCES = Dict("gaia_dr3" => (keys = GAIA_DR3_KEYS, type = GaiaDR3Reference), "gaia_dr4" => (keys = GAIA_DR4_KEYS, type = GaiaDR4Reference))
+# The Gaia references the fits take: each kind's keys and options type, and the sources `query` can fetch it from.
+const GAIA_REFERENCES = Dict("gaia_dr3" => (keys = GAIA_DR3_KEYS, type = GaiaDR3Reference, sources = ("s3", "tap")),
+                             "gaia_dr4" => (keys = GAIA_DR4_KEYS, type = GaiaDR4Reference, sources = ("flatiron",)))
 const ASTROMETRY_KEYS = string.(fieldnames(AstrometryOptions))
 
 """
@@ -31,10 +32,24 @@ function astrometry_reference(cfg::Config)
 end
 
 """
+    reference_source(kind, table) -> Union{Nothing, String}
+
+Where `query` is told to fetch the Gaia reference `kind` from: its table's `source`, checked, or `nothing` when unset.
+"""
+function reference_source(kind, table)
+    source = setting(table, "astrometry.reference.$kind", "source", String)
+    source === nothing && return nothing
+    haskey(table, "file") && cli_error("[astrometry.reference.$kind] has both file and source: file is the catalog itself, and source is where query fetches it from; set one of them")
+    valid = GAIA_REFERENCES[kind].sources
+    source in valid || cli_error("[astrometry.reference.$kind].source must be $(join(repr.(valid), " or ")), not $(repr(source))")
+    return source
+end
+
+"""
     astrometry_settings(cfg, stage_table; defaults = Dict()) -> Union{Nothing, NamedTuple}
 
 The astrometry a stage fits, or `nothing` without a reference: `reference` (`GaiaDR3Reference` or `GaiaDR4Reference`,
-the reference's keys but its `file`), `catalog` (the reference's file, or `query`'s output folder, `from_query`), and `options`
+the reference's keys but its `file` and `source`), `catalog` (the reference's file, or `query`'s output folder, `from_query`), and `options`
 (`AstrometryOptions`: the stage's `defaults`, then `[astrometry]`'s keys, then the stage's `[<stage>.astrometry]` over
 single keys: `register`'s `max_order` is 5, say), with `record`,
 both as the stage records them, and `query`, the command that runs `query` on this configuration (for messages).  So far the fits take a Gaia reference (DR3 or DR4) only.
@@ -51,7 +66,8 @@ function astrometry_settings(cfg::Config, stage_table::AbstractString; defaults:
     kind, rt = ref
     haskey(GAIA_REFERENCES, kind) || cli_error("[astrometry.reference.$kind] is planned, not supported yet: the astrometric fits take [astrometry.reference.gaia_dr4] or [astrometry.reference.gaia_dr3]")
     check_keys(rt, "astrometry.reference.$kind", GAIA_REFERENCES[kind].keys)
-    reference = _read_options(GAIA_REFERENCES[kind].type, Dict{String, Any}(k => v for (k, v) in rt if k != "file"), "astrometry.reference.$kind")
+    reference_source(kind, rt)
+    reference = _read_options(GAIA_REFERENCES[kind].type, Dict{String, Any}(k => v for (k, v) in rt if k ∉ ("file", "source")), "astrometry.reference.$kind")
     # each table read alone first, so a bad key or value is reported in the table that has it
     base = Dict{String, Any}(top === nothing ? () : (k => v for (k, v) in top if k != "reference"))
     _read_options(AstrometryOptions, base, "astrometry")

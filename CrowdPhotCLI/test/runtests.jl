@@ -887,7 +887,7 @@ end
 
 @testset "query" begin
     cat, request, queries = fake_gaia()
-    QBASE = replace(BASE, "data_dir = \"data\"\n" => "data_dir = \"data\"\nloader = \"generic_fits\"\n") * "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n"
+    QBASE = replace(BASE, "data_dir = \"data\"\n" => "data_dir = \"data\"\nloader = \"generic_fits\"\n") * "[astrometry.reference.gaia_dr3]\nsource = \"tap\"\ng_max = 20.0\n"
     dir, file = scratch_run(QBASE * "[query]\nmargin = 0.5\n"; images = ["a.fits", "b.fits"])
     tan_image(joinpath(dir, "data", "a.fits"), 268.6, -28.6)
     tan_image(joinpath(dir, "data", "b.fits"), 268.62, -28.58)
@@ -951,14 +951,25 @@ end
         @test rec["options"]["query"] == Dict("level" => 10, "where" => "phot_g_mean_mag < 18", "area" => Dict("cone" => [268.6, -28.6, 1.5]))
         @test isempty(rec["inputs"]) && occursin("AND (phot_g_mean_mag < 18)", queries[end]) && rec["warnings"] == ["[query].margin has no effect: [query].area is set, and the margin is around the images' footprints"]
         @test read_catalog(joinpath(out, "catalog.parquet"))[2]["where"] == "phot_g_mean_mag < 18"
+        # where without a source takes the TAP service, the one that can apply it; the source itself makes nothing stale
+        write(file, replace(QBASE, "source = \"tap\"\n" => "") * "[query]\nwhere = \"phot_g_mean_mag < 18\"\narea = {cone = [268.6, -28.6, 1.5]}\n")
+        code, text = runq()
+        @test code == 0 && occursin("1 already finished", text)
+        rm(out; recursive = true)
+        code, text = runq()
+        @test code == 0 && occursin("from the TAP service, which [query].where needs", text) && finished_record(out)["query"]["source"] == "tap"
         write(file, QBASE * "[query]\narea = {polygon = [[268.5, -28.7], [268.7, -28.7], [268.7, -28.5]]}\n")
         code, text = runq("--rerun-stale")
         @test code == 0 && finished_record(out)["options"]["query"]["area"]["polygon"] == [[268.5, -28.7], [268.7, -28.7], [268.7, -28.5]]
         # what query refuses
-        for (toml, msg) in ((replace(QBASE, "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n" => ""), "the run has no reference"),
-                            (replace(QBASE, "g_max = 20.0" => "file = \"gaia.parquet\""), "that file is the catalog"),
-                            (replace(QBASE, "gaia_dr3]\ng_max = 20.0" => "catalog]\nfile = \"c.parquet\""), "[astrometry.reference.catalog] has nothing to fetch"),
+        for (toml, msg) in ((replace(QBASE, "[astrometry.reference.gaia_dr3]\nsource = \"tap\"\ng_max = 20.0\n" => ""), "the run has no reference"),
+                            (replace(QBASE, "source = \"tap\"\ng_max = 20.0" => "file = \"gaia.parquet\""), "that file is the catalog"),
+                            (replace(QBASE, "gaia_dr3]\nsource = \"tap\"\ng_max = 20.0" => "catalog]\nfile = \"c.parquet\""), "[astrometry.reference.catalog] has nothing to fetch"),
                             (replace(QBASE, "g_max" => "gmax"), "unknown key [astrometry.reference.gaia_dr3].gmax"),
+                            (replace(QBASE, "\"tap\"" => "\"esa\""), "[astrometry.reference.gaia_dr3].source must be \"s3\" or \"tap\""),
+                            (replace(QBASE, "\"tap\"" => "\"s3\"") * "[query]\nwhere = \"ruwe < 1.4\"\n", "set source = \"tap\", or leave source out"),
+                            (QBASE * "[query]\ncache = \"c\"\n", "the TAP service gives none"),
+                            (replace(QBASE, "source = \"tap\"\n" => "") * "[query]\nwhere = \"ruwe < 1.4\"\ncache = \"c\"\n", "which [query].where needs, gives none"),
                             (QBASE * "[query]\nlevel = 13\n", "[query].level must be 0 to 12"),
                             (QBASE * "[query]\narea = {cone = [1, 2]}\n", "[query.area].cone must be [ra, dec, radius]"),
                             (QBASE * "[query]\narea = {cone = [1, 2, 3], polygon = [[1, 2]]}\n", "[query.area].cone and [query.area].polygon make the same choice"),
@@ -978,10 +989,64 @@ end
         # check reads query's settings when the run uses it, and not otherwise
         code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
         @test occursin("[query]:\n  its settings: ok", text)
-        write(file, replace(QBASE, "[astrometry.reference.gaia_dr3]\ng_max = 20.0\n" => ""))
+        write(file, replace(QBASE, "[astrometry.reference.gaia_dr3]\nsource = \"tap\"\ng_max = 20.0\n" => ""))
         code, text = capture(() -> CrowdPhotCLI.main(["check", file]))
         @test code == 0 && !occursin("[query]", text)
     end
+end
+
+@testset "query Gaia DR3 from S3" begin
+    cat, tap, _ = fake_gaia()
+    # a fake S3 copy: one file, in one part, of the level-4 pixel holding the catalog's center, and the index
+    p29 = [(x = sky_vector(r, d); healpix_pixel(29, x[3], atan(x[2], x[1]))) for (r, d) in zip(cat["ra"], cat["dec"])]
+    s3 = mktempdir()
+    for p in unique(p29 .>> 50)
+        k = filter(k -> p29[k] >> 50 == p, sortperm(p29))
+        mkpath(joinpath(s3, "dataset", "Norder=4", "Dir=0"))
+        write_catalog(joinpath(s3, "dataset", "Norder=4", "Dir=0", "Npix=$p.parquet"), ["_healpix_29" => p29[k]; [c => cat[c][k] for c in GAIA_DR3_COLUMNS]]; statistics = ["_healpix_29"])
+    end
+    write(joinpath(s3, "partition_info.csv"), "Norder,Npix\n" * join("4,$p\n" for p in 0:3071))
+    down = Ref(false)
+    function request(url; method = "GET", headers = [])
+        down[] && throw(TAPError("$url: HTTP 403", false))
+        body = read(joinpath(s3, replace(first(split(url, '?')), CrowdPhot.Sky.GAIA_DR3_S3.url * "/" => "")))
+        h = Dict("etag" => "\"v1\"", "content-length" => string(length(body)), "x-amz-checksum-crc32" => CrowdPhot.Sky.Base64.base64encode(hex2bytes(CrowdPhot.Sky._crc32(body))))
+        return (; headers = h, body)
+    end
+    QBASE = replace(BASE, "data_dir = \"data\"\n" => "data_dir = \"data\"\nloader = \"generic_fits\"\n") * "[astrometry.reference.gaia_dr3]\n"
+    dir, file = scratch_run(QBASE; images = ["a.fits"])
+    tan_image(joinpath(dir, "data", "a.fits"), 268.6, -28.6)
+    runq(args...) = capture(() -> CrowdPhotCLI.main(["query", file, args...]))
+    out = joinpath(dir, "run", "query", "gaia_dr3")
+    with_hook(CrowdPhotCLI.S3_REQUEST, request) do
+        code, text = runq()
+        @test code == 0 && occursin("query: 1 finished", text)
+        s3cols, meta = read_catalog(joinpath(out, "catalog.parquet"))
+        rec = finished_record(out)
+        @test meta["source"] == "s3" && meta["service"] == CrowdPhot.Sky.GAIA_DR3_S3.url && meta["epoch"] == "2016.0"
+        @test rec["query"]["source"] == "s3" && all(f -> f["etag"] == "\"v1\"", rec["query"]["files"]) && !haskey(rec["options"]["query"], "source")
+        @test isdir(joinpath(dir, "run", "query", "cache", "gaia_dr3", "partition_info.csv"))
+        # the TAP service gives the same catalog, and changing the source leaves the query finished
+        write(file, QBASE * "source = \"tap\"\n")
+        code, text = runq()
+        @test code == 0 && occursin("1 already finished", text)
+        rm(out; recursive = true)
+        code, text = with_hook(() -> runq(), CrowdPhotCLI.TAP_REQUEST, tap)
+        tapcols, meta = read_catalog(joinpath(out, "catalog.parquet"))
+        @test code == 0 && meta["source"] == "tap" && !isempty(tapcols.source_id) && isequal(tapcols, s3cols)
+        # S3 failing says what can be done; a shared cache has a folder for each release
+        rm(out; recursive = true)
+        down[] = true
+        write(file, QBASE * "[query]\ncache = \"shared\"\n")
+        code, text = runq()
+        @test code == 1 && occursin("set [astrometry.reference.gaia_dr3].source = \"tap\"", text)
+        down[] = false
+        code, text = runq()
+        @test code == 0 && isdir(joinpath(dir, "shared", "gaia_dr3", "partition_info.csv"))
+    end
+    # the reference's own file is not fetched from anywhere
+    write(file, QBASE * "file = \"g.parquet\"\nsource = \"s3\"\n")
+    @test_throws "has both file and source" CrowdPhotCLI.astrometry_settings(load_config(file), "photometry.image")
 end
 
 @testset "query Gaia DR4" begin
@@ -1027,7 +1092,7 @@ end
         @test code == 0 && occursin("1 already finished", text) && isempty(fetched)
         write(file, QBASE * "[query]\nmargin = 0.6\ncache = \"shared\"\n")
         code, text = runq("--rerun-stale")
-        @test code == 0 && isfile(joinpath(dir, "shared", "_MD5SUM.txt")) && !isempty(fetched)
+        @test code == 0 && isfile(joinpath(dir, "shared", "gaia_dr4", "_MD5SUM.txt")) && !isempty(fetched)
         # a catalog of another release than its reference's is an error, whichever way round; one that doesn't say is read
         a(kind, catalog) = (; kind, catalog, from_query = false)
         f = joinpath(out, "catalog.parquet")
@@ -1039,7 +1104,7 @@ end
         # what query refuses for DR4
         for (toml, msg) in ((QBASE * "[query]\nwhere = \"ruwe < 1.4\"\n", "Gaia DR4 is read from files"),
                             (QBASE * "[query]\nlevel = 5\n", "[query].level must be 6 to 12 for Gaia DR4"),
-                            (replace(QBASE, "gaia_dr4" => "gaia_dr3") * "[query]\ncache = \"c\"\n", "[query].cache is where Gaia DR4's files are kept"))
+                            (QBASE * "source = \"tap\"\n", "[astrometry.reference.gaia_dr4].source must be \"flatiron\""))
             write(file, toml)
             code, text = runq()
             @test code == 1 && occursin(msg, text)

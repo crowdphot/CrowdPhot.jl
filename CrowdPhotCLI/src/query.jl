@@ -1,12 +1,15 @@
 # The `query` stage (docs/src/cli/query.md): the astrometric reference's catalog for the run's area, fetched by
-# CrowdPhot.Sky (Gaia DR3 from a TAP service, Gaia DR4 from a mirror of its bulk download) and written as a Parquet
-# file in row groups of whole HEALPix pixels.
+# CrowdPhot.Sky (Gaia DR3 from a public bucket of Amazon S3 or a TAP service, Gaia DR4 from a mirror of its bulk download)
+# and written as a Parquet file in row groups of whole HEALPix pixels.
 
 const QUERY_KEYS = ("area", "margin", "level", "where", "concurrency", "cache")
 const CATALOG_VERSION = 1
 
 "The function that runs one TAP query (`CrowdPhot.Sky.tap_request`); the tests put a fake service here."
 const TAP_REQUEST = Ref{Any}(tap_request)
+
+"The function that makes one request of Gaia DR3's S3 bucket (`CrowdPhot.Sky.s3_request`); the tests put a fake bucket here."
+const S3_REQUEST = Ref{Any}(CrowdPhot.Sky.s3_request)
 
 "The function that downloads one file of Gaia DR4's mirror (`CrowdPhot.Sky.download_file`); the tests put a fake mirror here."
 const DR4_DOWNLOAD = Ref{Any}(CrowdPhot.Sky.download_file)
@@ -63,10 +66,14 @@ function query_settings(cfg::Config)
     where = setting(t, "query", "where", String)
     where !== nothing && isempty(strip(where)) && cli_error("[query].where is empty: leave it out for no condition")
     dr4 && where !== nothing && cli_error("[query].where is an ADQL condition for a TAP service; Gaia DR4 is read from files, so cut it with the reference's own keys instead")
+    # the source: the one asked for, or one that can do what [query] asks
+    source = reference_source(kind, rt)
+    source == "s3" && where !== nothing && cli_error("[query].where is an ADQL condition, which [astrometry.reference.$kind].source = \"s3\" can't apply: set source = \"tap\", or leave source out")
+    source = something(source, dr4 ? "flatiron" : where === nothing ? "s3" : "tap")
     cache = setting(t, "query", "cache", String)
-    !dr4 && cache !== nothing && cli_error("[query].cache is where Gaia DR4's files are kept; Gaia DR3 is queried from a TAP service and keeps none")
-    cache = dr4 ? (cache === nothing ? joinpath(run_dir(cfg), "query", "cache", kind) : resolve_path(cfg, cache)) : nothing
-    concurrency = setting(t, "query", "concurrency", Int; default = dr4 ? 2 : 4)
+    source == "tap" && cache !== nothing && cli_error("[query].cache is where downloaded files are kept, and the TAP service$(where === nothing ? "" : ", which [query].where needs,") gives none: leave it out")
+    cache = source == "tap" ? nothing : joinpath(cache === nothing ? joinpath(run_dir(cfg), "query", "cache") : resolve_path(cfg, cache), kind)
+    concurrency = setting(t, "query", "concurrency", Int; default = (s3 = 8, tap = 4, flatiron = 2)[Symbol(source)])
     concurrency >= 1 || cli_error("[query].concurrency must be at least 1, not $concurrency")
     options = Dict{String, Any}("level" => level)
     where === nothing || (options["where"] = where)
@@ -79,7 +86,7 @@ function query_settings(cfg::Config)
         options["margin"] = margin
         loader = _footprint_settings(cfg)
     end
-    return (; kind, level, margin, where, concurrency, cache, shape, loader), Dict{String, Any}("query" => options)
+    return (; kind, source, level, margin, where, concurrency, cache, shape, loader), Dict{String, Any}("query" => options)
 end
 
 # Whether the run uses `query`: it has a [query] table, or a Gaia reference that is not a file of its own.
@@ -166,37 +173,41 @@ function query_run(ctx, u, dir)
                     "the polygon $(join(("($r, $d)" for (r, d) in zip(s.shape.ra, s.shape.dec)), ", "))"
     end
     started = Dates.now(Dates.UTC)
-    s.kind == "gaia_dr4" && return _query_dr4_run(s, area, area_text, area_record, started, dir)
-    r = query_gaia_dr3(area; s.level, s.where, s.concurrency, request = TAP_REQUEST[])
+    r, about, record = _query_source(Val(Symbol(s.source)), s, area)
     groups = gaia_row_groups(r.columns.source_id)
-    meta = Dict{String, String}("catalog" => s.kind, "format_version" => string(CATALOG_VERSION), "service" => r.service.url, "table" => r.service.table,
-                                "area" => area_text, "healpix_level" => string(s.level), "rows" => string(r.rows), "queried" => _iso(started),
-                                "epoch" => string(CrowdPhot.Sky.GAIA_DR3_EPOCH), "row_groups" => _json_groups(groups))
-    s.where === nothing || (meta["where"] = s.where)
+    epoch = s.kind == "gaia_dr4" ? CrowdPhot.Sky.GAIA_DR4_EPOCH : CrowdPhot.Sky.GAIA_DR3_EPOCH
+    meta = merge(Dict{String, String}("catalog" => s.kind, "format_version" => string(CATALOG_VERSION), "source" => s.source, "area" => area_text,
+                                      "healpix_level" => string(s.level), "rows" => string(r.rows), "queried" => _iso(started), "epoch" => string(epoch),
+                                      "row_groups" => _json_groups(groups)), about)
     write_catalog(joinpath(dir, "catalog.parquet"), r.columns; r.units, meta, row_groups = [g.rows for g in groups], statistics = ["source_id"])
     @info "query: $(r.rows) sources in $(length(groups)) row groups"
-    q = Dict{String, Any}("catalog" => s.kind, "format_version" => CATALOG_VERSION, "service" => r.service.url, "table" => r.service.table,
-                          "healpix_level" => s.level, "area" => area_record, "rows" => r.rows, "queried" => _iso(started), "row_groups" => length(groups),
-                          "adql" => Dict{String, Any}("count" => r.adql.count, "fetch" => r.adql.fetch),
-                          "ranges" => [[a, b, n] for (a, b, n) in r.ranges])
-    s.where === nothing || (q["where"] = s.where)
-    return Dict{String, Any}("query" => q)
+    return Dict{String, Any}("query" => merge(Dict{String, Any}("catalog" => s.kind, "format_version" => CATALOG_VERSION, "source" => s.source, "healpix_level" => s.level,
+                                                                "area" => area_record, "rows" => r.rows, "queried" => _iso(started), "row_groups" => length(groups)), about, record))
 end
 
-# Gaia DR4, from its mirror's files: the catalog as DR3's is written (row groups of whole pixels, `source_id`
-# statistics), and the files it came from recorded with their MD5 sums from the mirror's index.
-function _query_dr4_run(s, area, area_text, area_record, started, dir)
-    r = query_gaia_dr4(area; cache = s.cache, s.level, s.concurrency, download = DR4_DOWNLOAD[])
-    groups = gaia_row_groups(r.columns.source_id)
-    meta = Dict{String, String}("catalog" => s.kind, "format_version" => string(CATALOG_VERSION), "service" => r.mirror.url,
-                                "area" => area_text, "healpix_level" => string(s.level), "rows" => string(r.rows), "queried" => _iso(started),
-                                "epoch" => string(CrowdPhot.Sky.GAIA_DR4_EPOCH), "row_groups" => _json_groups(groups))
-    write_catalog(joinpath(dir, "catalog.parquet"), r.columns; r.units, meta, row_groups = [g.rows for g in groups], statistics = ["source_id"])
-    @info "query: $(r.rows) sources in $(length(groups)) row groups"
-    q = Dict{String, Any}("catalog" => s.kind, "format_version" => CATALOG_VERSION, "service" => r.mirror.url, "index" => r.mirror.index,
-                          "healpix_level" => s.level, "area" => area_record, "rows" => r.rows, "queried" => _iso(started), "row_groups" => length(groups),
-                          "files" => [Dict{String, Any}("path" => f.path, "md5" => f.md5, "rows" => f.rows) for f in r.files])
-    return Dict{String, Any}("query" => q)
+# The catalog from one source: its result, and what is recorded of where it came from, as strings for both the
+# catalog's metadata and the record, and for the record only.
+function _query_source(::Val{:tap}, s, area)
+    s.where === nothing || @info "query: from the TAP service, which [query].where needs"
+    r = query_gaia_dr3(area; s.level, s.where, s.concurrency, request = TAP_REQUEST[])
+    about = Dict("service" => r.service.url, "table" => r.service.table)
+    s.where === nothing || (about["where"] = s.where)
+    return r, about, Dict{String, Any}("adql" => Dict{String, Any}("count" => r.adql.count, "fetch" => r.adql.fetch), "ranges" => [[a, b, n] for (a, b, n) in r.ranges])
+end
+
+function _query_source(::Val{:s3}, s, area)
+    r = try
+        query_gaia_dr3_s3(area; s.cache, s.level, s.concurrency, request = S3_REQUEST[])
+    catch err
+        err isa CrowdPhot.Sky.TAPError || rethrow()
+        cli_error("Gaia DR3 could not be read from its Amazon S3 bucket: $(err.msg). The parts already downloaded are kept, so running query again goes on from there; or set [astrometry.reference.$(s.kind)].source = \"tap\" to use MAST's TAP service")
+    end
+    return r, Dict("service" => r.bucket.url), Dict{String, Any}("index" => r.bucket.index, "files" => [Dict{String, Any}("path" => f.path, "etag" => f.etag, "rows" => f.rows) for f in r.files])
+end
+
+function _query_source(::Val{:flatiron}, s, area)
+    r = query_gaia_dr4(area; s.cache, s.level, s.concurrency, download = DR4_DOWNLOAD[])
+    return r, Dict("service" => r.mirror.url), Dict{String, Any}("index" => r.mirror.index, "files" => [Dict{String, Any}("path" => f.path, "md5" => f.md5, "rows" => f.rows) for f in r.files])
 end
 
 register_stage!(Stage(name = "query", table = "query", used = query_used, settings = query_settings,

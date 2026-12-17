@@ -13,7 +13,7 @@ using CrowdPhot.Joint: JointLoopOptions, JointFitOptions, JointDetectionOptions,
 using CrowdPhot.PSF: write_stpsf, shift_nodes
 using CrowdPhot.Astrometry: AstrometryOptions, GaiaDR3Reference, GaiaDR4Reference, RegisterOptions, fit_image_astrometry, register_images, corrected_to_sky, write_astrometry, read_astrometry
 using CRDSClient: CRDSError, CRDSOfflineError, CRDSLookupError, get_references, flatten_header, resolve_context, default_mode
-using CrowdPhot.Sky: SkyArea, SkyCone, SkyPolygon, footprint_polygon, healpix_cover, query_gaia_dr3, query_gaia_dr4, gaia_pixel, gaia_source_range, gaia_source_ranges, tap_request, sky_errors
+using CrowdPhot.Sky: SkyArea, SkyCone, SkyPolygon, footprint_polygon, healpix_cover, query_gaia_dr3, query_gaia_dr3_s3, query_gaia_dr4, gaia_pixel, gaia_source_range, gaia_source_ranges, tap_request, sky_errors
 import Dates
 import KernelAbstractions
 using LinearAlgebra: BLAS, cross, normalize

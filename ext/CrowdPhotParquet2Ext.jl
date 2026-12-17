@@ -108,6 +108,14 @@ function CrowdPhot.read_catalog(path::AbstractString; ranges::Union{Nothing, Pai
     none() = (s = Tables.schema(ds); NamedTuple{s.names}(Tuple(Vector{T}(undef, 0) for T in s.types)))
     rs = [(a, b) for (a, b) in rs if a < b]            # [a, a) holds nothing
     isempty(rs) && return pick(none()), meta
+    groups = _groups(ds, column, rs)
+    isempty(groups) && return pick(none()), meta
+    parts = [map(collect, Tables.columntable(g)) for g in groups]
+    return pick(map((cs...) -> reduce(vcat, collect(cs)), parts...)), meta
+end
+
+# The row groups that can hold a row with `column` in one of the ranges [a, b) of `rs`.
+function _groups(ds, column, rs)
     # a group can hold a row in [a, b) unless its statistics say otherwise; a group without them (or with NaN bounds,
     # which compare false with everything) is read
     unknown(v) = v === nothing || (v isa AbstractFloat && isnan(v))
@@ -116,10 +124,22 @@ function CrowdPhot.read_catalog(path::AbstractString; ranges::Union{Nothing, Pai
         (unknown(s.min) || unknown(s.max)) && return true
         return any(((a, b),) -> s.min < b && s.max >= a, rs)
     end
-    groups = filter(wanted, Parquet2.rowgroups(ds))
-    isempty(groups) && return pick(none()), meta
-    parts = [map(collect, Tables.columntable(g)) for g in groups]
-    return pick(map((cs...) -> reduce(vcat, collect(cs)), parts...)), meta
+    return filter(wanted, collect(Parquet2.rowgroups(ds)))
+end
+
+function CrowdPhot._read_catalog_bytes(load!, n::Integer; ranges::Pair{<:AbstractString}, columns)
+    buf = Vector{UInt8}(undef, n)                       # memory only where it is written
+    buf[1:4] .= codeunits("PAR1")                       # the file's first bytes, which Parquet2 checks
+    load!(buf, [(n - 7, n)])                            # the footer's length and the closing PAR1
+    buf[(n - 3):n] == codeunits("PAR1") || throw(ArgumentError("not a Parquet file"))
+    len = Int(ltoh(only(reinterpret(UInt32, buf[(n - 7):(n - 4)]))))
+    load!(buf, [(n - 7 - len, n)])
+    ds = Parquet2.Dataset(buf)
+    groups = _groups(ds, first(ranges), last(ranges))
+    load!(buf, [(Parquet2.startindex(c), Parquet2.endindex(c)) for g in groups for c in (Parquet2.Column(g, name) for name in columns)])
+    column(name, T) = reduce(vcat, [collect(Parquet2.load(g, name)) for g in groups]; init = T[])
+    types = Dict(zip(Tables.schema(ds).names, Tables.schema(ds).types))
+    return NamedTuple{Tuple(Symbol.(columns))}(Tuple(column(c, types[Symbol(c)]) for c in columns))
 end
 
 end # module
