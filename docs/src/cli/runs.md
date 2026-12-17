@@ -125,7 +125,7 @@ file made differently has a different hash already. In Julia, [`provenance`](@re
 them for a file.
 
 The references CrowdPhot itself takes from CRDS are another matter, recorded apart, in the table `crds`: the `context`
-they come from, by default the newest ([`[images.roman].crds_context`](@ref cli_roman_loader), whose value is
+they come from, by default each file's own ([`[images.roman].crds_context`](@ref cli_roman_loader), whose value is
 `context_requested`), and the name of each file (`epsf`, `apcorr`, `area`, `abvegaoffset`) the unit used. `photometry
 image` records one such table; a `photometry joint` cell records one per image, by name:
 
@@ -133,7 +133,7 @@ image` records one such table; a `photometry joint` cell records one per image, 
 [crds.r0105501001001001001_0001_wfi02_f213_cal]
 apcorr = "roman_wfi_apcorr_0019.asdf"
 context = "roman_0104.pmap"
-context_requested = "latest"
+context_requested = "file"
 ```
 
 ## [What makes a unit stale](@id cli_stale_rules)
