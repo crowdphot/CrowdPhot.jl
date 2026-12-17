@@ -190,6 +190,10 @@ end
         # all the ranges of a whole-file read refused together: one new URL for them all
         f.valid_from = f.asks + 1; a = f.asks
         @test _mast_fetch(p) == read(local_path) && f.asks == a + 1
+        # refused when the URL another range got meanwhile has expired too: a new one, not that one
+        f.valid_from = f.asks + 1; a = f.asks
+        stale = SIGNED[p][1]; SIGNED[p] = (replace(stale, r"n=\d+$" => "n=0"), Dates.now(Dates.UTC) + Minute(1))
+        @test CrowdPhot.MAST.read_range!(zeros(UInt8, 10), p, CrowdPhot.Roman.MAST_MISSION, stale, 0, 9).size == filesize(local_path) && f.asks == a + 1
         # refused also at the URL just given: MAST doesn't give the file
         @test_throws "also at the URL MAST's locator gave just now" mast_identity(missing_file)
         # the locator's times, in UTC

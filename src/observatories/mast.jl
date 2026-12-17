@@ -153,7 +153,7 @@ Base.write(io::_Clip, x::UInt8) = (io.n < length(io.out) && (io.out[io.n += 1] =
 The bytes `a:b` (0-based, inclusive; `b` clipped to the file's end) of the file `path` at the URL `u` (one read's, so
 that its ranges share it), written in place into `buf[a+1:b+1]`.  Returns the file's size and the archive's MD5 of it.
 When S3 refuses the URL (a presigned one expired, or the file moved from MAST's archive to its public bucket), the
-locator is asked again, once.
+range is read at the URL another range has got since, or at a new one from the locator.
 """
 function read_range!(buf::Vector{UInt8}, path, mission, u, a::Integer, b::Integer)
     out = view(buf, (a + 1):(b + 1))
@@ -164,7 +164,11 @@ function read_range!(buf::Vector{UInt8}, path, mission, u, a::Integer, b::Intege
         r, io.n
     end
     r, n = fetch_range(u)
-    r.status == 403 && ((r, n) = fetch_range(_refresh_url(path, mission, u)))
+    for _ in 1:2            # the first may give a URL another range got, which has expired since; the second then a new one
+        r.status == 403 || break
+        u = _refresh_url(path, mission, u)
+        r, n = fetch_range(u)
+    end
     r.status == 206 || throw(ArgumentError("$path: S3 answered $(r.status) to a request for bytes $a-$b" *
                                            (r.status == 403 ? ", also at the URL MAST's locator gave just now: MAST doesn't give the file" : "")))
     h = Dict(lowercase(k) => v for (k, v) in r.headers)
