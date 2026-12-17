@@ -25,8 +25,10 @@ writing a tool that reads a run's outputs, or working on CrowdPhot.
   waits one interval (60 seconds; the holder increments its counter every 15), and reads it again: if it changed,
   another unit is working and this one skips the output; if not, the other unit died, and this one takes over the
   claim, deletes the dead unit's temporary folder, and does the work. A file that a crash left empty or cut short is
-  judged the same way. Claims found are waited on together, one interval for all of them. This compares no clocks and
-  reads no file metadata. A unit that finishes or fails removes its file. A unit that is interrupted or cancelled
+  judged the same way. Claims found are waited on together, one interval for all of them, and only after the
+  process has tried its other outputs: the work on a claimed output may be what stopped the unit that claimed it (it ran
+  out of memory, say), so it is tried last. The log says when a claim is found. This compares no clocks and reads no
+  file metadata. A unit that finishes or fails removes its file. A unit that is interrupted or cancelled
   (Ctrl-C, or the SIGTERM with which SLURM cancels a job or ends it at its time limit) removes it too, but only on a
   best-effort basis: SLURM follows its SIGTERM with a SIGKILL after a grace period the cluster sets, and a killed
   process can do nothing. One that is killed or crashes leaves its file, which is what the counter is for. The counter is kept on Julia's

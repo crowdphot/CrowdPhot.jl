@@ -795,6 +795,7 @@ end
     write(claim_file(out3), sprint(io -> TOML.print(io, Dict("host" => "node7", "pid" => 1, "counter" => 3, "interval" => 0.3, "token" => "dead", "temp" => ""))))
     code, text = capture(() -> run_stage(CrowdPhotCLI.STAGES["placeholder image"], cfg3; claim_interval = 0.4))
     @test code == 0 && occursin("taking it over", text) && finished_record(out3) !== nothing && !isfile(claim_file(out3))
+    @test occursin("r01_cal: claimed by host node7, process 1, started ?; checked after this run's other units", text)
 end
 
 @testset "commands" begin
