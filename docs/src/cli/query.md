@@ -211,11 +211,12 @@ table's key are fast to count and fetch.
    ([below](@ref cli_query_rowgroups)), and its record.
 
 Counts and fetches run `concurrency` at a time. A query that fails for a transient reason is tried again, after 2 s,
-then 4, 8 and 16 s, before the stage fails. The transient reasons are the connection failing, a timeout, an HTTP 5xx
-or 429 response, an error the service reports as a timeout, and a response that is not well-formed XML (a response
-cut short would otherwise read as a table with fewer rows). A query the service rejects (an ADQL error, which a bad
-`where` gives) fails at once with the service's message. After a failure, no new query starts. Queries are HTTP GET
-requests, with the ADQL in the URL. An area with no sources gives an empty catalog, with every column.
+then 4, 8 and 16 s, before the stage fails. The transient reasons are the connection failing, a transfer slower than
+1 byte/s for 20 s (a query has no overall time limit), an HTTP 5xx or 429 response, an error the service reports as
+a timeout, and a response that is not well-formed XML (a response cut short would otherwise read as a table with
+fewer rows). A query the service rejects (an ADQL error, which a bad `where` gives) fails at once with the service's
+message. After a failure, no new query starts. Queries are HTTP GET requests, with the ADQL in the URL. An area with
+no sources gives an empty catalog, with every column.
 
 This is how MAST's service behaves (measured 2026-11-08 and 2026-11-17): at most 100,000 rows per query; cones of at
 most 1° radius; synchronous queries cut off after about 60 s; a query over a region is slow (a count of a 4° × 4°
