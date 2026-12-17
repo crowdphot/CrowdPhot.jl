@@ -28,3 +28,12 @@ read.  Every row of a group read is returned, so rows outside the ranges may be 
 Needs Parquet2.jl loaded (`using Parquet2`), which provides the method (CrowdPhot's Parquet2 extension).
 """
 function read_catalog end
+
+"""
+    _read_catalog_bytes(load!, n; ranges, columns) -> NamedTuple
+
+The `columns` of a Parquet file of `n` bytes read in pieces, of the row groups [`read_catalog`](@ref)'s `ranges` would
+read: `load!(buf, spans)` puts the bytes `a:b` of each `(a, b)` in `spans` at their places in `buf`, a vector of the
+whole file's size whose other bytes are never set or read.
+"""
+function _read_catalog_bytes end

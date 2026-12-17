@@ -16,7 +16,7 @@ its function and gives the same results.
 
 | Command | What it does | How it runs |
 |:--|:--|:--|
-| `crowdphot query` | the reference catalog (Gaia) for the run's area, from a TAP service ([page](@ref cli_query)) | once for the run |
+| `crowdphot query` | the reference catalog (Gaia) for the run's area ([page](@ref cli_query)) | once for the run |
 | `crowdphot photometry image` | photometry of each image alone, with PSF refinement and, given a reference catalog, astrometry ([page](@ref cli_photometry_image)) | per image |
 | `crowdphot register` | registration across the images, from their single-image catalogs ([page](@ref cli_register)) | once for the run |
 | `crowdphot plan` | the tile plan of a joint fit ([page](@ref cli_plan)) | once for the run |

@@ -34,11 +34,13 @@ release of a survey is its own table, with its own columns and defaults: `gaia_d
 ### [`[astrometry.reference.gaia_dr4]`](@id cli_reference_gaia_dr4)
 
 Gaia DR4 ([Gaia Collaboration, 2026](https://www.cosmos.esa.int/web/gaia/dr4)), read by [`crowdphot query`](@ref cli_query)
-from a mirror of the release's bulk download. Its keys are `gaia_dr3`'s (below), at DR4's epoch, and one more:
+from a mirror of the release's bulk download. Its keys are `gaia_dr3`'s (below), with DR4's epoch and source, and one
+more:
 
 | Key | Default | Meaning |
 |:--|:--|:--|
 | `file` | [`crowdphot query`](@ref cli_query)'s output | a Parquet file with [`query`'s DR4 columns](@ref cli_query_columns) and units, in place of `query`'s output |
+| `source` | `"flatiron"` | where `query` fetches DR4 from: `"flatiron"`, the Flatiron Institute's mirror, is the only one so far |
 | `epoch` | `2017.5` | the Julian year of the catalog's positions |
 | `g_max` | `20.5` | the faintest Gaia stars used |
 | `ruwe_max` | `1.4` | the highest RUWE used |
@@ -59,6 +61,7 @@ order `register` chooses for the common part of the maps.
 | Key | Default | Meaning |
 |:--|:--|:--|
 | `file` | [`crowdphot query`](@ref cli_query)'s output | a Parquet file with [`query`'s columns](@ref cli_query_columns) and units, in place of `query`'s output |
+| `source` | `"s3"`, or `"tap"` when `[query].where` is set | where `query` fetches DR3 from: `"s3"`, a public bucket of Amazon S3, which AWS serves, or `"tap"`, the TAP service, which MAST serves ([which to use](@ref cli_query_sources)). An error with `file`. Changing it leaves finished work as it is, since both give the same catalog |
 | `epoch` | `2016.0` | the Julian year of the catalog's positions |
 | `g_max` | `20.5` | the faintest Gaia stars used |
 | `ruwe_max` | `1.4` | the highest RUWE used |

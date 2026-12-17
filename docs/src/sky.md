@@ -6,7 +6,7 @@ CurrentModule = CrowdPhot.Sky
 
 The `CrowdPhot.Sky` submodule holds what [`crowdphot query`](@ref cli_query) is made of, for scripts that fetch a
 reference catalog themselves: areas of the sky, the nested HEALPix pixels that cover them, the footprints of images,
-Gaia DR3 from a TAP service by ranges of `source_id`, and Gaia DR4 from a mirror of its bulk download.
+Gaia DR3 from a public bucket of Amazon S3 or from a TAP service, and Gaia DR4 from a mirror of its bulk download.
 
 ```julia
 using CrowdPhot
@@ -14,8 +14,8 @@ using CrowdPhot.Sky
 
 fp = CrowdPhot.Roman.load_metadata("r0000101001001001001_0001_wfi02_f146_cal.asdf")
 area = SkyArea([footprint_polygon(fp)]; margin = 1 / 60)      # degrees
-using Parquet2                                                  # to read DR4's files
-gaia = query_gaia_dr4(area; cache = "gaia_dr4_files")           # or Gaia DR3, from MAST: query_gaia_dr3(area)
+using Parquet2                                                  # to read the files
+gaia = query_gaia_dr4(area; cache = "gaia_dr4_files")           # or Gaia DR3: query_gaia_dr3_s3(area; cache = "gaia_dr3_files")
 gaia.columns.source_id, gaia.columns.ra, gaia.units["ra"]
 ```
 
@@ -72,7 +72,15 @@ gaia_dr4_files
 download_file
 ```
 
-## Gaia DR3 and TAP
+## Gaia DR3 from Amazon S3
+
+```@docs
+query_gaia_dr3_s3
+GAIA_DR3_S3
+s3_request
+```
+
+## Gaia DR3 from a TAP service
 
 ```@docs
 query_gaia_dr3

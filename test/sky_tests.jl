@@ -1,3 +1,4 @@
+using Base64: base64encode
 using CrowdPhot
 using CrowdPhot.Sky
 using CrowdPhot.Sky: healpix_center, healpix_pixel, healpix_max_radius, healpix_npix, healpix_ranges, sky_vector, sky_distance,
@@ -389,6 +390,110 @@ function fake_dr4_mirror(dir, cat)
     end
     write(joinpath(dir, "_MD5SUM.txt"), join(lines, "\n") * "\n")
     return dir
+end
+
+# A fake S3 copy of DR3: a HATS catalog of the synthetic one, a file per level-4 pixel in groups of 300 rows sorted by
+# `_healpix_29`, uploaded in parts of `part` bytes.  Sources `thrice` are held three times.
+function fake_gaia_s3(dir, cat; part = 5000, thrice = Int[])
+    p29 = [(x = sky_vector(r, d); healpix_pixel(29, x[3], atan(x[2], x[1]))) for (r, d) in zip(cat["ra"], cat["dec"])]
+    rows = sort!([eachindex(p29); thrice; thrice]; by = k -> p29[k])
+    pixels = sort!(unique(p29 .>> 50))
+    for p in pixels
+        k = filter(k -> p29[k] >> 50 == p, rows)
+        path = joinpath(dir, "dataset/Norder=4/Dir=0/Npix=$p.parquet"); mkpath(dirname(path))
+        CrowdPhot.write_catalog(path, ["_healpix_29" => p29[k]; "unused" => rand(length(k)); [c => cat[c][k] for c in reverse(GAIA_DR3_COLUMNS)]];
+                                row_groups = [i:min(i + 299, length(k)) for i in 1:300:length(k)], statistics = ["_healpix_29"])
+    end
+    write(joinpath(dir, "partition_info.csv"), "Norder,Npix\n" * join("4,$p\n" for p in 0:3071))       # the whole sky, as the real one's
+    requests = Tuple{String, String}[]
+    function request(url; method = "GET", headers = [])
+        h = Dict(headers)
+        push!(requests, (basename(url), get(h, "Range", method)))
+        body = read(joinpath(dir, replace(first(split(url, '?')), r"^https://s3.example/" => "")))
+        n = length(body)
+        method == "HEAD" && return (; headers = Dict("etag" => "\"v1-9\"", "content-length" => string(min(part, n)), "content-range" => "bytes 0-$(min(part, n) - 1)/$n"), body = UInt8[])
+        haskey(h, "Range") || return (; headers = Dict{String, String}(), body)
+        a, b = parse.(Int, match(r"^bytes=(\d+)-(\d+)$", h["Range"]).captures)
+        @assert a % part == 0 && (b - a + 1 == part || b == n - 1) && h["If-Match"] == "\"v1-9\""       # S3 gives a sum only for a whole part
+        piece = body[(a + 1):(b + 1)]
+        return (; headers = Dict("x-amz-checksum-crc32" => base64encode(hex2bytes(CrowdPhot.Sky._crc32(piece)))), body = piece)
+    end
+    return request, requests
+end
+
+@testset "Gaia DR3 from S3" begin
+    @test CrowdPhot.Sky._crc32(Vector{UInt8}("123456789")) == "cbf43926"           # the CRC-32's check value
+    cat = synthetic_gaia(StableRNG(4))
+    cat["ruwe"][1:5] .= NaN
+    area = SkyArea([SkyPolygon(268.55 .+ [0, 0.12, 0.12, 0], -28.65 .+ [0, 0, 0.12, 0.12]), SkyCone(268.75, -28.5, 0.05)]; margin = 1 / 60)
+    inside = findall([(r, d) in area for (r, d) in zip(cat["ra"], cat["dec"])])
+    bucket = (url = "https://s3.example", index = "partition_info.csv")
+    mktempdir() do dir
+        src, cache = joinpath(dir, "s3"), joinpath(dir, "cache")
+        request, requests = fake_gaia_s3(src, cat; thrice = inside[1:3])
+        r = query_gaia_dr3_s3(area; cache, bucket, request)
+        order = inside[sortperm(cat["source_id"][inside])]
+        @test r.rows == length(inside) && keys(r.columns) == Tuple(Symbol.(GAIA_DR3_COLUMNS))
+        @test all(c -> isequal(r.columns[Symbol(c)], cat[c][order]) && eltype(r.columns[Symbol(c)]) == eltype(cat[c]), GAIA_DR3_COLUMNS)
+        @test r.units["pmra"] == "mas/yr" && all(f -> f.etag == "\"v1-9\"", r.files)
+        # only the parts needed, each once, and none of the groups beyond the area
+        ranged = filter(q -> startswith(q[2], "bytes") && endswith(q[1], ".parquet"), requests)
+        total = sum(f -> filesize(joinpath(src, f.path)), r.files)
+        @test allunique(ranged) && 0 < length(ranged) < total ÷ 5000 && sum(f -> f.rows, r.files) < length(cat["ra"])
+        # the cache: only the layouts of the index and the files are asked for again, and offline nothing is
+        again() = query_gaia_dr3_s3(area; cache, bucket, request, wait = 0.0)
+        empty!(requests)
+        @test isequal(again().columns, r.columns) && !any(q -> startswith(q[2], "bytes"), requests)
+        empty!(requests)
+        withenv("CROWDPHOT_OFFLINE" => "1") do
+            @test isequal(again().columns, r.columns) && isempty(requests)
+        end
+        # a cached part that was damaged is downloaded again, it alone
+        parts = [joinpath(d, f) for (d, _, fs) in walkdir(cache) for f in fs if startswith(f, "part")]
+        write(parts[1], "damaged")
+        empty!(requests)
+        again_r = @test_logs (:warn, r"does not match its checksum") match_mode = :any again()
+        @test isequal(again_r.columns, r.columns) && count(q -> startswith(q[2], "bytes"), requests) == 1 && sort!(readdir(dirname(parts[1]))) == sort!(basename.(filter(p -> dirname(p) == dirname(parts[1]), parts)))
+        # a part that arrives damaged is tried again, and is an error in the end, with nothing kept
+        broken = Ref(1)
+        bad(url; kws...) = (x = request(url; kws...); haskey(x.headers, "x-amz-checksum-crc32") && (broken[] -= 1) >= 0 && (x.body[1] ⊻= 0x01); x)
+        r1 = @test_logs (:warn, r"trying again") match_mode = :any query_gaia_dr3_s3(area; cache = joinpath(dir, "c2"), bucket, request = bad, wait = 0.0)
+        @test isequal(r1.columns, r.columns)
+        broken[] = typemax(Int)
+        @test_throws "with the CRC-32" query_gaia_dr3_s3(area; cache = joinpath(dir, "c3"), bucket, request = bad, wait = 0.0, attempts = 2)
+        @test !any(startswith("part1."), f for (_, _, fs) in walkdir(joinpath(dir, "c3")) for f in fs)
+        # an answer without a checksum is not used
+        nosum(url; kws...) = (x = request(url; kws...); delete!(x.headers, "x-amz-checksum-crc32"); x)
+        @test_throws "gave no checksum" query_gaia_dr3_s3(area; cache = joinpath(dir, "c4"), bucket, request = nosum)
+        # an area with no source in it gives every column, empty
+        x = healpix_center(4, gaia_pixel(cat["source_id"][1], 4))
+        none = query_gaia_dr3_s3(SkyArea(SkyCone(rad2deg(x[2]), asind(x[1]), 1e-4)); cache, bucket, request)
+        @test none.rows == 0 && map(eltype, none.columns) == map(eltype, r.columns)
+        # an index with a file missing, also with another twice in its place, is an error, not a catalog with fewer sources
+        index = joinpath(src, "partition_info.csv")
+        lines = readlines(index)
+        k = findfirst(==("4,$(gaia_pixel(r.columns.source_id[1], 4))"), lines)
+        for (i, bad_lines) in enumerate((lines[1:(end - 1)], deleteat!(copy(lines), k), [lines[1:(k - 1)]; lines[k + 1]; lines[(k + 1):end]]))
+            write(index, join(bad_lines, "\n"))
+            @test_throws "do not cover the whole sky once" query_gaia_dr3_s3(area; cache = joinpath(dir, "bad$i"), bucket, request)
+        end
+        write(index, join(lines, "\n") * "\n")
+        # a cached index that was damaged is downloaded again, and offline is an error
+        kept = joinpath(cache, "partition_info.csv", "v1-9"); file = joinpath(kept, first(readdir(kept)))
+        write(file, read(file)[1:(end - 10)])
+        @test isequal((@test_logs (:warn, r"does not match its checksum") match_mode = :any again()).columns, r.columns)
+        write(file, read(file)[1:(end - 10)])
+        withenv("CROWDPHOT_OFFLINE" => "1") do
+            @test_throws "CROWDPHOT_OFFLINE forbids it" query_gaia_dr3_s3(area; cache, bucket)
+        end
+    end
+    # copies of a source that differ are not dropped quietly
+    mktempdir() do dir
+        twice = Dict(c => [v; v[inside[1:1]]] for (c, v) in cat)
+        twice["parallax"][end] = -99.0
+        request, _ = fake_gaia_s3(joinpath(dir, "s3"), twice)
+        @test_throws "different values of parallax" query_gaia_dr3_s3(area; cache = joinpath(dir, "c"), bucket, request)
+    end
 end
 
 @testset "Gaia DR4 from a mirror's files" begin
