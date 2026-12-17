@@ -16,7 +16,7 @@
 # warning is expected for every Roman file, so it is suppressed rather than
 # printed on every load.
 function _load_asdf(path::AbstractString)
-    is_mast(path) && return _asdf_from_bytes(_mast_fetch(path), path)     # the whole file, in memory (mast.jl)
+    MAST.is_mast(path) && return _asdf_from_bytes(_mast_fetch(path), path)     # the whole file, in memory (mast.jl)
     # A file that is not ASDF (a FITS image given to this loader, say) is an error saying so: ASDF.load goes through
     # FileIO, which would hand it to FileIO's other readers and fail with a message about those
     open(io -> String(read(io, 5)) == "#ASDF", path) || throw(ArgumentError("$path is not an ASDF file; is this a Roman file?"))
@@ -47,10 +47,10 @@ end
 The three values in a Roman file's metadata that together say how it was made: `sdf_software_version`,
 `calibration_software_version` and `crds_context` (`meta.ref_file.crds.context`), each `""` when the file lacks it.
 `path` is a local file (its tree alone is read) or `mast:<product name>` (from the identity the process pinned,
-[`mast_identity`](@ref)).
+[`CrowdPhot.MAST`](@ref)).
 """
 function provenance(path::AbstractString)
-    is_mast(path) && return (id = mast_identity(path); (; id.sdf_software_version, id.calibration_software_version, id.crds_context))
+    MAST.is_mast(path) && return NamedTuple{PROVENANCE_KEYS}(mast_identity(path))
     return _provenance(_load_asdf(path), path)
 end
 
@@ -351,7 +351,7 @@ Whether `path` is a file this loader reads: an ASDF file whose tree has a top-le
 [`load_image`](@ref) requires.  Only the file's YAML header is read, up to that key.
 """
 function recognizes(path::AbstractString)
-    is_mast(path) && return haskey(_mast_tree(path).metadata, "roman")
+    MAST.is_mast(path) && return haskey(_mast_tree(path).metadata, "roman")
     isfile(path) || return false
     open(path) do io
         String(read(io, 5)) == "#ASDF" || return false     # before any line is read: a FITS file has no newlines
@@ -389,7 +389,7 @@ The metadata of a Roman WFI Level 2 file, without reading its pixels:
 [`load_image`](@ref) returns the same values, read by the same code.
 """
 function load_metadata(fname::AbstractString)
-    is_mast(fname) && return _mast_metadata(fname)
+    MAST.is_mast(fname) && return _mast_metadata(fname)
     return _metadata(_roman_tree(_load_asdf(fname), fname), fname)
 end
 

@@ -6,7 +6,7 @@
 
 An image's name, by which outputs, records and the command line's `--image` refer to it: its file name without
 folders, a compression suffix (`.gz`, `.fz`) or its extension, so `/data/x.fits.gz` is `x` and `y.v2.fits` is `y.v2`.
-A file streamed from MAST (`mast:<name>`, [`Roman.is_mast`](@ref CrowdPhot.Roman.is_mast)) is named by its file name the same way.
+A file streamed from MAST (`mast:<name>`, [`MAST.is_mast`](@ref CrowdPhot.MAST.is_mast)) is named by its file name the same way.
 """
 image_name(path::AbstractString) = first(splitext(replace(basename(replace(path, r"^mast:" => "")), r"\.(gz|fz)$"i => "")))
 

@@ -20,7 +20,7 @@ import CrowdPhot
 @safetestset "PSF autocorrelation" include("psf/autocorrelation_tests.jl")
 @safetestset "Loaders: names and times" include("observatories/common_tests.jl")
 @safetestset "Roman" include("observatories/roman_tests.jl")
-@safetestset "Roman: streaming from MAST" include("observatories/mast_tests.jl")
+@safetestset "Streaming from MAST" include("observatories/mast_tests.jl")
 @safetestset "Generic FITS loader" include("observatories/generic_fits_tests.jl")
 @safetestset "WFC3/IR loader" include("observatories/wfc3ir_tests.jl")
 @safetestset "Roman skycells" include("observatories/skycells_tests.jl")

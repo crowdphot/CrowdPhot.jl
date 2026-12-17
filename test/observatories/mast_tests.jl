@@ -1,6 +1,13 @@
-# Streaming Roman files from MAST (roman/mast.jl), against a local server that plays MAST's locator and S3.  No network.
+# Streaming files from MAST (observatories/mast.jl, and the Roman and WFC3/IR loaders' parts), against a local server
+# that plays MAST's locators and S3.  No network.
 import CrowdPhot
-using CrowdPhot.Roman: is_mast, mast_identity, load_image, load_metadata, provenance, _mast_fetch, _mast_tree, MAST_LOCATOR, MAST_PINNED, MAST_URLS, MAST_SIGNED
+using CrowdPhot: mast_identity
+using CrowdPhot.Roman: load_image, load_metadata, provenance, _mast_fetch, _mast_tree
+using CrowdPhot.MAST: is_mast, LOCATOR, PINNED, URLS, SIGNED
+import CrowdPhot.WFC3IR
+import FITSIO
+using CrowdPhot.ReferenceData: REGISTRY, DataFile
+using SHA: sha256
 using ASDF
 using Dates
 import GWCS
@@ -27,8 +34,9 @@ function synthetic_l2(dir; cal = "1.2.0", sdf = "2026.4.2", context = "roman_010
     return path
 end
 
-# The server: `files` by name, with the MD5 the archive gives for each; `gets` counts S3's requests and `asks` the
-# locator's, which refuses the next `busy` as too many.  With `signed`, the locator gives presigned URLs, as for a file
+# The server: `files` by name, with the MD5 the archive gives for each (in the header MAST's public bucket gives it for
+# HST's FITS files, else Roman's); `gets` counts S3's requests and `asks` the locators', which refuse the next `busy` as
+# too many, and `missions` the missions they were asked for.  With `signed`, the locator gives presigned URLs, as for a file
 # not yet in MAST's public bucket, expiring at `expires`, each numbered by the ask that gave it; S3 refuses those before
 # number `valid_from`.
 Base.@kwdef mutable struct FakeMAST
@@ -40,6 +48,7 @@ Base.@kwdef mutable struct FakeMAST
     signed::Bool = false
     expires::String = ""
     valid_from::Int = 0
+    missions::Vector{String} = String[]
 end
 
 function serve(f::FakeMAST)
@@ -54,11 +63,13 @@ function serve(f::FakeMAST)
             lines = collect(Iterators.takewhile(!isempty, eachline(sock)))
             target = split(lines[1])[2]
             reply(status, hs, body) = (write(sock, "HTTP/1.1 $status X\r\n" * join(("$k: $v\r\n" for (k, v) in hs)) * "Content-Length: $(length(body))\r\nConnection: close\r\n\r\n"); write(sock, body))
-            if startswith(target, "/locate?product_name=") && f.busy > 0
+            locate = occursin("/api/v0.1/get_product_dl_info?product_name=", target)
+            if locate && f.busy > 0
                 f.busy -= 1
                 reply(429, [], "Too Many Requests")
-            elseif startswith(target, "/locate?product_name=")
+            elseif locate
                 f.asks += 1
+                push!(f.missions, split(target, '/')[2])
                 url = "http://127.0.0.1:$port/s3/$(split(target, '=')[2])"
                 reply(200, [], f.signed ? "{\"url\": \"$url?n=$(f.asks)\", \"type\": \"presigned\", \"expires_at\": \"$(f.expires)\"}" :
                                          "{\"url\": \"$url\", \"type\": \"public\", \"expires_at\": null}")
@@ -70,7 +81,8 @@ function serve(f::FakeMAST)
                     b = f.files[name]
                     m = match(r"bytes=(\d+)-(\d+)", only(filter(l -> startswith(lowercase(l), "range:"), lines)))
                     a, e = parse(Int, m[1]), min(parse(Int, m[2]), length(b) - 1)
-                    reply(206, ["Content-Range" => "bytes $a-$e/$(length(b))", "x-amz-meta-content-md5" => uppercase(f.md5[name])], b[(a + 1):(e + 1)])
+                    md5 = endswith(name, ".fits") ? "x-amz-meta-x-amz-meta-content-md5" : "x-amz-meta-content-md5"
+                    reply(206, ["Content-Range" => "bytes $a-$e/$(length(b))", md5 => uppercase(f.md5[name])], b[(a + 1):(e + 1)])
                 else
                     reply(403, [], "AccessDenied")
                 end
@@ -83,25 +95,28 @@ function serve(f::FakeMAST)
 end
 
 @testset "Streaming from MAST" begin
-    locator = MAST_LOCATOR[]
+    locator = LOCATOR[]
     dir = mktempdir()
     f = FakeMAST()
     port, server = serve(f)
-    MAST_LOCATOR[] = "http://127.0.0.1:$port/locate?product_name="
+    LOCATOR[] = "http://127.0.0.1:$port/"
     try
         name = "r0000101001001001001_0001_wfi01_f213_cal.asdf"
         p = "mast:" * name
         # the file on MAST, as a new process sees it
-        put!(b) = (f.files[name] = b; f.md5[name] = bytes2hex(MD5.md5(b)); empty!(MAST_PINNED))
+        put!(b) = (f.files[name] = b; f.md5[name] = bytes2hex(MD5.md5(b)); empty!(PINNED))
         local_path = synthetic_l2(dir)
         put!(read(local_path))
 
         @test is_mast(p) && !is_mast(local_path)
         @test CrowdPhot.image_name(p) == "r0000101001001001001_0001_wfi01_f213_cal"
-        @test CrowdPhot.image_loader(p) === :roman
+        @test CrowdPhot.image_loader(p) === :roman && CrowdPhot.mast_loader(p) === :roman
         @test_throws ArgumentError CrowdPhot.load_metadata(p; loader = :generic_fits)
         @test_throws ArgumentError mast_identity("mast:a/b.asdf")
-        @test_throws "S3 answered 403" mast_identity("mast:missing.asdf")
+        missing_file = "mast:r0000101001001001001_0002_wfi01_f213_cal.asdf"
+        @test_throws "S3 answered 403" mast_identity(missing_file)
+        @test_throws "no loader streams this file from MAST" mast_identity("mast:missing.asdf")
+        @test all(==("roman_wfi"), f.missions)
         withenv("CROWDPHOT_OFFLINE" => "1") do
             @test_throws "CROWDPHOT_OFFLINE" mast_identity(p)
         end
@@ -120,7 +135,7 @@ end
         @test f.asks == a
 
         # too many requests: asked again
-        empty!(MAST_PINNED); empty!(MAST_URLS); f.busy = 1
+        empty!(PINNED); empty!(URLS); f.busy = 1
         @test mast_identity(p) == id && f.busy == 0 && f.asks == a + 1
 
         # metadata and pixels as the local file's
@@ -139,30 +154,30 @@ end
         @test _mast_fetch(p) == big
 
         # bytes that are not the archive's
-        f.md5[name] = "0"^32; empty!(MAST_PINNED)
+        f.md5[name] = "0"^32; empty!(PINNED)
         @test_throws "the bytes read have MD5" _mast_fetch(p)
 
         # a file replaced on MAST while the process uses it: an error, never a mix
         put!(read(local_path))
         mast_identity(p)
-        kept = copy(MAST_PINNED)
+        kept = copy(PINNED)
         put!(read(synthetic_l2(dir; cal = "1.3.0")))
-        merge!(MAST_PINNED, kept)
+        merge!(PINNED, kept)
         @test_throws "calibration_software_version \"1.2.0\" → \"1.3.0\"" load_metadata(p)
         @test_throws Exception load_image(p; area = nothing)
-        empty!(MAST_PINNED)                                      # a new process sees the new file
+        empty!(PINNED)                                      # a new process sees the new file
         @test mast_identity(p).calibration_software_version == "1.3.0"
 
         # a file not yet in MAST's public bucket: presigned URLs, which expire, so kept only in the process and only
         # until shortly before they do
-        put!(read(local_path)); empty!(MAST_URLS)
+        put!(read(local_path)); empty!(URLS)
         utc(t) = string(Dates.now(Dates.UTC) + t) * "+00:00"
         f.signed = true; f.expires = utc(Hour(1))
         a = f.asks
         load_metadata(p); load_image(p; area = nothing)
-        @test f.asks == a + 1 && !haskey(MAST_URLS, p) && haskey(MAST_SIGNED, p)
+        @test f.asks == a + 1 && !haskey(URLS, p) && haskey(SIGNED, p)
         # one about to expire is asked for again at each read (here of the file's head), once for the read's ranges
-        f.expires = utc(Second(30)); empty!(MAST_SIGNED)
+        f.expires = utc(Second(30)); empty!(SIGNED)
         a = f.asks
         _mast_tree(p); _mast_tree(p)
         @test f.asks == a + 2
@@ -176,15 +191,105 @@ end
         f.valid_from = f.asks + 1; a = f.asks
         @test _mast_fetch(p) == read(local_path) && f.asks == a + 1
         # refused also at the URL just given: MAST doesn't give the file
-        @test_throws "also at the URL MAST's locator gave just now" mast_identity("mast:missing.asdf")
+        @test_throws "also at the URL MAST's locator gave just now" mast_identity(missing_file)
         # the locator's times, in UTC
-        @test CrowdPhot.Roman._utc("2026-12-17T00:01:23.039060+00:00") == DateTime(2026, 12, 17, 0, 1, 23)
-        @test CrowdPhot.Roman._utc("2026-12-17T00:01:23+01:30") == DateTime(2026, 12, 16, 22, 31, 23)
-        @test CrowdPhot.Roman._utc("2026-12-17T00:01:23Z") == DateTime(2026, 12, 17, 0, 1, 23)
-        @test CrowdPhot.Roman._utc(nothing) === nothing && CrowdPhot.Roman._utc("soon") === nothing
+        @test CrowdPhot.MAST._utc("2026-12-17T00:01:23.039060+00:00") == DateTime(2026, 12, 17, 0, 1, 23)
+        @test CrowdPhot.MAST._utc("2026-12-17T00:01:23+01:30") == DateTime(2026, 12, 16, 22, 31, 23)
+        @test CrowdPhot.MAST._utc("2026-12-17T00:01:23Z") == DateTime(2026, 12, 17, 0, 1, 23)
+        @test CrowdPhot.MAST._utc(nothing) === nothing && CrowdPhot.MAST._utc("soon") === nothing
     finally
-        MAST_LOCATOR[] = locator
-        empty!(MAST_PINNED); empty!(MAST_URLS); empty!(MAST_SIGNED)
+        LOCATOR[] = locator
+        empty!(PINNED); empty!(URLS); empty!(SIGNED)
+        close(server)
+    end
+end
+
+# A calwf3 _flt file's layout (as test/observatories/wfc3ir_tests.jl writes one), with the values that say how it was made.
+const ny, nx = 30, 40
+fhdr(d) = FITSIO.FITSHeader(collect(keys(d)), collect(values(d)), fill("", length(d)))
+const PRIMARY = Dict{String, Any}("TELESCOP" => "HST", "INSTRUME" => "WFC3", "DETECTOR" => "IR", "FILTER" => "F160W", "EXPSTART" => 58369.47823705,
+                                  "EXPTIME" => 142.94, "PHOTFNU" => 1.5346605e-07, "PHOTFLAM" => 1.9477444e-20,
+                                  "CAL_VER" => "3.7.3 (Jan-07-2026)", "CRDS_CTX" => "hst_1339.pmap", "OPUS_VER" => "HSTDP 2026_1")
+const SCI = Dict{String, Any}("CTYPE1" => "RA---TAN", "CTYPE2" => "DEC--TAN", "CRPIX1" => (nx + 1) / 2, "CRPIX2" => (ny + 1) / 2, "CRVAL1" => 287.9,
+                              "CRVAL2" => -59.9, "CD1_1" => -3.4e-5, "CD1_2" => 0.0, "CD2_1" => 0.0, "CD2_2" => 3.6e-5, "BUNIT" => "ELECTRONS/S", "INHERIT" => true)
+function write_flt(path; primary = PRIMARY)
+    FITSIO.FITS(path, "w") do f
+        write(f, zeros(Float32, 1); header = fhdr(primary))
+        data = Float32[(i + 2j) % 7 + 1 for i in 1:ny, j in 1:nx]
+        for (name, a) in zip(("SCI", "ERR", "DQ", "SAMP"), (data, fill(0.1f0, ny, nx), zeros(Int16, ny, nx), fill(Int16(16), ny, nx)))
+            write(f, permutedims(a); header = name == "SCI" ? fhdr(SCI) : fhdr(Dict{String, Any}("INHERIT" => true)), name)
+        end
+    end
+    return path
+end
+
+# `f` run with a flat pixel area map in place of STScI's (a registry entry and a cache of its own), as wfc3ir_tests.jl does.
+function with_pam(f)
+    dir = mktempdir()
+    src = joinpath(dir, "pam.fits")
+    FITSIO.FITS(g -> (write(g, zeros(Float32, 1)); write(g, ones(Float32, nx, ny))), src, "w")
+    cp(src, joinpath(mkpath(joinpath(dir, "cache", "wfc3ir")), "WFC3IR_PAM.fits"))
+    real = REGISTRY["WFC3IR_PAM"]
+    REGISTRY["WFC3IR_PAM"] = DataFile(url = "file://" * src, sha256 = bytes2hex(open(sha256, src)), filename = "ir_wfc3_map.fits", bytes = filesize(src),
+                                      description = "", credit = "")
+    try
+        withenv(f, "CROWDPHOT_CACHE_WRITABLE" => joinpath(dir, "cache"), "CROWDPHOT_CACHE_READONLY" => nothing)
+    finally
+        REGISTRY["WFC3IR_PAM"] = real
+    end
+end
+
+@testset "Streaming WFC3/IR from MAST" begin
+    locator = LOCATOR[]
+    dir = mktempdir()
+    f = FakeMAST()
+    port, server = serve(f)
+    LOCATOR[] = "http://127.0.0.1:$port/"
+    try
+        name = "idho07guq_flt.fits"
+        p = "mast:" * name
+        flt = write_flt(joinpath(dir, name))
+        put!(n, b) = (f.files[n] = b; f.md5[n] = bytes2hex(MD5.md5(b)); empty!(PINNED))
+        put!(name, read(flt))
+        # its loader by its name, without asking MAST; its locator HST's, its MD5 in HST's header
+        @test CrowdPhot.image_loader(p) === :wfc3ir && f.asks == 0
+        @test WFC3IR.recognizes(p) && f.missions == ["hst"]
+        md, ml = WFC3IR.load_metadata(p), WFC3IR.load_metadata(flt)
+        @test (md.name, md.band, md.ny, md.nx, md.epoch, md.instrument, md.detector) == (ml.name, ml.band, ml.ny, ml.nx, ml.epoch, ml.instrument, ml.detector) &&
+              md.to_sky(3.0, 4.0) == ml.to_sky(3.0, 4.0) && md.name == "idho07guq_flt"
+        # how it was made, from its primary header, locally and streamed alike; its identity, kept
+        prov = (; cal_ver = "3.7.3 (Jan-07-2026)", crds_ctx = "hst_1339.pmap", opus_ver = "HSTDP 2026_1")
+        @test WFC3IR.provenance(flt) == prov && CrowdPhot.provenance(p) == prov && CrowdPhot.provenance(flt) == prov
+        @test mast_identity(p) == (; name, size = filesize(flt), md5 = f.md5[name], prov...) && CrowdPhot.provenance_keys(:wfc3ir) == keys(prov)
+        @test CrowdPhot.provenance(joinpath(dir, "x.fits"); loader = :generic_fits) == (;)          # a loader that records none
+        # its pixels as the local file's
+        with_pam() do
+            im, il = WFC3IR.load_image(p), WFC3IR.load_image(flt)
+            @test im.data == il.data && im.weight == il.weight && im.zeropoint == il.zeropoint
+        end
+        # a file replaced on MAST while the process uses it (its identity pinned from the old one): an error
+        old = mast_identity(p)
+        put!(name, read(write_flt(joinpath(mkpath(joinpath(dir, "new")), name); primary = merge(PRIMARY, Dict{String, Any}("CAL_VER" => "3.7.4")))))
+        PINNED[p] = old
+        @test_throws "changed on MAST" WFC3IR.load_metadata(p)
+        # a WFC3/UVIS exposure's name matches too, and its header refuses it
+        uvis = "iabc12345_flt.fits"
+        put!(uvis, read(write_flt(joinpath(dir, uvis); primary = merge(PRIMARY, Dict{String, Any}("DETECTOR" => "UVIS")))))
+        @test CrowdPhot.image_loader("mast:" * uvis) === :wfc3ir && !WFC3IR.recognizes("mast:" * uvis)
+        @test_throws "is not a WFC3/IR exposure (its header says INSTRUME = \"WFC3\", DETECTOR = \"UVIS\")" WFC3IR.load_metadata("mast:" * uvis)
+        # a file not yet in the public bucket, whose kept presigned URL S3 refuses on the first, one-byte read of its size
+        # (S3's refusal is longer than the byte): the locator is asked again, once, and the read goes on
+        f.signed = true; f.expires = string(Dates.now(Dates.UTC) + Hour(1)) * "+00:00"
+        empty!(PINNED); empty!(URLS); empty!(SIGNED); put!(name, read(flt))
+        WFC3IR.load_metadata(p)
+        empty!(PINNED); f.valid_from = f.asks + 1; a = f.asks
+        @test WFC3IR.load_metadata(p).band == "F160W" && f.asks == a + 1
+        f.signed = false
+        # a loader that doesn't stream refuses a MAST file
+        @test_throws "which the :generic_fits loader doesn't read" CrowdPhot.load_metadata(p; loader = :generic_fits)
+    finally
+        LOCATOR[] = locator
+        empty!(PINNED); empty!(URLS); empty!(SIGNED)
         close(server)
     end
 end
