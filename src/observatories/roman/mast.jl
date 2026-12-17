@@ -29,6 +29,7 @@ const MAST_URLS = Dict{String, String}()
 const MAST_SIGNED = Dict{String, Tuple{String, DateTime}}()
 const SIGNED_MARGIN = Dates.Second(60)
 const MAST_PIN_LOCK = ReentrantLock()
+const MAST_REFRESH_LOCK = ReentrantLock()   # one new URL at a time (`_refresh_url`)
 
 const NEW_FILE = "a crowdphot run keeps to the version it first read: to use a new one, delete the image's file in the run's images/ folder"
 
@@ -73,6 +74,16 @@ function _mast_url(path; fresh::Bool = false)
     end
 end
 
+# A new URL for `path`, in place of `stale`, which S3 refused.  The ranges of one read are refused together, so the first
+# to get here asks MAST's locator, and the others take the URL it got.
+function _refresh_url(path, stale)
+    lock(MAST_REFRESH_LOCK) do
+        kept = lock(() -> get(MAST_URLS, path, first(get(MAST_SIGNED, path, (nothing,)))), MAST_PIN_LOCK)
+        kept !== nothing && kept != stale && return kept
+        return _mast_url(path; fresh = true)
+    end
+end
+
 # A time the locator gives (ISO 8601, `2026-12-17T00:01:23.039060+00:00`), in UTC; `nothing` when it gives none or one
 # this can't read.
 function _utc(s)
@@ -98,7 +109,7 @@ function _get_range!(buf::Vector{UInt8}, path, url, a::Integer, b::Integer)
         r, position(io)
     end
     r, n = fetch_range(url)
-    r.status == 403 && ((r, n) = fetch_range(_mast_url(path; fresh = true)))
+    r.status == 403 && ((r, n) = fetch_range(_refresh_url(path, url)))
     r.status == 206 || throw(ArgumentError("$path: S3 answered $(r.status) to a request for bytes $a-$b" *
                                            (r.status == 403 ? ", also at the URL MAST's locator gave just now: MAST doesn't give the file" : "")))
     h = Dict(lowercase(k) => v for (k, v) in r.headers)
