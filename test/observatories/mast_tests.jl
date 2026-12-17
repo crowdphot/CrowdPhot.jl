@@ -1,7 +1,8 @@
 # Streaming Roman files from MAST (roman/mast.jl), against a local server that plays MAST's locator and S3.  No network.
 import CrowdPhot
-using CrowdPhot.Roman: is_mast, mast_identity, load_image, load_metadata, provenance, _mast_fetch, MAST_LOCATOR, MAST_PINNED, MAST_URLS
+using CrowdPhot.Roman: is_mast, mast_identity, load_image, load_metadata, provenance, _mast_fetch, _mast_tree, MAST_LOCATOR, MAST_PINNED, MAST_URLS, MAST_SIGNED
 using ASDF
+using Dates
 import GWCS
 import MD5
 using OrderedCollections: OrderedDict
@@ -27,13 +28,18 @@ function synthetic_l2(dir; cal = "1.2.0", sdf = "2026.4.2", context = "roman_010
 end
 
 # The server: `files` by name, with the MD5 the archive gives for each; `gets` counts S3's requests and `asks` the
-# locator's, which refuses the next `busy` as too many.
+# locator's, which refuses the next `busy` as too many.  With `signed`, the locator gives presigned URLs, as for a file
+# not yet in MAST's public bucket, expiring at `expires`, each numbered by the ask that gave it; S3 refuses those before
+# number `valid_from`.
 Base.@kwdef mutable struct FakeMAST
     files::Dict{String, Vector{UInt8}} = Dict()
     md5::Dict{String, String} = Dict()
     gets::Int = 0
     asks::Int = 0
     busy::Int = 0
+    signed::Bool = false
+    expires::String = ""
+    valid_from::Int = 0
 end
 
 function serve(f::FakeMAST)
@@ -53,11 +59,14 @@ function serve(f::FakeMAST)
                 reply(429, [], "Too Many Requests")
             elseif startswith(target, "/locate?product_name=")
                 f.asks += 1
-                reply(200, [], "{\"url\": \"http://127.0.0.1:$port/s3/$(split(target, '=')[2])\", \"type\": \"public\", \"expires_at\": null}")
+                url = "http://127.0.0.1:$port/s3/$(split(target, '=')[2])"
+                reply(200, [], f.signed ? "{\"url\": \"$url?n=$(f.asks)\", \"type\": \"presigned\", \"expires_at\": \"$(f.expires)\"}" :
+                                         "{\"url\": \"$url\", \"type\": \"public\", \"expires_at\": null}")
             else
                 f.gets += 1
-                name = basename(target)
-                if haskey(f.files, name)
+                name = basename(first(split(target, '?')))
+                n = match(r"\?n=(\d+)", target)
+                if haskey(f.files, name) && (n === nothing || parse(Int, n[1]) >= f.valid_from)
                     b = f.files[name]
                     m = match(r"bytes=(\d+)-(\d+)", only(filter(l -> startswith(lowercase(l), "range:"), lines)))
                     a, e = parse(Int, m[1]), min(parse(Int, m[2]), length(b) - 1)
@@ -143,9 +152,36 @@ end
         @test_throws Exception load_image(p; area = nothing)
         empty!(MAST_PINNED)                                      # a new process sees the new file
         @test mast_identity(p).calibration_software_version == "1.3.0"
+
+        # a file not yet in MAST's public bucket: presigned URLs, which expire, so kept only in the process and only
+        # until shortly before they do
+        put!(read(local_path)); empty!(MAST_URLS)
+        utc(t) = string(Dates.now(Dates.UTC) + t) * "+00:00"
+        f.signed = true; f.expires = utc(Hour(1))
+        a = f.asks
+        load_metadata(p); load_image(p; area = nothing)
+        @test f.asks == a + 1 && !haskey(MAST_URLS, p) && haskey(MAST_SIGNED, p)
+        # one about to expire is asked for again at each read (here of the file's head), once for the read's ranges
+        f.expires = utc(Second(30)); empty!(MAST_SIGNED)
+        a = f.asks
+        _mast_tree(p); _mast_tree(p)
+        @test f.asks == a + 2
+        a = f.asks; _mast_fetch(p)
+        @test f.asks == a + 1
+        # one that S3 refuses before then (expired early, or the file moved to the public bucket): asked for again, once
+        f.expires = utc(Hour(1)); load_metadata(p)
+        f.valid_from = f.asks + 1; a = f.asks
+        @test load_metadata(p).ny == ml.ny && f.asks == a + 1
+        # refused also at the URL just given: MAST doesn't give the file
+        @test_throws "also at the URL MAST's locator gave just now" mast_identity("mast:missing.asdf")
+        # the locator's times, in UTC
+        @test CrowdPhot.Roman._utc("2026-12-17T00:01:23.039060+00:00") == DateTime(2026, 12, 17, 0, 1, 23)
+        @test CrowdPhot.Roman._utc("2026-12-17T00:01:23+01:30") == DateTime(2026, 12, 16, 22, 31, 23)
+        @test CrowdPhot.Roman._utc("2026-12-17T00:01:23Z") == DateTime(2026, 12, 17, 0, 1, 23)
+        @test CrowdPhot.Roman._utc(nothing) === nothing && CrowdPhot.Roman._utc("soon") === nothing
     finally
         MAST_LOCATOR[] = locator
-        empty!(MAST_PINNED); empty!(MAST_URLS)
+        empty!(MAST_PINNED); empty!(MAST_URLS); empty!(MAST_SIGNED)
         close(server)
     end
 end
