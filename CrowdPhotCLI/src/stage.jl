@@ -221,7 +221,10 @@ function run_stage(stage::Stage, cfg::Config; unit = nothing, mode::Symbol = :de
     deferred = Tuple{Unit, ClaimSeen}[]
     for u in todo
         r = run_unit(ctx, u, setup; mode, claim_interval)
-        r isa ClaimSeen ? push!(deferred, (u, r)) : (counts[r] += 1)
+        r isa ClaimSeen || (counts[r] += 1; continue)
+        push!(deferred, (u, r))
+        # said now, since the check comes only after the other units, possibly hours later (#90)
+        @info "$(stage.name) $(u.name): claimed by $(_holder(r)); checked after this run's other units, to tell whether that process is still working"
     end
     # claims held by others: wait one interval (the longest of theirs) for all of them at once, then judge each
     if !isempty(deferred)
@@ -334,7 +337,7 @@ function _ensure_device!(ctx::Context, setup::RecordingLogger)
     end
 end
 
-_holder(seen::ClaimSeen) = seen.info === nothing ? "unknown" : "host $(get(seen.info, "host", "?")), process $(get(seen.info, "pid", "?"))"
+_holder(seen::ClaimSeen) = seen.info === nothing ? "unknown" : "host $(get(seen.info, "host", "?")), process $(get(seen.info, "pid", "?")), started $(get(seen.info, "started", "?"))"
 
 """
 Run one unit: claim it (a parallel stage), build it in its temporary folder, record it and move it into place.
