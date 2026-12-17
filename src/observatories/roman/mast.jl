@@ -20,8 +20,14 @@ const MAST_PARTS = 8
 
 # Each file's identity, as the process first read it, by `mast:` path.
 const MAST_PINNED = Dict{String, NamedTuple}()
-# Each file's S3 URL, by `mast:` path, so that MAST's locator is asked for it once.
+# Each file's S3 URL, by `mast:` path, so that MAST's locator is asked about each file only once.  A file in MAST's
+# public bucket has a URL that keeps working.  MAST_URLS holds these, and the command line also saves them in the run's
+# image index.  A file not yet released to the public bucket is still in MAST's own archive, and its URL there is
+# presigned and stops working after a few minutes.  MAST_SIGNED holds these within the process only, each with the time
+# it expires, and a URL is used until SIGNED_MARGIN before that time.
 const MAST_URLS = Dict{String, String}()
+const MAST_SIGNED = Dict{String, Tuple{String, DateTime}}()
+const SIGNED_MARGIN = Dates.Second(60)
 const MAST_PIN_LOCK = ReentrantLock()
 
 const NEW_FILE = "a crowdphot run keeps to the version it first read: to use a new one, delete the image's file in the run's images/ folder"
@@ -39,10 +45,17 @@ is_mast(path::AbstractString) = startswith(path, MAST_PREFIX)
 _retry(f) = retry(f; delays = (1.0, 2.0, 4.0, ((30, 60, 120, 240) .* (1 + rand() / 2))...),
                   check = (next, e) -> e isa Downloads.RequestError && (e.response.status == 429 || next <= 4 && (e.code != 0 || e.response.status >= 500)))()
 
-# The S3 URL of the file `path`: the one kept, or from MAST's locator.
-function _mast_url(path)
+# The S3 URL of the file `path`: the one kept (a presigned one until shortly before it expires), or from MAST's locator.
+# `fresh`: from the locator, whatever is kept (a kept URL that S3 refused).
+function _mast_url(path; fresh::Bool = false)
     _offline() && throw(ArgumentError("$path is streamed from MAST, and CROWDPHOT_OFFLINE forbids network access"))
-    kept = lock(() -> get(MAST_URLS, path, nothing), MAST_PIN_LOCK)
+    kept = lock(MAST_PIN_LOCK) do
+        fresh && (delete!(MAST_URLS, path); delete!(MAST_SIGNED, path); return nothing)
+        u = get(MAST_URLS, path, nothing)
+        u === nothing || return u
+        s = get(MAST_SIGNED, path, nothing)
+        s !== nothing && Dates.now(Dates.UTC) < s[2] - SIGNED_MARGIN ? s[1] : nothing
+    end
     kept === nothing || return kept
     name = chopprefix(path, MAST_PREFIX)
     occursin(r"^[^/\\?&#\s]+$", name) || throw(ArgumentError("$(repr(path)): an image streamed from MAST is mast: and a product's file name"))
@@ -50,20 +63,44 @@ function _mast_url(path)
     j = ASDF.YAML.load(body)                # JSON is YAML
     url = j isa AbstractDict ? get(j, "url", nothing) : nothing
     url isa AbstractString || throw(ArgumentError("MAST's locator gave no URL for $name: $(first(body, 300))"))
-    return lock(() -> MAST_URLS[path] = String(url), MAST_PIN_LOCK)
+    url = String(url)
+    expires = _utc(get(j, "expires_at", nothing))
+    return lock(MAST_PIN_LOCK) do
+        # a public URL lasts; any other (presigned, or of a type this doesn't know) until it expires, or for this read alone
+        # when the locator doesn't say when
+        get(j, "type", nothing) == "public" && expires === nothing ? (MAST_URLS[path] = url) :
+            (MAST_SIGNED[path] = (url, something(expires, Dates.now(Dates.UTC))); url)
+    end
 end
 
-# The bytes `a:b` (0-based, inclusive; b clipped to the file's end) of the file at `url`, written in place into
-# `buf[a+1:b+1]`.  Returns the file's size and the archive's MD5 of it.
+# A time the locator gives (ISO 8601, `2026-12-17T00:01:23.039060+00:00`), in UTC; `nothing` when it gives none or one
+# this can't read.
+function _utc(s)
+    s isa AbstractString || return nothing
+    m = match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)?$", s)
+    m === nothing && return nothing
+    t = DateTime(m[1])
+    (m[2] === nothing || m[2] == "Z") && return t
+    off = Dates.Hour(parse(Int, m[2][2:3])) + Dates.Minute(parse(Int, m[2][5:6]))
+    return m[2][1] == '+' ? t - off : t + off
+end
+
+# The bytes `a:b` (0-based, inclusive; b clipped to the file's end) of the file `path` at `url` (one read's, so that its
+# ranges share it), written in place into `buf[a+1:b+1]`.  Returns the file's size and the archive's MD5 of it.  When S3
+# refuses the URL (a presigned one expired, or the file moved from MAST's archive to its public bucket), the locator is
+# asked again, once.
 function _get_range!(buf::Vector{UInt8}, path, url, a::Integer, b::Integer)
     out = view(buf, (a + 1):(b + 1))
-    r, n = _retry() do
+    fetch_range(url) = _retry() do
         io = IOBuffer(out; read = false, write = true, maxsize = length(out))
         r = Downloads.request(url; output = io, headers = ["Range" => "bytes=$a-$b"])
         r.status >= 500 && throw(Downloads.RequestError(url, 0, "HTTP $(r.status)", r))
         r, position(io)
     end
-    r.status == 206 || throw(ArgumentError("$path: S3 answered $(r.status) to a request for bytes $a-$b; $NEW_FILE"))
+    r, n = fetch_range(url)
+    r.status == 403 && ((r, n) = fetch_range(_mast_url(path; fresh = true)))
+    r.status == 206 || throw(ArgumentError("$path: S3 answered $(r.status) to a request for bytes $a-$b" *
+                                           (r.status == 403 ? ", also at the URL MAST's locator gave just now: MAST doesn't give the file" : "")))
     h = Dict(lowercase(k) => v for (k, v) in r.headers)
     size = parse(Int, last(split(h["content-range"], '/')))
     n == min(b + 1, size) - a || throw(ArgumentError("$path: S3 sent $n bytes for bytes $a-$b of $size"))

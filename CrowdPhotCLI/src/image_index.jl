@@ -64,8 +64,9 @@ The hash of image `im`, streamed from MAST (`mast:<name>`): the SHA-256, in hex,
 made.  As a local image's hash, it is every unit's input for the image, so that what was made from one version of the
 file is never used with another.  The image's index file (`<run_dir>/images/<name>.toml`) records it and what it is of.
 
-The index file is the run's word on the file: once written, every process takes the identity and the file's S3 URL from it
-and reads S3 without asking MAST, which many of them starting at once on many images would flood, and checks every read
+The index file is the run's word on the file: once written, every process takes the identity from it, and for a file in
+MAST's public bucket its S3 URL too (a presigned URL expires, so it isn't recorded), and reads S3 without asking MAST,
+which many of them starting at once on many images would flood, and checks every read
 of the file against that identity.
 """
 function mast_image_hash(run_dir::AbstractString, im::ImageEntry)
@@ -89,7 +90,7 @@ end
 
 mast_hash(id) = bytes2hex(sha256(join((id.name, id.size, "md5:" * id.md5, id.sdf_software_version, id.calibration_software_version, id.crds_context), '\n')))
 
-# Take the identity and the S3 URL of `im`, streamed from MAST, from its index file, for this process's later reads, without
+# Take the identity of `im`, streamed from MAST, and its S3 URL when the index has one, from its index file, for this process's later reads, without
 # any request.  Returns its hash, or `nothing` without an index file that is of this file and whole (its hash the one
 # recorded).
 function use_mast_index!(run_dir::AbstractString, im::ImageEntry)

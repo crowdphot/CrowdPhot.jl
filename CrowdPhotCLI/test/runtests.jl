@@ -226,6 +226,10 @@ end
     @test [im.path for im in ims] == ["mast:r0105501001001001001_0001_wfi02_f213_cal.asdf", "mast:r0105501001001001001_0002_wfi02_f213_cal.asdf"]
     @test [im.name for im in ims] == ["r0105501001001001001_0001_wfi02_f213_cal", "r0105501001001001001_0002_wfi02_f213_cal"]
     @test all(CrowdPhotCLI.image_available, ims)
+    # MAST's files are Roman's: a run streamed from them reads Roman images, known without a request (offline here)
+    withenv("CROWDPHOT_OFFLINE" => "1") do
+        @test CrowdPhotCLI.reads_roman(load_config(f))
+    end
     write(joinpath(dir, "images.txt"), "data/r01_cal.asdf\n")
     @test_throws "is not a file's name" read_images(load_config(f))
     _, f = scratch_run(MBASE * "data_dir = \"data\"\n")
@@ -436,6 +440,11 @@ end
         @test !haskey(urls, p)
         rm(image_index_file(run_dir, im.name)); urls[p] = "https://s3/f.asdf"; image_hash(run_dir, im); delete!(urls, p)
         @test image_hash(run_dir, im) == h && pop!(urls, p) == "https://s3/f.asdf"
+        # but not a presigned one (a file not yet in MAST's public bucket), which expires
+        signed = CrowdPhot.Roman.MAST_SIGNED; D = CrowdPhot.Roman.Dates          # Dates, without a test dependency
+        rm(image_index_file(run_dir, im.name)); signed[p] = ("https://s3/f.asdf?signed", D.now(D.UTC) + D.Hour(1))
+        image_hash(run_dir, im); delete!(signed, p)
+        @test !haskey(TOML.parsefile(image_index_file(run_dir, im.name)), "url")
         pinned[p] = merge(id, (; md5 = "1"^32))
         @test_throws "changed on MAST" image_hash(run_dir, im)
         # an index file that was edited, or is of another path, is not taken

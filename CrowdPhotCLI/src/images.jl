@@ -133,8 +133,9 @@ crds_mode() = CrowdPhot._offline() ? :local : default_mode()
 
 # Whether the run reads a Roman image: with `loader = "auto"`, by the files' content (a missing file is its stage's error).
 function reads_roman(cfg::Config)
-    loader = images_settings(cfg).loader
-    loader == "auto" || return loader == "roman"
+    s = images_settings(cfg)
+    s.loader == "auto" || return s.loader == "roman"
+    s.source == "mast" && return true                # MAST's files are Roman's: no request to read one's head
     return any(im -> image_available(im) && CrowdPhot.Roman.recognizes(im.path), read_images(cfg))
 end
 
