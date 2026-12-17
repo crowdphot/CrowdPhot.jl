@@ -276,7 +276,7 @@ table has `catalog`, `format_version`, `service` (the mirror's URL), `index`, `h
 its `md5` (the index's, which the file matched), and its `rows` before the filter. The catalog's metadata has `epoch`, `2017.5`.
 The cache stays after the query, for another query of the same field. No later stage reads it, so it can be deleted
 once `query` has finished. A large area needs several GB: the Galactic Center mosaic of program 1054, 12 square degrees
-with the margin, needs 28 files, 5.6 GB, and about 7 GB of memory while `query` runs.
+with the margin, needs 28 files, 5.6 GB, and about 5 GB of memory while `query` runs.
 On M13 (18 images, 1′ margin) the query keeps 44,905 sources and takes about a minute once the file is cached.
 
 ## Other catalogs
