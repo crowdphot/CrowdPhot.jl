@@ -52,10 +52,11 @@ wings = Roman.crds_extended_epsf(path)                  # the extended PSF alone
 STPSF applied the WFI's field-dependent wavefront error in flipped coordinates, which turns the aberrations' structure
 (not the diffraction spikes) half a turn.  It was fixed in STPSF 2.3.1
 ([spacetelescope/stpsf#196](https://github.com/spacetelescope/stpsf/pull/196)).  The older, STPSF-made files' nodes and
-all current files' extended PSFs are affected; the newer files' empirical nodes are not.  The readers rotate what is
-affected, by the STPSF version a file states or, when it states none, by comparing its extended PSF with its nodes;
+all current files' extended PSFs are affected; the newer files' empirical nodes are not.  CrowdPhot lists the
+affected files by name, every ePSF file CRDS has released so far, and the readers rotate their affected arrays;
 [`crds_epsf_orientation`](@ref) says what they do with a file and why.  The older files' nodes are therefore returned
-rotated from how they are stored.
+rotated from how they are stored.  A file not listed is used as stored.  CrowdPhot checks each new delivery when CRDS
+publishes it and adds it to the list if it is affected.
 
 Each node keeps its normalization within 12 px; the light the extended model adds beyond is extra.  Within the blend
 (7.5 to 12.5 px) the model is the two's blend at that scale, which changes the light within 12 px by a little (the

@@ -1,7 +1,7 @@
 using CrowdPhot.PSF: ImagePSF, GriddedPSFModel, graft_psf, bicubic_interpolate
 using Test
 
-# a profile with a core and an extended halo, and an angular pattern (four spikes along the axes) to test orientation
+# a profile with a core and an extended halo, and an angular pattern (four spikes along the axes)
 prof(dy, dx) = (r = hypot(dy, dx); exp(-r^2 / 2) + 1e-3 / (1 + r^2) * (1 + 0.8 * cos(4 * atan(dy, dx))^8))
 # a table of half-width R px at oversampling 4, the profile centered at (cy, cx) native px from the center sample
 table(R; a = 1.0, cy = 0.0, cx = 0.0, f = prof) =
@@ -101,14 +101,6 @@ end
     for (k, a) in enumerate((1.0, 2.0, 0.5, 1.5))           # each node's wings at its own level
         @test gg.psfs[k].data[o, o + 100] ≈ a * prof(0, 25) rtol = 1e-10
     end
-end
-
-@testset "graft_psf: the wings' orientation" begin
-    # an asymmetric pattern: spikes along y only; wings transposed (spikes along x) are flagged, the right ones are not
-    fy(dy, dx) = (r = hypot(dy, dx); exp(-r^2 / 2) + 1e-3 / (1 + r^2) * (1 + 2 * exp(-(dx / 0.3)^2)))
-    core = table(10; f = fy)
-    @test_logs graft_psf(core, table(40; f = fy); radius = 9, extent = 20)
-    @test_logs (:warn, r"better transposed") match_mode = :any graft_psf(core, table(40; f = (dy, dx) -> fy(dx, dy)); radius = 9, extent = 20)
 end
 
 @testset "graft_psf: validation" begin

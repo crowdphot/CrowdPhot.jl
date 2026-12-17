@@ -67,8 +67,8 @@ function psf_start_settings(cfg::Config)
          ipc = setting(t, tn, "ipc", Bool; default = true), pixel_integration = integration, extended = setting(t, tn, "extended", Bool; default = true),
          extent)
     rec = Dict{String, Any}(string(k) => v for (k, v) in pairs(s))
-    # extended_orientation: a CRDS ePSF file's extended PSF's orientation by the file's name, for a file whose orientation
-    # CrowdPhot.Roman.crds_epsf_orientation's rules cannot decide (#68: roman_wfi_epsf_0354.asdf, WFI18 F062)
+    # extended_orientation: a CRDS ePSF file's extended PSF's orientation by the file's name, overriding
+    # CrowdPhot.Roman.crds_epsf_orientation's list of files stored rotated (#68)
     eo = Dict{String, Symbol}()
     if t !== nothing && haskey(t, "extended_orientation")
         v, k = t["extended_orientation"], keyname(tn, "extended_orientation")
@@ -418,7 +418,7 @@ function resolve_images!(s)
         isempty(extra) || cli_error("[photometry.image.psf].$k: no image of the run is in band $(join(extra, ", ")) (the run's bands: $(join(sort!(collect(bands)), ", ")))")
     end
     extra = sort!(collect(setdiff(keys(p.extended_orientation), oriented)))
-    # a warning, so a run cut to some of its images keeps its config (a misspelled name leaves its file to crds_epsf_orientation's rules)
+    # a warning, so a run cut to some of its images keeps its config (a misspelled name leaves its file to crds_epsf_orientation's list)
     isempty(extra) || @warn "[photometry.image.psf].extended_orientation: no image of the run reads $(join(extra, ", ")); the entry is not used"
     isempty(absent) || cli_error("$(length(absent)) file$(length(absent) > 1 ? "s are" : " is") not found:\n  " * join(absent, "\n  "))
     return out

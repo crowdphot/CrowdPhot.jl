@@ -268,7 +268,7 @@ with the ePSF this stage writes ([`psf.fits`](@ref cli_psf_output)).
 | `pixel_integration` | `"exact"` | Roman, an older CRDS file whose stamps are optical PSFs: the pixel response integrated `"exact"`ly, or as `"box"`, which reproduces romancal |
 | `extended` | `true` | Roman: the starting PSF, and the bootstrap's ePSF, with the CRDS extended PSF grafted on, so bright stars' far wings and spikes are modeled ([Roman's extended PSF](@ref cli_roman_extended)) |
 | `extent` | `45` | with `extended`, how far the grafted PSF reaches (native px) |
-| `extended_orientation` | none | Roman: a table from a CRDS ePSF file's name to its extended PSF's orientation, `"stored"` or `"rotated"` (by 180 degrees), for a file whose orientation CrowdPhot cannot decide ([Roman's extended PSF](@ref cli_roman_extended)) |
+| `extended_orientation` | none | Roman: a table from a CRDS ePSF file's name to its extended PSF's orientation, `"stored"` or `"rotated"` (by 180 degrees), overriding CrowdPhot's list of the files stored rotated ([Roman's extended PSF](@ref cli_roman_extended)) |
 
 Set at most one of `file` and `model`. With neither, an image starts from its loader's default PSF, which its
 loader's page ([Loaders](@ref cli_loaders)) describes (for Roman, the keys marked Roman choose which

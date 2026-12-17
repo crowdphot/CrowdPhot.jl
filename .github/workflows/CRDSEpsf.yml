@@ -1,0 +1,57 @@
+name: CRDS ePSF check
+# Daily: whether CRDS's latest Roman context has ePSF rules not yet checked for arrays stored rotated (issue #68); if
+# so, the delivery is checked (dev/crds_epsf_orientation.jl) and an issue opened with the report.  The daily lookup is
+# three small requests; Julia is set up only for a new delivery.
+on:
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CRDS_SERVER_URL: https://roman-crds.stsci.edu
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The latest context's ePSF rules
+        id: latest
+        run: |
+          set -euo pipefail
+          u=$CRDS_SERVER_URL
+          ctx=$(curl -sfS -X POST "$u/json/" -H 'Content-Type: application/json' \
+                -d '{"jsonrpc":"1.0","method":"get_server_info","params":[],"id":1}' | jq -r .result.latest_context)
+          imap=$(curl -sfS "$u/unchecked_get/mappings/roman/$ctx" | grep -oE "'WFI' *: *'roman_wfi_[0-9]+\.imap'" | grep -oE 'roman_wfi_[0-9]+\.imap')
+          rmap=$(curl -sfS "$u/unchecked_get/mappings/roman/$imap" | grep -oE "'EPSF' *: *'roman_wfi_epsf_[0-9]+\.rmap'" | grep -oE 'roman_wfi_epsf_[0-9]+\.rmap')
+          checked=$(grep -v '^#' dev/crds_epsf_checked.txt | tail -n 1)
+          echo "context $ctx, ePSF rules $rmap; last checked $checked"
+          title="CRDS ePSF delivery $rmap: orientation check"
+          new=false
+          if [ "$rmap" != "$checked" ]; then
+            # one issue per delivery, open or closed; a failed search fails the step (set -e), not a duplicate issue
+            found=$(gh issue list --state all --search "\"$rmap\" in:title" --json number --jq '.[].number')
+            if [ -z "$found" ]; then new=true; fi
+          fi
+          { echo "rmap=$rmap"; echo "title=$title"; echo "new=$new"; } >> "$GITHUB_OUTPUT"
+      - uses: julia-actions/setup-julia@v3
+        if: steps.latest.outputs.new == 'true'
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        if: steps.latest.outputs.new == 'true'
+      - uses: julia-actions/julia-buildpkg@v1
+        if: steps.latest.outputs.new == 'true'
+        with:
+          project: CrowdPhotCLI
+      - name: Check the delivery and open an issue
+        if: steps.latest.outputs.new == 'true'
+        env:
+          CRDS_PATH: ${{ runner.temp }}/crds-cache
+        run: |
+          set -euo pipefail
+          julia --project=CrowdPhotCLI dev/crds_epsf_orientation.jl "${{ steps.latest.outputs.rmap }}" --out report.md
+          gh issue create --title "${{ steps.latest.outputs.title }}" --body-file report.md

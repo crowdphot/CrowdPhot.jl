@@ -251,8 +251,8 @@ end
         end
     end
 
-    @testset "orientation: STPSF before 2.3.1 rotated by 180 degrees (crds_epsf_orientation)" begin
-        # an asymmetric profile (a lopsided core, as a field-dependent aberration gives) whose orientation can be told
+    @testset "orientation: the files listed as stored rotated (crds_epsf_orientation)" begin
+        # an asymmetric profile (a lopsided core, as a field-dependent aberration gives), so a rotation shows
         os = 2
         prof(dy, dx) = (r = hypot(dy, dx); exp(-r^2 / 2) * (1 + 0.9 * dx / (1 + r)) + 1e-3 / (1 + r^2))
         stamp(h, f) = Float32[f((i - h - 1) / os, (j - h - 1) / os) for j in 1:(2h + 1), i in 1:(2h + 1)]   # [x, y]
@@ -260,58 +260,38 @@ end
         px, py = [4.0, 4091.0, 4.0, 4091.0], [4.0, 4.0, 4091.0, 4091.0]
         node = stamp(28, (dy, dx) -> 4 * prof(dy, dx))
         data = reshape(stack(fill(node, 4)), size(node)..., 4, 1, 1)
-        emp = "Roman WFI empirical, effective PSF (ePSF) library computed using in-flight data."
+        # the deliveries' bounds: 1-288 made with STPSF 2.0.0 (both arrays), 289-432 empirical (the extended PSF alone)
+        listed(n) = (e = CrowdPhot.Roman._rotated_epsf("/a/roman_wfi_epsf_$(lpad(n, 4, '0')).asdf"); e === nothing ? nothing : (e.nodes, e.extended))
+        @test listed(1) == listed(288) == (true, true) && listed(289) == listed(432) == (false, true)
+        @test listed(433) === nothing && CrowdPhot.Roman._rotated_epsf("my_epsf.asdf") === nothing
         mktempdir() do dir
-            w(name, ext; kw...) = _write_synthetic_epsf(dir, data; pixel_x = px, pixel_y = py, spectral_type = ["G2V"], oversample = os,
-                                                        name, extended = stamp(80, ext), kw...)
-            # empirical nodes, an extended PSF stored rotated (as the current files'): found by comparison, and rotated back
-            p1 = w("emp_rot.asdf", rot((dy, dx) -> 12 * prof(dy, dx)); description = emp)
+            w(name, ext) = _write_synthetic_epsf(dir, data; pixel_x = px, pixel_y = py, spectral_type = ["G2V"], oversample = os,
+                                                 name, extended = stamp(80, ext))
+            # an empirical delivery's file, its extended PSF stored rotated: rotated back, the nodes as stored
+            p1 = w("roman_wfi_epsf_0300.asdf", rot((dy, dx) -> 12 * prof(dy, dx)))
             o = crds_epsf_orientation(p1)
-            @test o.nodes === :stored && o.extended === :rotated && occursin("comparison", o.reason)
+            @test o.nodes === :stored && o.extended === :rotated && occursin("roman_wfi_epsf_0006.rmap", o.reason)
             e = crds_extended_epsf(p1); c = Int(e.origin.y)
             @test e.data[c, c + 2] ≈ 12 * prof(0, 1) && e.data[c, c - 2] ≈ 12 * prof(0, -1)       # +x brighter, as the nodes
             m = crds_gridded_epsf(p1; extent = 30); q = m.psfs[1]; cq = Int(q.origin.y)
             @test isapprox(q.data[cq, cq + 2 * 20], 4 * prof(0, 20); rtol = 1e-4) && isapprox(q.data[cq, cq - 2 * 20], 4 * prof(0, -20); rtol = 1e-4)
-            # stored the right way (as corrected references would be): kept
-            p2 = w("emp_ok.asdf", (dy, dx) -> 12 * prof(dy, dx); description = emp)
-            @test crds_epsf_orientation(p2).extended === :stored
-            # an old STPSF file of version 2.0.0: nodes and extended PSF both rotated, by its version, and consistent
-            old = "Simulated point spread functions (PSFs) made using stpsf version 2.0.0. Convolved with IPC to make them more like empirical PSFs."
-            p3 = w("old.asdf", (dy, dx) -> 12 * prof(dy, dx); description = old)
+            # an STPSF 2.0.0 delivery's file: nodes and extended PSF both rotated
+            p3 = w("roman_wfi_epsf_0100.asdf", (dy, dx) -> 12 * prof(dy, dx))
             o3 = crds_epsf_orientation(p3)
-            @test o3.nodes === :rotated && o3.extended === :rotated && occursin("STPSF 2.0.0", o3.reason)
+            @test o3.nodes === :rotated && o3.extended === :rotated && occursin("roman_wfi_epsf_0002.rmap", o3.reason)
             g3 = crds_gridded_epsf(p3; extended = false); c3 = Int(g3.psfs[1].origin.y)
             @test g3.psfs[1].data[c3, c3 - 2] ≈ 4 * prof(0, 1)                                     # the node turned half way
-            # a version at or after the fix: as stored
-            p4 = w("new_stpsf.asdf", (dy, dx) -> 12 * prof(dy, dx); description = "PSFs made using stpsf version 2.3.1.")
-            @test crds_epsf_orientation(p4) |> o -> (o.nodes, o.extended) == (:stored, :stored)
-            # a stated version the comparison contradicts: warned
-            p5 = w("contra.asdf", rot((dy, dx) -> 12 * prof(dy, dx)); description = "PSFs made using stpsf version 2.3.1.")
-            @test_logs (:warn, r"comparison with the nodes says rotated") crds_epsf_orientation(p5)
-            # overrides, and a profile with no orientation to find (symmetric): an error naming the override
+            # a file not listed (a later delivery, or another name): as stored
+            p4 = w("roman_wfi_epsf_0433.asdf", (dy, dx) -> 12 * prof(dy, dx))
+            @test crds_epsf_orientation(p4) == (nodes = :stored, extended = :stored, reason = "nodes as stored; extended PSF as stored")
+            @test crds_extended_epsf(p4).data == permutedims(stamp(80, (dy, dx) -> 12 * prof(dy, dx)))
+            # overrides, and a value other than :auto, :stored or :rotated
             @test crds_epsf_orientation(p1; extended_orientation = :stored).extended === :stored
-            @test crds_epsf_orientation(p1; node_orientation = :rotated).nodes === :rotated
-            psym = w("sym.asdf", (dy, dx) -> 12 * exp(-hypot(dy, dx)^2 / 2); description = emp)
-            @test_throws "pass extended_orientation = :stored or :rotated" crds_epsf_orientation(psym)
+            @test crds_epsf_orientation(p4; node_orientation = :rotated) |> o -> o.nodes === :rotated && occursin("as asked", o.reason)
             @test_throws "extended_orientation must be :auto, :stored or :rotated" crds_epsf_orientation(p1; extended_orientation = :flip)
-            # a version stated for the extended PSF alone (copilot's case): empirical nodes kept, the extended PSF by its version
-            p6 = w("ext_version.asdf", rot((dy, dx) -> 12 * prof(dy, dx));
-                   description = "Roman WFI empirical ePSF library computed from data. The extended PSF was made using stpsf version 2.0.0.")
-            o6 = @test_logs crds_epsf_orientation(p6)
-            @test o6.nodes === :stored && o6.extended === :rotated && occursin("extended PSF made with STPSF 2.0.0", o6.reason)
-            # one slice decides for the file: a symmetric second spectral type read, the asymmetric default one decides
-            sym = stamp(28, (dy, dx) -> 4 * exp(-hypot(dy, dx)^2 / 2))
-            data2 = reshape(stack([fill(sym, 4); fill(node, 4)]), size(node)..., 4, 2, 1)       # (x, y, node, [A0V, G2V], defocus)
-            p7 = _write_synthetic_epsf(dir, data2; pixel_x = px, pixel_y = py, spectral_type = ["A0V", "G2V"], oversample = os,
-                                       name = "two_slices.asdf", extended = stamp(80, rot((dy, dx) -> 12 * prof(dy, dx))), description = emp)
-            m7 = crds_gridded_epsf(p7; spectral_type = "A0V", extent = 30)                     # no error: G2V decides, rotated
-            @test all(a.data == b.data for (a, b) in zip(m7.psfs, crds_gridded_epsf(p7; spectral_type = "A0V", extent = 30, extended_orientation = :rotated).psfs))
-            # the in-focus slice decides, wherever it is listed: here defocus 1 first (symmetric, undecidable), then 0
-            data3 = reshape(stack([fill(sym, 4); fill(node, 4)]), size(node)..., 4, 1, 2)       # (x, y, node, G2V, [1, 0])
-            p8 = _write_synthetic_epsf(dir, data3; pixel_x = px, pixel_y = py, spectral_type = ["G2V"], defocus = [1, 0], oversample = os,
-                                       name = "defocus_first.asdf", extended = stamp(80, rot((dy, dx) -> 12 * prof(dy, dx))), description = emp)
-            @test crds_epsf_orientation(p8).extended === :rotated
-            @test crds_gridded_epsf(p8; defocus = 1, extended = false).psfs[1].data == permutedims(sym)     # the slice read, as stored
+            # a file without an extended PSF
+            pn = _write_synthetic_epsf(dir, data; pixel_x = px, pixel_y = py, spectral_type = ["G2V"], oversample = os, name = "roman_wfi_epsf_0301.asdf")
+            @test crds_epsf_orientation(pn) == (nodes = :stored, extended = nothing, reason = "nodes as stored")
             # a given origin moves with a rotated node
             g = crds_gridded_epsf(p3; extended = false, origin = (y = 20.0, x = 25.0))
             @test g.psfs[1].origin == (y = 57 + 1 - 20.0, x = 57 + 1 - 25.0)

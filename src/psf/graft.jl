@@ -24,9 +24,8 @@ keeps its normalization either way: the grafted model's sum exceeds the core's b
 `core` is an [`ImagePSF`](@ref) or a [`GriddedPSFModel`](@ref) of them, each node grafted with its own scale; `wings`
 is one `ImagePSF` of the same oversampling.  The core must reach `radius + blend`, and the wings `extent` plus the two
 samples the interpolation stencil reads beyond it.  The result's table holds `extent` and those two samples, keeps the
-core's `fill_value` and fit parameters, and has the core's element type.  A warning is given if the wings match the
-core's angular structure just inside `radius` better transposed or rotated than as given, a sign of a different array
-order.
+core's `fill_value` and fit parameters, and has the core's element type.  The core and the wings must be in the same
+array order and orientation, which the graft does not check.
 
 ```jldoctest
 julia> using CrowdPhot.PSF: ImagePSF, graft_psf
@@ -88,7 +87,6 @@ function graft_psf(core::ImagePSF{T}, wings::ImagePSF; radius::Real, extent::Rea
     else
         Float64(scale)
     end
-    _graft_orientation_check(core, W, radius, os)
     out = Matrix{T}(undef, 2H + 1, 2H + 1)
     for j in -H:H, i in -H:H
         ci, cj = i0 + i, j0 + j
@@ -103,33 +101,3 @@ end
 # Each node grafted with its own scale; grid and fit parameters kept.
 graft_psf(core::GriddedPSFModel, wings::ImagePSF; kw...) =
     GriddedPSFModel([graft_psf(n, wings; kw...) for n in core.psfs], core.grid_y, core.grid_x; core.y, core.x, core.flux, core.bkg)
-
-# Warns when the wings, transposed or rotated, follow the core's angular structure between radius - 4 and radius px
-# (72 azimuthal bins, each profile's mean removed) better than as given: a different array order, which a graft would
-# otherwise join silently.  A margin of 0.2 in correlation leaves alone a nearly symmetric PSF, which matches every way.
-function _graft_orientation_check(core::ImagePSF, W, radius, os)
-    oy, ox = core.origin.y, core.origin.x; i0, j0 = round(Int, oy), round(Int, ox)
-    h = floor(Int, os * radius); lo = max(radius - 4, radius / 2)
-    function profile(f)
-        a = zeros(72); n = zeros(Int, 72)
-        for j in (j0 - h):(j0 + h), i in (i0 - h):(i0 + h)
-            dy, dx = (i - oy) / os, (j - ox) / os
-            lo <= hypot(dy, dx) <= radius || continue
-            b = mod(floor(Int, (atan(dy, dx) + π) / 2π * 72), 72) + 1
-            a[b] += f(i, j); n[b] += 1
-        end
-        v = [n[b] > 0 ? a[b] / n[b] : 0.0 for b in 1:72]
-        return v .- sum(v) / 72
-    end
-    pc = profile((i, j) -> Float64(core.data[i, j]))
-    corr(p) = (d = sqrt(sum(abs2, p) * sum(abs2, pc)); d > 0 ? sum(p .* pc) / d : 0.0)
-    # the transforms about the core's center sample, in sample offsets
-    T_(g) = (i, j) -> (u = g(i - i0, j - j0); W(i0 + u[1], j0 + u[2]))
-    as_given = corr(profile(W))
-    others = (transposed = corr(profile(T_((a, b) -> (b, a)))), rotated_90 = corr(profile(T_((a, b) -> (-b, a)))),
-              rotated_180 = corr(profile(T_((a, b) -> (-a, -b)))))
-    best = argmax(others)
-    others[best] > as_given + 0.2 &&
-        @warn "graft_psf: the wings match the core's angular structure between $lo and $radius px better $(replace(String(best), '_' => ' ')) (correlation $(round(others[best]; digits = 2))) than as given ($(round(as_given; digits = 2))); check the two arrays' order"
-    return nothing
-end
