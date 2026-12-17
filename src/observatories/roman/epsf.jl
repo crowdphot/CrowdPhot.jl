@@ -86,8 +86,8 @@ extra.  This model differs from romancal's, which uses `psf` alone; `extended = 
 they are, and a file without an extended PSF needs it.
 
 The nodes and the extended PSF are oriented to the L2 images' pixels as [`crds_epsf_orientation`](@ref) says, which
-rotates by 180 degrees what STPSF made before its version 2.3.1 (the older files' nodes, and the extended PSFs);
-`node_orientation` and `extended_orientation` override it.
+rotates by 180 degrees the arrays of the files known to be stored rotated; `node_orientation` and
+`extended_orientation` override it.
 """
 function crds_gridded_epsf(path::AbstractString;
         defocus = 0, spectral_type::AbstractString = "G2V", psf_subtype::AbstractString = "psf",
@@ -99,10 +99,7 @@ function crds_gridded_epsf(path::AbstractString;
         "not supported by GriddedPSFModel — build an ImagePSF directly instead."))
     afr = _roman_tree(_load_asdf(path), path)
     (; stamps, os, is_old_format, pixel_x, pixel_y, T) = _crds_stamps(afr, path; defocus, spectral_type, psf_subtype, pixel_integration)
-    # the orientation is the file's, decided on its default slice whichever slice is read
-    dsl = _crds_decision_slice(afr["meta"])
-    ds = defocus == dsl.defocus && spectral_type == dsl.spectral_type ? stamps : _crds_default_stamps(afr, path, psf_subtype; pixel_integration).stamps
-    o = _crds_orientation(afr, path, ds, os, psf_subtype, pixel_integration; node_orientation, extended_orientation, need_extended = extended)
+    o = _crds_orientation(path; node_orientation, extended_orientation, has_extended = extended)
     if o.nodes === :rotated                                  # about the stamp's center, a given origin moved with it
         stamps = [_rot180(s) for s in stamps]
         origin === nothing || (origin = (y = size(stamps[1], 1) + 1 - origin.y, x = size(stamps[1], 2) + 1 - origin.x))
@@ -117,7 +114,7 @@ function crds_gridded_epsf(path::AbstractString;
     # less 4, and CrowdPhot's 1-based pixel is its position less 3: the nodes above fall on the first, central and
     # last L2 pixels, 1, 2044.5 and 4088.
     model = GriddedPSFModel(psfs, Vector{T}(pixel_y .+ (1 - REFERENCE_BORDER)), Vector{T}(pixel_x .+ (1 - REFERENCE_BORDER)))
-    return extended ? graft_extended(model, o.wings, extent; whole_model = is_old_format) : model
+    return extended ? graft_extended(model, _crds_wings(afr, path, psf_subtype, os, T, pixel_integration, o.extended), extent; whole_model = is_old_format) : model
 end
 
 # A file's node stamps for one (defocus, spectral type), (y, x) order, pixel-integrated: what `crds_gridded_epsf` builds
@@ -204,9 +201,30 @@ end
 
 _rot180(A::AbstractMatrix) = A[end:-1:1, end:-1:1]
 
-# STPSF releases before this one apply the Roman WFI's field-dependent Zernike wavefront error in flipped coordinates,
-# which rotates the aberrations' (not the pupil's) structure in its PSFs by 180 degrees against the detector
-const STPSF_ROTATION_FIX = v"2.3.1"
+# The Roman CRDS ePSF reference files whose arrays are stored rotated by 180 degrees against the L2 images' pixels, by
+# their number (roman_wfi_epsf_NNNN.asdf; issue #68).  STPSF before version 2.3.1 applied the WFI's field-dependent
+# wavefront error in flipped coordinates, which turns the aberrations' structure (not the pupil's, so not the diffraction
+# spikes) half a turn (spacetelescope/stpsf#196).  Each entry is one delivery, the ePSFs of every detector and band,
+# which CRDS replaces together: checked on the files of it cached here, and taken to hold for all of it.  `nodes` and
+# `extended` say which of the files' arrays are rotated.  A file not listed is used as stored.
+# dev/crds_epsf_orientation.jl checks a new delivery; the CRDS ePSF workflow runs it when CRDS publishes one.
+const ROTATED_EPSFS = (
+    (numbers = 1:144, nodes = true, extended = true,
+     delivery = "roman_wfi_epsf_0002.rmap (roman_0030.pmap): made with STPSF 2.0.0, which the files state"),
+    (numbers = 145:288, nodes = true, extended = true,
+     delivery = "roman_wfi_epsf_0004.rmap and 0005.rmap (roman_0043.pmap, roman_0078.pmap): made with STPSF 2.0.0, which the files state"),
+    (numbers = 289:432, nodes = false, extended = true,
+     delivery = "roman_wfi_epsf_0006.rmap (roman_0093.pmap): empirical nodes, and an extended PSF that matches them only rotated"),
+)
+
+# The ROTATED_EPSFS entry of the file at `path`, by its name; `nothing` for a file not listed
+function _rotated_epsf(path)
+    m = match(r"^roman_wfi_epsf_(\d+)\.asdf$", basename(path))
+    m === nothing && return nothing
+    n = parse(Int, m[1])
+    i = findfirst(e -> n in e.numbers, ROTATED_EPSFS)
+    return i === nothing ? nothing : ROTATED_EPSFS[i]
+end
 
 """
     crds_epsf_orientation(path; psf_subtype = "psf", node_orientation = :auto, extended_orientation = :auto)
@@ -219,123 +237,41 @@ their center), and `reason` says why.  `extended` is `nothing` for a file withou
 PSF models made with STPSF before version 2.3.1 are rotated by 180 degrees against the detector: STPSF applied the
 Roman WFI's field-dependent wavefront error (its Zernike polynomials) in flipped coordinates, which turns the
 aberrations' structure (not the pupil's, so not the diffraction spikes) half a turn.  It was fixed in STPSF 2.3.1
-([spacetelescope/stpsf#196](https://github.com/spacetelescope/stpsf/pull/196)).  The older, STPSF-made files' nodes
-and extended PSFs, and the newer files' extended PSFs, are affected; the newer files' empirical nodes, made from the
-data, are not.  The rules:
-
-1. The nodes are rotated if the description says they were made with STPSF before version 2.3.1, in a sentence that
-   is not about the extended PSF (the older files' first sentence: `"made using stpsf version 2.0.0"`).  The extended
-   PSF is rotated if a sentence about it names an STPSF version before 2.3.1, or, when no such sentence names a
-   version, if the nodes' version is before 2.3.1.
-2. Otherwise the nodes are kept as stored (empirical, or STPSF of an unknown version), and the extended PSF is compared
-   with them: the asymmetric structure of their angular profiles between 2 and 4 native px.  It is rotated if it
-   matches them better rotated, kept if it matches as stored, and an error asks for `extended_orientation` if neither
-   is clearly better.  The current empirical files (CRDS context `roman_0093.pmap`) state no version, and their
-   extended PSFs match their nodes only rotated (correlations 0.92-0.98 rotated, -0.4 to 0.2 as stored, every detector
-   tried).
-3. When a version decides the extended PSF and the comparison is clear, a disagreement between them is warned about.
-
-`node_orientation` and `extended_orientation` (`:auto`, `:stored` or `:rotated`) override the rules.  The orientation
-is the file's: the comparison reads the nodes of its in-focus slice (defocus 0, spectral type `"G2V"`, or the file's
-first of either when it lacks it) whichever slice a reader returns.  Defocus reshapes the structure the comparison
-reads: on the older STPSF files the in-focus slices decide clearly, while their defocused slices give no clear
-answer or, in one case, the wrong one; the spectral type makes no difference.
+([spacetelescope/stpsf#196](https://github.com/spacetelescope/stpsf/pull/196)).  Every ePSF file CRDS has released
+up to context `roman_0104.pmap` is affected: the older, STPSF-made files (`roman_wfi_epsf_0001.asdf` to `0288`) in
+their nodes and extended PSFs, and the empirical files (`0289` to `0432`, from context `roman_0093.pmap`) in their
+extended PSFs alone.  CrowdPhot lists these files by name and rotates their affected arrays; a file not listed,
+including one renamed, is used as stored.  New deliveries are checked as CRDS publishes them, and the list is updated
+when one is affected.  `node_orientation` and `extended_orientation` (`:auto`, `:stored` or `:rotated`) override it.
 """
 function crds_epsf_orientation(path::AbstractString; psf_subtype::AbstractString = "psf", node_orientation::Symbol = :auto,
                                extended_orientation::Symbol = :auto)
     psf_subtype in ("psf", "psf_noipc") || throw(ArgumentError("psf_subtype must be \"psf\" or \"psf_noipc\", got $(repr(psf_subtype))"))
     afr = _roman_tree(_load_asdf(path), path)
-    s = _crds_default_stamps(afr, path, psf_subtype)
     key = psf_subtype == "psf" ? "extended_psf" : "extended_psf_noipc"
-    o = _crds_orientation(afr, path, s.stamps, s.os, psf_subtype, :exact; node_orientation, extended_orientation, need_extended = haskey(afr, key))
-    return (; o.nodes, o.extended, o.reason)
+    return _crds_orientation(path; node_orientation, extended_orientation, has_extended = haskey(afr, key))
 end
 
-# The slice the orientation is decided on: in focus (defocus 0; the file's first if it has none), G2V (or the first
-# spectral type).  Defocus reshapes the 2-4 px structure the comparison reads: on the old STPSF files the in-focus slices
-# decide cleanly (0.99-1.00 against -0.57 to -0.06), defocus 1 and 2 are unclear and F213's defocus 2 picks the wrong
-# orientation; the spectral type changes the correlations by under 0.03
-function _crds_decision_slice(meta)
-    dl, sp = meta["defocus"], meta["spectral_type"]
-    return (defocus = dl[something(findfirst(==(0), dl), 1)], spectral_type = "G2V" in sp ? "G2V" : first(sp))
-end
-
-# The deciding slice's stamps, for the orientation's comparison
-function _crds_default_stamps(afr, path, psf_subtype; pixel_integration = :exact)
-    haskey(afr, "meta") || throw(ArgumentError("$path does not contain a \"roman.meta\" key"))
-    return _crds_stamps(afr, path; _crds_decision_slice(afr["meta"])..., psf_subtype, pixel_integration)
-end
-
-# The orientation rules (crds_epsf_orientation's docstring), on stamps as stored; with need_extended, also the extended
-# PSF, oriented (`wings`, an ImagePSF centered on its center sample).
-function _crds_orientation(afr, path, stamps, os, psf_subtype, pixel_integration; node_orientation, extended_orientation, need_extended)
+# crds_epsf_orientation's decision, by the file's name
+function _crds_orientation(path; node_orientation, extended_orientation, has_extended)
     for (k, v) in (("node_orientation", node_orientation), ("extended_orientation", extended_orientation))
         v in (:auto, :stored, :rotated) || throw(ArgumentError("$k must be :auto, :stored or :rotated, got $(repr(v))"))
     end
-    # The provenance, sentence by sentence of the file-wide description (these phrases: issue #68).  Nodes made by STPSF
-    # say so in a sentence not about the extended PSF ("Simulated point spread functions (PSFs) made using stpsf version
-    # 2.0.0"); the empirical files' describe their data, and the old ones also use the word "empirical" (convolved "to make
-    # them more like empirical PSFs"), so it cannot mark them.  A version in a sentence about the extended PSF is its own;
-    # the nodes' version, in an STPSF file, is the extended PSF's too
-    sentences = split(string(get(afr["meta"], "description", "")), r"(?<=\.)\s+")
-    vof(t) = (m = match(r"stpsf\s+version\s+v?(\d+\.\d+(?:\.\d+)?)"i, t); m === nothing ? nothing : VersionNumber(m[1]))
-    about_ext(t) = occursin(r"extended"i, t)
-    node_sentence = findfirst(t -> occursin(r"made using stpsf"i, t) && !about_ext(t), sentences)
-    stpsf_nodes = node_sentence !== nothing
-    node_version = stpsf_nodes ? vof(sentences[node_sentence]) : nothing
-    ext_versions = filter(!isnothing, [vof(t) for t in sentences if about_ext(t)])
-    ext_version = !isempty(ext_versions) ? first(ext_versions) : node_version
-    flip(o) = o === :stored ? :rotated : :stored
-    byv(v) = v === nothing ? nothing : v < STPSF_ROTATION_FIX ? :rotated : :stored
-    why = String[]
-    nodes = if node_orientation !== :auto
-        push!(why, "nodes $node_orientation as asked"); node_orientation
-    elseif node_version !== nothing
-        push!(why, "nodes made with STPSF $node_version: $(byv(node_version))"); byv(node_version)
-    else
-        push!(why, stpsf_nodes ? "nodes made with STPSF of an unstated version: as stored" : "nodes not made by STPSF: as stored"); :stored
+    e = _rotated_epsf(path)
+    function decide(what, asked, listed)
+        asked === :auto || return asked, "$what $asked as asked"
+        e !== nothing && listed && return :rotated, "$what rotated: $(basename(path)) is in $(e.delivery)"
+        return :stored, "$what as stored"
     end
-    need_extended || return (; nodes, extended = nothing, reason = join(why, "; "), wings = nothing)
-    E = _crds_extended(afr, path, psf_subtype, os, eltype(stamps[1]), pixel_integration)
-    # the comparison: the extended PSF against the nodes, both as stored, by their angular structure at 2-4 px
-    mean_node = sum(stamps) / length(stamps)
-    cn = (size(mean_node) .+ 1) .÷ 2; ce = (size(E) .+ 1) .÷ 2
-    pn = _ring_profile(mean_node, cn, os, false)
-    c_same, c_opp = _corr(pn, _ring_profile(E, ce, os, false)), _corr(pn, _ring_profile(E, ce, os, true))
-    relative = max(c_same, c_opp) >= 0.5 && abs(c_same - c_opp) >= 0.3 ? (c_same > c_opp ? :same : :opposite) : :unclear
-    bycheck = relative === :same ? nodes : relative === :opposite ? flip(nodes) : nothing
-    cstr = "the extended PSF against the nodes: $(round(c_same; digits = 2)) as stored, $(round(c_opp; digits = 2)) rotated"
-    extended = if extended_orientation !== :auto
-        push!(why, "extended PSF $extended_orientation as asked"); extended_orientation
-    elseif ext_version !== nothing
-        byversion = byv(ext_version)
-        push!(why, "extended PSF made with STPSF $ext_version: $byversion")
-        bycheck !== nothing && bycheck !== byversion &&
-            @warn "crds_epsf_orientation: $path states STPSF $ext_version for its extended PSF, so it is $byversion, but its comparison with the nodes says $bycheck ($cstr); pass extended_orientation to choose"
-        byversion
-    elseif bycheck !== nothing
-        push!(why, "extended PSF by comparison with the nodes ($cstr): $bycheck"); bycheck
-    else
-        throw(ArgumentError("$path states no STPSF version, and its extended PSF matches its nodes neither as stored nor rotated by 180 degrees clearly ($cstr); pass extended_orientation = :stored or :rotated"))
-    end
-    wings = ImagePSF(extended === :rotated ? _rot180(E) : E; oversampling = os)    # centered on the file's center sample
-    return (; nodes, extended, reason = join(why, "; "), wings)
+    nodes, why_nodes = decide("nodes", node_orientation, e !== nothing && e.nodes)
+    has_extended || return (; nodes, extended = nothing, reason = why_nodes)
+    extended, why_extended = decide("extended PSF", extended_orientation, e !== nothing && e.extended)
+    return (; nodes, extended, reason = "$why_nodes; $why_extended")
 end
 
-# A table's angular profile between 2 and 4 native px about the sample c (72 bins, its mean removed); `flip` reads it
-# rotated by 180 degrees about c
-function _ring_profile(A, c, os, flip)
-    a = zeros(72); n = zeros(Int, 72); h = 4os
-    for j in -h:h, i in -h:h
-        2 <= hypot(i, j) / os <= 4 || continue
-        b = mod(floor(Int, (atan(i, j) + π) / 2π * 72), 72) + 1
-        a[b] += flip ? A[c[1] - i, c[2] - j] : A[c[1] + i, c[2] + j]; n[b] += 1
-    end
-    v = a ./ max.(n, 1)
-    return v .- sum(v) / 72
-end
-
-_corr(p, q) = (d = sqrt(sum(abs2, p) * sum(abs2, q)); d > 0 ? sum(p .* q) / d : 0.0)
+# A file's extended PSF turned as `extended` says: an ImagePSF centered on its center sample
+_crds_wings(afr, path, psf_subtype, os, T, pixel_integration, extended) =
+    (E = _crds_extended(afr, path, psf_subtype, os, T, pixel_integration); ImagePSF(extended === :rotated ? _rot180(E) : E; oversampling = os))
 
 """
     crds_extended_epsf(path; psf_subtype = "psf", pixel_integration = :exact, node_orientation = :auto,
@@ -348,15 +284,18 @@ of the whole detector, without spatial variation, that reaches far beyond the no
 files).  It is the `wings` to graft onto an ePSF known only to some radius, such as one built from stars
 ([`bootstrap_psf`](@ref CrowdPhot.Joint.bootstrap_psf)'s `wings`); [`crds_gridded_epsf`](@ref) grafts it onto the
 file's own nodes.  An old-format file's extended PSF (the optical PSF alone, summing to about 1) is convolved with the
-pixel response as its nodes are (`pixel_integration`); a new-format one is used as stored.
+pixel response as its nodes are (`pixel_integration`); a new-format one is used as stored.  `node_orientation` does
+not change the extended PSF; it is validated as [`crds_gridded_epsf`](@ref)'s is.
 """
 function crds_extended_epsf(path::AbstractString; psf_subtype::AbstractString = "psf", pixel_integration::Symbol = :exact,
                             node_orientation::Symbol = :auto, extended_orientation::Symbol = :auto)
     psf_subtype in ("psf", "psf_noipc") || throw(ArgumentError("psf_subtype must be \"psf\" or \"psf_noipc\", got $(repr(psf_subtype))"))
     afr = _roman_tree(_load_asdf(path), path)
-    s = _crds_default_stamps(afr, path, psf_subtype; pixel_integration)
+    haskey(afr, "meta") || throw(ArgumentError("$path does not contain a \"roman.meta\" key"))
     key = psf_subtype == "psf" ? "extended_psf" : "extended_psf_noipc"
     haskey(afr, key) || throw(ArgumentError("$path has no \"$key\""))
-    return _crds_orientation(afr, path, s.stamps, s.os, psf_subtype, pixel_integration; node_orientation, extended_orientation,
-                             need_extended = true).wings
+    os = Int(afr["meta"]["oversample"])
+    os > 0 || throw(ArgumentError("$path has non-positive meta.oversample=$os"))
+    o = _crds_orientation(path; node_orientation, extended_orientation, has_extended = true)
+    return _crds_wings(afr, path, psf_subtype, os, eltype(afr[key][]), pixel_integration, o.extended)
 end

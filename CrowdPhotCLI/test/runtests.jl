@@ -977,8 +977,7 @@ function synthetic_roman(dir; ny = 64, nx = 64, σ = 1.0, flux = 2000.0, bkg = 1
     # STPSF's detector pixels: the L2 file's plus 3 (0-based, with the 4-pixel reference border)
     # tagged as CRDS tags its ePSF files, which the format's detection reads
     tag = "asdf://stsci.edu/datamodels/roman/tags/reference_files/epsf-1.0.0"
-    # its extended PSF, the same Gaussian to 48 px (the default extent, 45, and the stencil's samples); the description
-    # states an STPSF version after the orientation fix, which decides the orientation of a profile too symmetric to tell
+    # its extended PSF, the same Gaussian to 48 px (the default extent, 45, and the stencil's samples)
     ext = CrowdPhot.PSF.tabulate_epsf(CrowdPhot.PSF.CircularGaussianPSF(; y = 0.0, x = 0.0, fwhm = 2sqrt(2log(2)) * σ, flux = 1.0, bkg = 0.0); oversampling, size_fwhm = 20)
     ASDF.save(epsf, OrderedDict("roman" => ASDF.TaggedMapping(tag, OrderedDict("meta" => OrderedDict("pixel_x" => [4.0, nx + 3.0, 4.0, nx + 3.0], "pixel_y" => [4.0, 4.0, ny + 3.0, ny + 3.0],
                                                                              "oversample" => oversampling, "spectral_type" => ["A0V", "G2V"], "defocus" => [0],
@@ -1140,11 +1139,7 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         scat, _ = read_catalog(joinpath(dir, "run_spike", "photometry", "image", "r01_wfi02_f146_cal", "catalog.parquet"))
         @test !isempty(scat.spike_ratio) && all(==(0), scat.spike_ratio)
         # extended_orientation: an entry is an input of the images that read its file (here the CRDS ePSF, for spike_ratio),
-        # so adding one makes the image stale.  A file whose orientation CrowdPhot cannot decide (a symmetric extended PSF,
-        # and no STPSF version), of the same name: the image fails without the entry and fits with it.  A value other than
-        # "stored" or "rotated", or a file no image reads, is an error
-        amb = last(synthetic_roman(mktempdir(); description = "Synthetic PSFs."))
-        CrowdPhotCLI.CRDS_REFERENCES[] = (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => amb)
+        # so adding one makes the image stale, and removing it again.  A value other than "stored" or "rotated" is an error
         eo(v) = (write(joinpath(dir, "eo.toml"), read(joinpath(dir, "spike.toml"), String) * "[photometry.image.psf]\nextended_orientation = $v\n"); load_config(joinpath(dir, "eo.toml")))
         rot = "{\"$(basename(epsf))\" = \"rotated\"}"
         @test_throws r"stale.*psf extended_orientation roman_wfi_epsf_test.asdf"s run_stage(stage, eo(rot))
@@ -1152,9 +1147,10 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         @test code == 0 || (println(text); false)
         rrot = TOML.parsefile(joinpath(dir, "run_spike", "photometry", "image", "r01_wfi02_f146_cal", "record.toml"))
         @test rrot["inputs"]["psf extended_orientation $(basename(epsf))"] == "rotated" && !haskey(rrot["options"]["photometry.image.psf"], "extended_orientation")
-        # the entry removed, the image is stale again, and its redo fails
+        # the entry removed, the image is stale again, and redone without it
+        @test_throws r"stale.*psf extended_orientation roman_wfi_epsf_test.asdf"s run_stage(stage, load_config(joinpath(dir, "spike.toml")))
         code, text = capture(() -> run_stage(stage, load_config(joinpath(dir, "spike.toml")); mode = :rerun))
-        @test code == 1 && occursin("states no STPSF version", text)
+        @test code == 0 || (println(text); false)
         @test_throws "extended_orientation: \"$(basename(epsf))\" must be \"stored\" or \"rotated\", not \"flipped\"" run_stage(stage, eo("{\"$(basename(epsf))\" = \"flipped\"}"))
         @test_throws "extended_orientation must be a table of CRDS ePSF file names" run_stage(stage, eo("\"rotated\""))
         # an entry no image reads is not used, with a warning: a run cut to some of its images keeps its config
@@ -2004,16 +2000,15 @@ end
         code, text = capture(() -> run_stage(joint, spike_eo("roman_wfi_epsf_other.asdf")))
         @test code == 0 && occursin("already finished", text) || (println(text); false)
         @test_throws r"the plan is stale.*input wings choice r01_wfi02_f146_cal: changed"s run_stage(joint, spike_eo(basename(epsf)))
-        # with CRDS giving a file of the same name whose orientation CrowdPhot cannot decide, the cell fits once the plan made
-        # again carries the entry, and fails when the plan is made again without it
-        amb = last(synthetic_roman(mktempdir(); description = "Synthetic PSFs."))
-        with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => amb)) do
+        # the plan made again carries the entry, and the cell fits with it; made again without it, it carries none
+        with_hook(CrowdPhotCLI.CRDS_REFERENCES, (header; context, reftypes, mode) -> Dict("apcorr" => APCORR, "epsf" => epsf)) do
             for (c, ok) in ((spike_eo(basename(epsf)), true), (sp, false))
                 code, text = capture(() -> run_stage(plan, c; mode = :rerun))
                 @test code == 0 || (println(text); false)
-                ok && @test all(im -> im.meta["wings_choice"]["extended_orientation"] == "rotated", CrowdPhot.Joint.read_plan(joinpath(dir, "run_spike", "plan", region)).images)
+                @test all(im -> get(im.meta["wings_choice"], "extended_orientation", nothing) == (ok ? "rotated" : nothing),
+                          CrowdPhot.Joint.read_plan(joinpath(dir, "run_spike", "plan", region)).images)
                 code, text = capture(() -> run_stage(joint, c; mode = :rerun))
-                @test ok ? (code == 0 || (println(text); false)) : code == 1 && occursin("states no STPSF version", text)
+                @test code == 0 || (println(text); false)
             end
         end
         # the format is the stage's option: changed, the cell is stale; redone in ASDF, keeping its tile's working files

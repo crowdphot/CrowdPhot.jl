@@ -1,0 +1,3 @@
+# The CRDS ePSF rules (.rmap) whose delivery has been checked for arrays stored rotated (dev/crds_epsf_orientation.jl).
+# The CRDS ePSF workflow compares the latest context's rules with the last line.
+roman_wfi_epsf_0006.rmap

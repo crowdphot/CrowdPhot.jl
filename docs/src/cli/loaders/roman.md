@@ -63,14 +63,14 @@ extended PSF. The bootstrap grafts the same extended PSF onto the ePSF it builds
 needs the bootstrap's `oversampling` to be the CRDS file's, 4. `extended = false` keeps the nodes as the file stores
 them, as romancal uses them, and a bootstrap's ePSF ends at its `size`.
 
-The extended PSFs of some CRDS files are stored rotated by 180 degrees against their nodes. CrowdPhot decides which from
-the file's description or, when that names no STPSF version, by comparing the two ([`crds_epsf_orientation`](@ref
-CrowdPhot.Roman.crds_epsf_orientation)). When the comparison is unclear, the image fails with an error naming the file,
-and `extended_orientation` decides it, for example `extended_orientation = {"roman_wfi_epsf_0354.asdf" = "rotated"}`. An
-entry applies wherever that file's extended PSF is read: the start, the wings of the bootstrap or of a PSF file, and
-`spike_ratio`'s, in `photometry image` and in `photometry joint`. Each entry is an input of the images that read its
-file, so changing it makes only those images stale. An entry for a file that no image reads is not used, with a warning,
-so a run cut down to some of its images keeps its configuration.
+The extended PSFs of the CRDS files released so far are stored rotated by 180 degrees against the images. CrowdPhot
+lists these files by name and turns their extended PSFs ([`crds_epsf_orientation`](@ref
+CrowdPhot.Roman.crds_epsf_orientation)); a file not listed is used as stored. `extended_orientation` overrides the list
+for a file, for example `extended_orientation = {"roman_wfi_epsf_0412.asdf" = "stored"}`. An entry applies wherever that
+file's extended PSF is read: the start, the wings of the bootstrap or of a PSF file, and `spike_ratio`'s, in `photometry
+image` and in `photometry joint`. Each entry is an input of the images that read its file, so changing it makes only
+those images stale. An entry for a file that no image reads is not used, with a warning, so a run cut down to some of
+its images keeps its configuration.
 
 **`spike_ratio`: supported.** With `spike_ratio` among a stage's `columns`, the image also carries its CRDS ePSF's whole
 extended PSF, for the IPC and pixel integration that `[photometry.image.psf]` chooses. The catalog's `spike_ratio` uses
