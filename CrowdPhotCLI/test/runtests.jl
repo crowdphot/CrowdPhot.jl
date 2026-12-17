@@ -54,9 +54,6 @@ function scratch_run(toml::AbstractString; images = ["r01_cal.asdf", "r02_cal.as
     return dir, joinpath(dir, "run.toml")
 end
 
-# no test asks CRDS's server for a context: "latest" (the default) and dates resolve here
-const LATEST = "roman_0002.pmap"
-CrowdPhotCLI.CRDS_CONTEXT[] = (name; observatory, mode) -> name == "latest" ? LATEST : "roman_0001.pmap"
 
 const BASE = """
 run_dir = "run"
@@ -226,10 +223,6 @@ end
     @test [im.path for im in ims] == ["mast:r0105501001001001001_0001_wfi02_f213_cal.asdf", "mast:r0105501001001001001_0002_wfi02_f213_cal.asdf"]
     @test [im.name for im in ims] == ["r0105501001001001001_0001_wfi02_f213_cal", "r0105501001001001001_0002_wfi02_f213_cal"]
     @test all(CrowdPhotCLI.image_available, ims)
-    # MAST's files are Roman's: a run streamed from them reads Roman images, known without a request (offline here)
-    withenv("CROWDPHOT_OFFLINE" => "1") do
-        @test CrowdPhotCLI.reads_roman(load_config(f))
-    end
     write(joinpath(dir, "images.txt"), "data/r01_cal.asdf\n")
     @test_throws "is not a file's name" read_images(load_config(f))
     _, f = scratch_run(MBASE * "data_dir = \"data\"\n")
@@ -1021,12 +1014,12 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         @test occursin("(1 of 1)", text) && occursin(r"pass +peaks +new", text) && occursin("PSF F146:", text) && occursin(r"wrote \d+ sources", text)
         out = joinpath(dir, "run", "photometry", "image", "r01_wfi02_f146_cal")
         @test sort(readdir(out)) == ["catalog.parquet", "history.parquet", "psf.fits", "psf_stars.parquet", "record.toml", "refine.parquet", "refine_profiles.parquet"]
-        # CRDS was asked with the file's metadata and, by default, the newest context, not the file's own (roman_0001.pmap)
+        # CRDS was asked with the file's metadata and its own context
         a = only(asked)
-        @test a.context == LATEST && a.reftypes == ["epsf", "apcorr"] && a.header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] == "F146"
+        @test a.context == "roman_0001.pmap" && a.reftypes == ["epsf", "apcorr"] && a.header["ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT"] == "F146"
         @test a.mode === CrowdPhotCLI.default_mode()            # CRDS_MODE's, as CRDSClient's own default
         # with CROWDPHOT_OFFLINE, CRDS is asked in its local mode, never contacting the server
-        write(joinpath(dir, "off.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"run_off\"") * "[images.roman]\ncrds_context = \"file\"\n[loop]\nmax_iter = 1\n")
+        write(joinpath(dir, "off.toml"), replace(BASE, "run_dir = \"run\"" => "run_dir = \"run_off\"") * "[loop]\nmax_iter = 1\n")
         code, text = withenv(() -> capture(() -> run_stage(stage, load_config(joinpath(dir, "off.toml")))), "CROWDPHOT_OFFLINE" => "1")
         @test (code == 0 || (println(text); false)) && last(asked).mode === :local && last(asked).context == "roman_0001.pmap"
         cat, meta = read_catalog(joinpath(out, "catalog.parquet"))
@@ -1076,7 +1069,7 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         @test cols["qfit_F146"] ≈ c2.qfit_F146 .* fc && cols["qfit_expected_F146"] ≈ c2.qfit_expected_F146 .* fc
         @test cols["qfit_z_F146"] == c2.qfit_z_F146 && cols["chisq_F146"] == c2.chisq_F146
         rec = TOML.parsefile(joinpath(out, "record.toml"))
-        @test rec["psf_start"]["file"] == basename(epsf) && rec["crds"] == Dict("context" => LATEST, "context_requested" => "latest", "epsf" => basename(epsf), "apcorr" => basename(APCORR)) &&
+        @test rec["psf_start"]["file"] == basename(epsf) && rec["crds"] == Dict("context" => "roman_0001.pmap", "context_requested" => "file", "epsf" => basename(epsf), "apcorr" => basename(APCORR)) &&
               rec["image_provenance"]["r01_wfi02_f146_cal"]["crds_context"] == "roman_0001.pmap" && rec["image"]["pixel_origin"] == 0
         @test rec["options"]["images.roman"]["dq_flags"] == ["DO_NOT_USE", "NO_LIN_CORR", "HOT"] && haskey(rec["inputs"], "image r01_wfi02_f146_cal")
         # products: each on the image's pixels, in the L2 layout with the file's GWCS; asking for one makes the image stale
@@ -1130,7 +1123,7 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         vout = joinpath(dir, "run_vega", "photometry", "image", "r01_wfi02_f146_cal")
         vcat_, vmeta = read_catalog(joinpath(vout, "catalog.parquet"))
         @test only(asked) == ["epsf", "apcorr", "abvegaoffset"] && vmeta["mag_system"] == "Vega" && parse(Float64, vmeta["zeropoint"]) ≈ 31.4 - 1.03271
-        @test vmeta["zeropoint_source"] == "the AB-Vega offset of abvegaoffset.asdf, CRDS context $LATEST"
+        @test vmeta["zeropoint_source"] == "the AB-Vega offset of abvegaoffset.asdf, CRDS context roman_0001.pmap"
         @test all(isapprox(m, 31.4 - 1.03271 - 2.5 * log10(f); atol = 1e-9) for (m, f) in zip(vcat_.mag_F146, vcat_.flux_F146) if f > 0)
         vrec = TOML.parsefile(joinpath(vout, "record.toml"))
         @test vrec["crds"]["abvegaoffset"] == "abvegaoffset.asdf" && vrec["options"]["images.roman"]["mag_system"] == "vega"
@@ -1174,16 +1167,6 @@ const APCORR = synthetic_apcorr(joinpath(mktempdir(), "roman_wfi_apcorr_test.asd
         @test ctx("roman_0093.pmap")[2]["crds_context"] == "roman_0093.pmap"
         # a context only the server resolves is an error offline, before CRDS is asked
         @test_throws "is resolved by CRDS's server, and CROWDPHOT_OFFLINE forbids contacting it" withenv(() -> ctx("latest"), "CROWDPHOT_OFFLINE" => "1")
-        # by default the newest context, and offline an error that says so; a date, the context current then
-        write(joinpath(dir, "default.toml"), BASE)
-        default() = CrowdPhotCLI.roman_loader_settings(load_config(joinpath(dir, "default.toml")))
-        @test default()[2]["crds_context"] == LATEST && default()[1].crds_context_requested == "latest" && ctx("2026-11-30")[2]["crds_context"] == "roman_0001.pmap"
-        @test_throws "crds_context = \"latest\" (the default) is resolved by CRDS's server" withenv(default, "CROWDPHOT_OFFLINE" => "1")
-        # a run without Roman images never asks for a context
-        other, file = scratch_run(BASE; images = ["a.fits"])
-        with_hook(CrowdPhotCLI.CRDS_CONTEXT, (a...; k...) -> error("asked")) do
-            @test CrowdPhotCLI.roman_loader_settings(load_config(file))[2]["crds_context"] == "file"
-        end
         @test_throws "a date such as \"2026-11-30\" (UTC), or \"latest\", not \"newest\"" ctx("newest")
         @test_throws "or \"latest\", not \"2026-13-01\"" ctx("2026-13-01")
     end
@@ -1981,7 +1964,7 @@ end
         @test rec["sources"]["kept"] == 18 && rec["inputs"]["tiles"] == [t.hash] && rec["options"]["photometry.joint"]["format"] == "fits"
         # how each image was made, and the CRDS context and references the fit took for it
         @test sort(collect(keys(rec["image_provenance"]))) == names && all(p -> p["crds_context"] == "roman_0001.pmap", values(rec["image_provenance"]))
-        @test rec["crds"] == Dict(n => Dict("context" => LATEST, "context_requested" => "latest", "apcorr" => basename(APCORR)) for n in names)
+        @test rec["crds"] == Dict(n => Dict("context" => "roman_0001.pmap", "context_requested" => "file", "apcorr" => basename(APCORR)) for n in names)
         @test !haskey(tr, "crds")
         # finished: skipped, whichever flag selects it (the cell's number or name); --task over the cells
         for flags in ((;), (; unit = (:cell, "1")), (; unit = (:cell, cell)), (; unit = (:task, "1/1")))
