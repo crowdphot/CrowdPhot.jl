@@ -49,7 +49,7 @@ CrowdPhotParquet2Ext = ["Parquet2", "Tables"]
 
 [compat]
 Adapt = "4"
-ASDF = "2.1.2"
+ASDF = "2.2"
 CFITSIO = "1.6.1"
 Atomix = "1.2"
 ConstructionBase = "1.1"
@@ -66,7 +66,7 @@ LinearOperators = "2.2"
 Logging = "1"
 LoopVectorization = "0.12.129"
 LossFunctions = "1.2"
-MD5 = "0.2"
+MD5 = "0.2.4"
 Parquet2 = "0.2.37"
 PrecompileTools = "1.1"
 Printf = "1"
