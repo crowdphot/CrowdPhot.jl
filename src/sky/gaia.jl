@@ -371,11 +371,12 @@ function query_gaia_dr4(area::SkyArea; cache::AbstractString, mirror = GAIA_DR4_
         (length(keep), [_dr4_column(c, getproperty(t, Symbol(c))[keep]) for c in GAIA_DR4_COLUMNS])
     end
     counts = first.(parts)
-    columns = isempty(parts) ? [c == "source_id" ? Int64[] : c == "unreliable_astrometry" ? Bool[] : Float64[] for c in GAIA_DR4_COLUMNS] :
-              [reduce(vcat, [p[2][k] for p in parts]) for k in eachindex(GAIA_DR4_COLUMNS)]
-    allunique(columns[1]) || throw(ArgumentError("a Gaia DR4 source_id came twice in the files read"))
-    order = sortperm(columns[1])
-    columns = [c[order] for c in columns]
+    isempty(parts) && (parts = [(0, [c == "source_id" ? Int64[] : c == "unreliable_astrometry" ? Bool[] : Float64[] for c in GAIA_DR4_COLUMNS])])
+    ids = reduce(vcat, [p[2][1] for p in parts])
+    allunique(ids) || throw(ArgumentError("a Gaia DR4 source_id came twice in the files read"))
+    order = sortperm(ids)
+    # one column at a time, its pieces let go as it is joined, so that the catalog is not held three times over
+    columns = [reduce(vcat, [popfirst!(p[2]) for p in parts])[order] for _ in GAIA_DR4_COLUMNS]
     @info "Gaia DR4: $(length(order)) of the $(sum(counts; init = 0)) sources read are in the area"
     return (; columns = NamedTuple{Tuple(Symbol.(GAIA_DR4_COLUMNS))}(Tuple(columns)), units = copy(_GAIA_DR4_UNITS),
             files = [(; path = f.path, md5 = f.md5, rows = n) for (f, n) in zip(files, counts)], mirror, rows = length(order))
