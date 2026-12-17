@@ -60,7 +60,7 @@ end
            (61315.168055, 10.750634188829963, 61315.16885574074, [0.9884636886346991, 0.1328535279401444, 0.05768277970468111])]
     for (mjd, years, tt, earth) in ref
         @test abs(gaia_years(mjd, 2016.0) - years) * 365.25 * 86400 < 2e-3        # s: TDB taken as TT
-        @test gaia_years(mjd) ≈ gaia_years(mjd, 2016.0) - 1.5                     # by default from DR4's epoch, 2017.5
+        @test gaia_years(mjd, 2017.5) ≈ gaia_years(mjd, 2016.0) - 1.5
         @test CrowdPhot.Astrometry._tt_mjd(mjd) ≈ tt atol = 1e-9
         @test norm(observer_position(mjd) - earth) * 1.496e8 < 0.5        # km
     end

@@ -171,7 +171,7 @@ function query_run(ctx, u, dir)
     groups = gaia_row_groups(r.columns.source_id)
     meta = Dict{String, String}("catalog" => s.kind, "format_version" => string(CATALOG_VERSION), "service" => r.service.url, "table" => r.service.table,
                                 "area" => area_text, "healpix_level" => string(s.level), "rows" => string(r.rows), "queried" => _iso(started),
-                                "row_groups" => _json_groups(groups))
+                                "epoch" => string(CrowdPhot.Sky.GAIA_DR3_EPOCH), "row_groups" => _json_groups(groups))
     s.where === nothing || (meta["where"] = s.where)
     write_catalog(joinpath(dir, "catalog.parquet"), r.columns; r.units, meta, row_groups = [g.rows for g in groups], statistics = ["source_id"])
     @info "query: $(r.rows) sources in $(length(groups)) row groups"

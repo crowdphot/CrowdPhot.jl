@@ -95,9 +95,24 @@ moves between the catalog's epoch and the image's.  `query` writes its catalog i
 the groups an image needs are read; a reference file without each group's `source_id` range is read whole.
 """
 function reference_catalog(a, image)
-    path = a.from_query ? joinpath(a.catalog, "catalog.parquet") : a.catalog
     years = abs(2000 + (image.epoch - 51544.5) / 365.25 - a.reference.epoch)      # MJD 51544.5 is J2000.0
     margin = (a.options.coarse_rad + FASTEST_PROPER_MOTION * years) / 3600
     pixels = keys(healpix_cover(SkyArea([footprint_polygon(image)]; margin), REFERENCE_LEVEL))
-    return first(read_catalog(path; ranges = "source_id" => gaia_source_ranges(pixels, REFERENCE_LEVEL)))
+    return read_reference(a; ranges = "source_id" => gaia_source_ranges(pixels, REFERENCE_LEVEL))
+end
+
+"""
+    read_reference(a; ranges = nothing) -> NamedTuple
+
+The reference catalog's columns (`astrometry_settings`'s `a`; `ranges` as [`CrowdPhot.read_catalog`](@ref)'s).  A file
+that says it is another Gaia release's, as `query`'s do, is an error: its positions would be taken at the wrong epoch.
+A file made another way, without `query`'s metadata, can't be checked.
+"""
+function read_reference(a; ranges = nothing)
+    path = a.from_query ? joinpath(a.catalog, "catalog.parquet") : a.catalog
+    gaia, meta = read_catalog(path; ranges)
+    release = get(meta, "catalog", a.kind)
+    haskey(GAIA_REFERENCES, release) && release != a.kind &&
+        cli_error("[astrometry.reference.$(a.kind)]: the catalog $(repr(path)) is $release's, whose positions are at another epoch: configure [astrometry.reference.$release]")
+    return gaia
 end

@@ -120,7 +120,7 @@ The record's `[query]` table:
 
 DR4's catalog has DR3's columns (DR4's `gaia_source` has them all, under the same names), at DR4's epoch, 2017.5,
 every float as `Float64`, and one more column, `unreliable_astrometry` (`Bool`; null in DR4 is written `false`, as it
-is null exactly where `ruwe` is, below). DR3's:
+is null only where `ruwe` is, below). DR3's:
 
 | Column | Type | Unit | |
 |:--|:--|:--|:--|
@@ -167,7 +167,8 @@ The file's key-value metadata, whose values are all strings, as Parquet's are:
 
 | Key | Meaning |
 |:--|:--|
-| `catalog` | the reference's name, `gaia_dr3` |
+| `catalog` | the reference's name, `gaia_dr3`. A catalog given to another release's reference is an error |
+| `epoch` | the Julian year (TCB) of the positions, `2016.0` |
 | `format_version` | the catalog format's version, `1` |
 | `service` | the TAP service's base URL |
 | `table` | the table queried there |
@@ -255,21 +256,26 @@ The download splits `gaia_source` into Parquet files by nested HEALPix region (`
 their MD5 sums in `_MD5SUM.txt`. DR4's `source_id` encodes the level-12 HEALPix pixel as DR3's does, so the catalog
 is written, and read by later stages, as DR3's is.
 
-1. **The index** (`_MD5SUM.txt`, 0.3 MB) is read from the cache, or downloaded into it.
+1. **The index** (`_MD5SUM.txt`, 0.3 MB) is downloaded into the cache, each time; with `CROWDPHOT_OFFLINE` set, it is
+   read from there.
 2. **The area and its pixels**, as for DR3 (steps 1 and 2 below, the extra 1′ included), at `level` 6 to 12.
 3. **The files** whose regions hold those pixels are downloaded into the cache, `concurrency` at a time, unless
    already there; they do not change within the release. Each is checked against its MD5 sum in the index: a cached
    file that fails is downloaded again, and a download that fails is tried again. A file is 100 to 300 MB: M13, with
-   18 images, needs one, of 135 MB, and checking it takes a quarter of a second. A transient failure is tried again,
-   as a TAP query is.
-4. **Read** each file's columns, the floats as `Float64` with nulls as `NaN`.
-5. **Filter** to the area by position, check that every `source_id` is unique, and **write** the catalog, as
-   steps 6 and 7 below.
+   18 images, needs one, of 135 MB, and checking it takes a quarter of a second. A transient failure, such as a
+   download cut partway, is tried again, as a TAP query is. A file is put in place only once it is whole and checked,
+   so runs that share a cache can download at the same time.
+4. **Read** each file's columns, the floats as `Float64` with nulls as `NaN`, and **filter** them to the area by
+   position, one file at a time.
+5. Check that every `source_id` is unique, and **write** the catalog, as step 7 below.
 
 `where` is refused (there is no ADQL to add it to); the reference's own cuts do the same. The record's `[query]`
 table has `catalog`, `format_version`, `service` (the mirror's URL), `index`, `healpix_level`, `area`, `rows`,
 `queried` and `row_groups` as DR3's, and `files`, an array of tables each holding a file's `path` in the mirror,
 its `md5` (the index's, which the file matched), and its `rows` before the filter. The catalog's metadata has `epoch`, `2017.5`.
+The cache stays after the query, for another query of the same field. No later stage reads it, so it can be deleted
+once `query` has finished. A large area needs several GB: the Galactic Center mosaic of program 1054, 12 square degrees
+with the margin, needs 28 files, 5.6 GB, and about 7 GB of memory while `query` runs.
 On M13 (18 images, 1′ margin) the query keeps 44,905 sources and takes about a minute once the file is cached.
 
 ## Other catalogs

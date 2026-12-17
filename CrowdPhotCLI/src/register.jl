@@ -132,8 +132,7 @@ function register_run(ctx, u, dir)
         end
         cats[e] = cat; metas[e] = md; maps[e] = m
     end
-    path = a.from_query ? joinpath(a.catalog, "catalog.parquet") : a.catalog
-    gaia = first(read_catalog(path))
+    gaia = read_reference(a)
     @info "register: $(count(isnothing, maps)) of $n images without a map from photometry image; BLAS on $(STARTUP_BLAS_THREADS[]) threads for the solve"
     t = @elapsed R = try
         with_blas_threads(STARTUP_BLAS_THREADS[]) do

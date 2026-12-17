@@ -46,8 +46,8 @@ from a mirror of the release's bulk download. Its keys are `gaia_dr3`'s (below),
 | `unreliable` | `false` | whether sources DR4 flags `unreliable_astrometry` are used too |
 
 A source flagged `unreliable_astrometry` is not used by default; it still counts as a neighbor in the isolation test,
-as a high-RUWE source does. DR4 leaves the flag and `ruwe` null together (for the sources whose astrometry is not a
-five- or six-parameter solution of `gaia_source`'s own), so the `ruwe_max` cut drops those whatever `unreliable` is.
+as a high-RUWE source does. DR4 leaves the flag null only where `ruwe` is null too (sources without a five- or
+six-parameter solution of `gaia_source`'s own), so the `ruwe_max` cut drops those whatever `unreliable` is.
 DR4's RUWE is renormalized differently from DR3's, so the same `ruwe_max` does not select the same stars.
 
 In a crowded field the flag drops many stars: in M13 it flags 24,490 of the 84,483 DR4 sources within 1° (most in

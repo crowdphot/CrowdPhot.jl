@@ -14,7 +14,7 @@ module ReferenceData
 import Downloads
 import Scratch
 using SHA: sha256
-using ..CrowdPhot: _offline
+using ..CrowdPhot: _offline, _put_in_place
 
 """
     DataFile(; url, sha256, filename, bytes, description, credit)
@@ -212,23 +212,14 @@ function reference_file(name::AbstractString; loader::Symbol, offline::Bool = _o
     end
     offline && throw(ArgumentError("the reference file $name ($(e.filename)) is not in CrowdPhot's cache, and CROWDPHOT_OFFLINE forbids downloading it; " *
                                    "looked for $file in $(join([dirs.writable; dirs.readonly], ", "))"))
-    dest = joinpath(dirs.writable, file)
-    mkpath(dirname(dest))
-    tmp = dest * ".tmp-" * string(rand(UInt32); base = 16)
-    try
+    return _put_in_place(joinpath(dirs.writable, file)) do tmp
         @info "downloading the reference file $name from $(e.url)"
         Downloads.download(e.url, tmp)
         sha, bytes = _sha256(tmp), filesize(tmp)
         (sha == e.sha256 && bytes == e.bytes) ||
             throw(ErrorException("the download of the reference file $name from $(e.url) is not the registry's file: its SHA-256 is $sha " *
                                  "($bytes bytes), the registry's $(e.sha256) ($(e.bytes) bytes). The source may have changed it; a newer CrowdPhot may list the new file"))
-        # a rename within one directory replaces the file at once, so another process sees the old copy or the new, never
-        # none; Base.Filesystem.rename (not exported), since mv(...; force = true) removes the destination first on Julia 1.10
-        Base.Filesystem.rename(tmp, dest)
-    finally
-        rm(tmp; force = true)
     end
-    return dest
 end
 
 end # module ReferenceData

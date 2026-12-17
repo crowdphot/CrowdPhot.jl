@@ -48,7 +48,7 @@ of the catalog's positions, the faintest G and the highest RUWE used, and the is
 source closer, of any kind).
 """
 Base.@kwdef struct GaiaDR3Reference <: GaiaReference
-    epoch::Float64 = 2016.0
+    epoch::Float64 = Sky.GAIA_DR3_EPOCH
     g_max::Float64 = 20.5
     ruwe_max::Float64 = 1.4
     isolation::Float64 = 1.0
@@ -63,7 +63,7 @@ The Gaia DR4 reference's options, the keys of `[astrometry.reference.gaia_dr4]` 
 catalog then needs the column `unreliable_astrometry` (`Sky.GAIA_DR4_COLUMNS`).
 """
 Base.@kwdef struct GaiaDR4Reference <: GaiaReference
-    epoch::Float64 = 2017.5
+    epoch::Float64 = Sky.GAIA_DR4_EPOCH
     g_max::Float64 = 20.5
     ruwe_max::Float64 = 1.4
     isolation::Float64 = 1.0
@@ -455,12 +455,12 @@ _tt_mjd(utc) = CrowdPhot._tai_mjd(utc, "utc") + 32.184 / 86400
 _tcb_mjd(tt) = (tt - CrowdPhot._TDB0 / 86400 - CrowdPhot._L_B * CrowdPhot._MJD_T0) / (1 - CrowdPhot._L_B)
 
 """
-    gaia_years(epoch, catalog_epoch = 2017.5) -> Float64
+    gaia_years(epoch, catalog_epoch) -> Float64
 
-Julian years from the catalog's epoch, a Julian year in TCB (Gaia's: 2017.5 for DR4, the default, and 2016.0 for DR3),
-to the UTC MJD `epoch`.
+Julian years from the catalog's epoch, a Julian year in TCB ([`Sky.GAIA_DR4_EPOCH`](@ref) or
+[`Sky.GAIA_DR3_EPOCH`](@ref), the epoch of the catalog's own release), to the UTC MJD `epoch`.
 """
-gaia_years(epoch::Real, catalog_epoch::Real = 2017.5) = (_tcb_mjd(_tt_mjd(epoch)) - (51544.5 + (catalog_epoch - 2000) * 365.25)) / 365.25
+gaia_years(epoch::Real, catalog_epoch::Real) = (_tcb_mjd(_tt_mjd(epoch)) - (51544.5 + (catalog_epoch - 2000) * 365.25)) / 365.25
 
 """
     observer_position(epoch, observer = nothing; fallback = :earth, image = "") -> SVector{3}

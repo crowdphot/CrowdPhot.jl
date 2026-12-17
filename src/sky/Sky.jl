@@ -8,7 +8,7 @@ module Sky
 
 import Downloads
 import MD5
-using ..CrowdPhot: _offline
+using ..CrowdPhot: _offline, _put_in_place
 import FITSIO
 import GWCS
 using LinearAlgebra: cross, dot, norm
@@ -26,7 +26,7 @@ include("propagation.jl")
 
 @static if VERSION >= v"1.11.0-DEV.469"
     eval(Expr(:public, :healpix_center, :healpix_pixel, :healpix_max_radius, :healpix_npix, :healpix_ranges, :sky_vector, :sky_distance, :sky_map, :sky_errors,
-              :TAPError, :tap_request, :read_votable, :GAIA_DR3_MAST, :GAIA_DR3_COLUMNS, :gaia_source_range, :gaia_source_ranges, :gaia_pixel, :gaia_at_epoch,
+              :TAPError, :tap_request, :read_votable, :GAIA_DR3_MAST, :GAIA_DR3_COLUMNS, :GAIA_DR3_EPOCH, :gaia_source_range, :gaia_source_ranges, :gaia_pixel, :gaia_at_epoch,
               :GAIA_DR4_FLATIRON, :GAIA_DR4_COLUMNS, :GAIA_DR4_EPOCH, :gaia_dr4_region, :gaia_dr4_index, :gaia_dr4_files, :download_file))
 end
 

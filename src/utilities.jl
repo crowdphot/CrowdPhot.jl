@@ -335,3 +335,25 @@ function _offline()
     v in ("", "0", "false", "no", "off") && return false
     throw(ArgumentError("CROWDPHOT_OFFLINE must be 1, true, yes or on (or 0, false, no, off, or unset), not $(repr(ENV["CROWDPHOT_OFFLINE"]))"))
 end
+
+"""
+    _put_in_place(make, dest) -> dest
+
+Make the file `dest` by `make(tmp)`, which writes and checks a temporary file beside it, and then a rename.  `dest` is
+so never part of a file, nor one that failed its check (`make` throws), also when several processes make it at once.
+"""
+function _put_in_place(make, dest::AbstractString)
+    mkpath(dirname(dest))
+    # a name from the system's randomness, not the task's generator, which two processes may have seeded alike; not mktemp,
+    # whose file only its owner can read, also after the rename
+    tmp = dest * ".tmp-" * string(rand(Random.RandomDevice(), UInt64); base = 16)
+    try
+        make(tmp)
+        # a rename within one directory replaces the file at once, so another process sees the old copy or the new, never
+        # none; Base.Filesystem.rename (not exported), since mv(...; force = true) removes the destination first on Julia 1.10
+        Base.Filesystem.rename(tmp, dest)
+    finally
+        rm(tmp; force = true)
+    end
+    return dest
+end
