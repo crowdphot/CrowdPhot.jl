@@ -15,15 +15,19 @@ _unreserved(c::UInt8) = UInt8('A') <= c <= UInt8('Z') || UInt8('a') <= c <= UInt
 _form_escape(s::AbstractString) = join(_unreserved(c) ? Char(c) : "%" * uppercase(string(c; base = 16, pad = 2)) for c in codeunits(s))
 
 """
-    tap_request(url, adql; timeout = 120) -> String
+    tap_request(url, adql; timeout = Inf) -> String
 
 Run `adql` as a synchronous query of the TAP service at `url` (its base: the query goes to `url/sync`) and return
 the response, a VOTable.  A failure to connect, a timeout, and the server errors (HTTP 5xx, and 429) throw a
 transient [`TAPError`](@ref); any other HTTP error a TAPError that is not.  The query is a GET, whose parameters are
 in the URL: a POST's body can't be sent again when a reused connection turns out closed, which made every query
 after a pause fail once (MAST, 2026-11-17).  With `CROWDPHOT_OFFLINE` set, it is an error, not a request.
+
+`timeout` limits the whole request, in seconds.  There is no limit by default, since a full response of Gaia DR3 is
+about 60 MB and takes many minutes on a slow connection.  Downloads.jl still gives up on a connection not made within
+30 s, and on a transfer slower than 1 byte/s for 20 s.
 """
-function tap_request(url::AbstractString, adql::AbstractString; timeout::Real = 120)
+function tap_request(url::AbstractString, adql::AbstractString; timeout::Real = Inf)
     _offline() && throw(ArgumentError("a query of the TAP service at $url needs the network, and CROWDPHOT_OFFLINE forbids it"))
     query = "REQUEST=doQuery&LANG=ADQL&QUERY=" * _form_escape(adql)
     out = IOBuffer()
