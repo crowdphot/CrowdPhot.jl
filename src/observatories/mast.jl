@@ -42,7 +42,7 @@ const PINNED = Dict{String, NamedTuple}()
 # expires, and a URL is used until SIGNED_MARGIN before that time.  The locator can give one with less left (`url`).
 const URLS = Dict{String, String}()
 const SIGNED = Dict{String, Tuple{String, DateTime}}()
-const SIGNED_MARGIN = Dates.Second(60)
+const SIGNED_MARGIN = Ref(Dates.Second(60))   # a `Ref`, so that tests can shorten it
 # How long after a presigned URL expires the locator is asked for its successor.
 const SIGNED_WAIT = Dates.Millisecond(2000)
 const LOCK = ReentrantLock()
@@ -75,28 +75,30 @@ _retry(f) = retry(f; delays = (1.0, 2.0, 4.0, ((30, 60, 120, 240) .* (1 + rand()
                   check = (next, e) -> e isa Downloads.RequestError && (e.response.status == 429 || next <= 4 && (e.code != 0 || e.response.status >= 500)))()
 
 """
-    url(path, mission; fresh = false) -> String
+    url(path, mission; fresh = false, refused = nothing) -> String
 
 The S3 URL of the file `path` (`mast:<product name>`) in `mission`'s archive: the one kept (a presigned one until
 shortly before it expires), or from MAST's locator.  `fresh`: from the locator, whatever is kept (a kept URL that S3
-refused).
+refused); `refused`, that URL, which the locator may give again.
 """
-function url(path, mission; fresh::Bool = false)
+function url(path, mission; fresh::Bool = false, refused = nothing)
     _offline() && throw(ArgumentError("$path is streamed from MAST, and CROWDPHOT_OFFLINE forbids network access"))
     kept = lock(LOCK) do
         fresh && (delete!(URLS, path); delete!(SIGNED, path); return nothing)
         u = get(URLS, path, nothing)
         u === nothing || return u
         s = get(SIGNED, path, nothing)
-        s !== nothing && Dates.now(Dates.UTC) < s[2] - SIGNED_MARGIN ? s[1] : nothing
+        s !== nothing && Dates.now(Dates.UTC) < s[2] - SIGNED_MARGIN[] ? s[1] : nothing
     end
     kept === nothing || return kept
     name = product_name(path)
     j, u, expires = _locate(name, mission)
-    # The locator gives each file's presigned URL to every asker until it expires, so one can come with seconds left
-    # (measured 2026-12-18): then wait for its successor, which has the URL's full lifetime.
+    # The locator gives each file's presigned URL to every asker until it expires (measured 2026-12-18), so one can come
+    # with seconds left.  It signs with temporary credentials, so S3 can also refuse one sooner, when they expire, and
+    # the locator then gives that URL again.  In both cases wait for its successor, which has the URL's full lifetime.
     for _ in 1:2
-        (get(j, "type", nothing) == "public" || expires === nothing || expires - Dates.now(Dates.UTC) >= SIGNED_MARGIN) && break
+        (get(j, "type", nothing) == "public" || expires === nothing ||
+         (u != refused && expires - Dates.now(Dates.UTC) >= SIGNED_MARGIN[])) && break
         sleep(max(expires - Dates.now(Dates.UTC), Dates.Millisecond(0)) + SIGNED_WAIT)
         j, u, expires = _locate(name, mission)
     end
@@ -130,7 +132,7 @@ function _refresh_url(path, mission, stale)
     lock(lock(() -> get!(ReentrantLock, REFRESH_LOCKS, path), LOCK)) do
         kept = lock(() -> get(URLS, path, first(get(SIGNED, path, (nothing,)))), LOCK)
         kept !== nothing && kept != stale && return kept
-        return url(path, mission; fresh = true)
+        return url(path, mission; fresh = true, refused = stale)
     end
 end
 

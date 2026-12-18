@@ -38,7 +38,8 @@ end
 # HST's FITS files, else Roman's); `gets` counts S3's requests and `asks` the locators', which refuse the next `busy` as
 # too many, and `missions` the missions they were asked for.  With `signed`, the locator gives presigned URLs, as for a file
 # not yet in MAST's public bucket, expiring at `expires` (then at `renew`, if given, as MAST's renews a URL once it has
-# expired), each numbered by the ask that gave it; S3 refuses those before number `valid_from`.
+# expired), each numbered by the ask that gave it, or by `cached` while it is set and `expires` is ahead, as MAST's
+# locator gives the same URL until it expires; S3 refuses those before number `valid_from`.
 Base.@kwdef mutable struct FakeMAST
     files::Dict{String, Vector{UInt8}} = Dict()
     md5::Dict{String, String} = Dict()
@@ -48,6 +49,7 @@ Base.@kwdef mutable struct FakeMAST
     signed::Bool = false
     expires::String = ""
     renew::String = ""
+    cached::Int = 0
     valid_from::Int = 0
     missions::Vector{String} = String[]
 end
@@ -72,8 +74,8 @@ function serve(f::FakeMAST)
                 f.asks += 1
                 push!(f.missions, split(target, '/')[2])
                 url = "http://127.0.0.1:$port/s3/$(split(target, '=')[2])"
-                isempty(f.renew) || CrowdPhot.MAST._utc(f.expires) > Dates.now(Dates.UTC) || (f.expires = f.renew)
-                reply(200, [], f.signed ? "{\"url\": \"$url?n=$(f.asks)\", \"type\": \"presigned\", \"expires_at\": \"$(f.expires)\"}" :
+                isempty(f.renew) || CrowdPhot.MAST._utc(f.expires) > Dates.now(Dates.UTC) || (f.expires = f.renew; f.cached = 0)
+                reply(200, [], f.signed ? "{\"url\": \"$url?n=$(f.cached > 0 ? f.cached : f.asks)\", \"type\": \"presigned\", \"expires_at\": \"$(f.expires)\"}" :
                                          "{\"url\": \"$url\", \"type\": \"public\", \"expires_at\": null}")
             else
                 f.gets += 1
@@ -183,7 +185,14 @@ end
         a = f.asks
         t = @elapsed (_mast_tree(p); _mast_tree(p))
         @test f.asks == a + 2 && t >= 2 && SIGNED[p][2] > Dates.now(Dates.UTC) + Minute(30)
-        f.renew = ""
+        # S3 refuses a URL before it expires (MAST's temporary credentials expired), and the locator gives it again: its
+        # successor is waited for
+        margin = CrowdPhot.MAST.SIGNED_MARGIN[]; CrowdPhot.MAST.SIGNED_MARGIN[] = Second(1)
+        f.expires = utc(Second(3)); f.renew = utc(Hour(1)); empty!(SIGNED); load_metadata(p)
+        f.cached = f.asks; f.valid_from = f.asks + 1; a = f.asks
+        t = @elapsed (@test load_metadata(p).ny == ml.ny)
+        @test f.asks >= a + 2 && t >= 2
+        CrowdPhot.MAST.SIGNED_MARGIN[] = margin; f.renew = ""
         # one that S3 refuses before then (expired early, or the file moved to the public bucket): asked for again, once
         f.expires = utc(Hour(1)); load_metadata(p)
         f.valid_from = f.asks + 1; a = f.asks
