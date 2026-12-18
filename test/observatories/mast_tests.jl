@@ -38,8 +38,8 @@ end
 # HST's FITS files, else Roman's); `gets` counts S3's requests and `asks` the locators', which refuse the next `busy` as
 # too many, and `missions` the missions they were asked for.  With `signed`, the locator gives presigned URLs, as for a file
 # not yet in MAST's public bucket, expiring at `expires` (then at `renew`, if given, as MAST's renews a URL once it has
-# expired), each numbered by the ask that gave it, or by `cached` while it is set and `expires` is ahead, as MAST's
-# locator gives the same URL until it expires; S3 refuses those before number `valid_from`.
+# expired, and `holds` has passed too), each numbered by the ask that gave it, or by `cached` while it is set and not
+# renewed, as MAST's locator gives the same URL until it expires, or longer; S3 refuses those before number `valid_from`.
 Base.@kwdef mutable struct FakeMAST
     files::Dict{String, Vector{UInt8}} = Dict()
     md5::Dict{String, String} = Dict()
@@ -50,6 +50,7 @@ Base.@kwdef mutable struct FakeMAST
     expires::String = ""
     renew::String = ""
     cached::Int = 0
+    holds::String = ""
     valid_from::Int = 0
     missions::Vector{String} = String[]
 end
@@ -74,7 +75,8 @@ function serve(f::FakeMAST)
                 f.asks += 1
                 push!(f.missions, split(target, '/')[2])
                 url = "http://127.0.0.1:$port/s3/$(split(target, '=')[2])"
-                isempty(f.renew) || CrowdPhot.MAST._utc(f.expires) > Dates.now(Dates.UTC) || (f.expires = f.renew; f.cached = 0)
+                held = !isempty(f.holds) && CrowdPhot.MAST._utc(f.holds) > Dates.now(Dates.UTC)
+                isempty(f.renew) || held || CrowdPhot.MAST._utc(f.expires) > Dates.now(Dates.UTC) || (f.expires = f.renew; f.cached = 0)
                 reply(200, [], f.signed ? "{\"url\": \"$url?n=$(f.cached > 0 ? f.cached : f.asks)\", \"type\": \"presigned\", \"expires_at\": \"$(f.expires)\"}" :
                                          "{\"url\": \"$url\", \"type\": \"public\", \"expires_at\": null}")
             else
@@ -192,7 +194,21 @@ end
         f.cached = f.asks; f.valid_from = f.asks + 1; a = f.asks
         t = @elapsed (@test load_metadata(p).ny == ml.ny)
         @test f.asks >= a + 2 && t >= 2
-        CrowdPhot.MAST.SIGNED_MARGIN[] = margin; f.renew = ""
+        # the locator gives a URL that has expired, and keeps giving it after S3 refused it: asked again until it doesn't
+        poll = CrowdPhot.MAST.SIGNED_POLL[]; CrowdPhot.MAST.SIGNED_POLL[] = Millisecond(500)
+        f.expires = utc(Second(-10)); f.holds = utc(Second(3)); f.renew = utc(Hour(1)); f.cached = f.asks; f.valid_from = f.asks + 1
+        empty!(SIGNED); a = f.asks
+        t = @elapsed (@test load_metadata(p).ny == ml.ny)
+        @test f.asks >= a + 3 && t >= 2.5
+        # the locator gives that one for longer than SIGNED_PATIENCE: an error, and the file's other reads give up with it
+        patience = CrowdPhot.MAST.SIGNED_PATIENCE[]; CrowdPhot.MAST.SIGNED_PATIENCE[] = Second(2)
+        f.expires = utc(Second(-10)); f.holds = utc(Hour(1)); f.cached = f.asks; f.valid_from = f.asks + 1; empty!(SIGNED)
+        @test_throws "gave only a URL that had expired or that S3 refused" load_metadata(p)
+        a = f.asks
+        @test_throws "another read of it gave up" CrowdPhot.MAST.read_range!(zeros(UInt8, 10), p, CrowdPhot.Roman.MAST_MISSION, "http://127.0.0.1:$port/s3/x?n=0", 0, 9)
+        @test f.asks == a
+        CrowdPhot.MAST.SIGNED_PATIENCE[] = patience; empty!(CrowdPhot.MAST.REFRESH_FAILED); f.cached = 0; f.valid_from = 0
+        CrowdPhot.MAST.SIGNED_POLL[] = poll; CrowdPhot.MAST.SIGNED_MARGIN[] = margin; f.renew = ""; f.holds = ""
         # one that S3 refuses before then (expired early, or the file moved to the public bucket): asked for again, once
         f.expires = utc(Hour(1)); load_metadata(p)
         f.valid_from = f.asks + 1; a = f.asks

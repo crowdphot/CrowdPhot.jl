@@ -43,10 +43,15 @@ const PINNED = Dict{String, NamedTuple}()
 const URLS = Dict{String, String}()
 const SIGNED = Dict{String, Tuple{String, DateTime}}()
 const SIGNED_MARGIN = Ref(Dates.Second(60))   # a `Ref`, so that tests can shorten it
-# How long after a presigned URL expires the locator is asked for its successor.
+# How long after a presigned URL expires the locator is asked for its successor; how often after that, while it gives
+# the expired one still; and for how long in all, longer than the 300 s for which the locator holds a URL (`Ref`s, so
+# that tests can shorten them).
 const SIGNED_WAIT = Dates.Millisecond(2000)
+const SIGNED_POLL = Ref(Dates.Millisecond(10_000))
+const SIGNED_PATIENCE = Ref{Dates.Period}(Dates.Minute(6))
 const LOCK = ReentrantLock()
 const REFRESH_LOCKS = Dict{String, ReentrantLock}()   # one new URL at a time per file (`_refresh_url`), under LOCK
+const REFRESH_FAILED = Dict{String, DateTime}()       # when a file's refresh last gave up, under LOCK
 
 # The headers in which MAST's buckets give a file's MD5: the public bucket's Roman files have the first, its HST files
 # the second.
@@ -93,14 +98,20 @@ function url(path, mission; fresh::Bool = false, refused = nothing)
     kept === nothing || return kept
     name = product_name(path)
     j, u, expires = _locate(name, mission)
-    # The locator gives each file's presigned URL to every asker until it expires (measured 2026-12-18), so one can come
-    # with seconds left.  It signs with temporary credentials, so S3 can also refuse one sooner, when they expire, and
-    # the locator then gives that URL again.  In both cases wait for its successor, which has the URL's full lifetime.
-    for _ in 1:2
-        (get(j, "type", nothing) == "public" || expires === nothing ||
-         (u != refused && expires - Dates.now(Dates.UTC) >= SIGNED_MARGIN[])) && break
-        sleep(max(expires - Dates.now(Dates.UTC), Dates.Millisecond(0)) + SIGNED_WAIT)
+    # The locator holds each file's presigned URL for 300 s and gives it to every asker meanwhile (measured 2026-12-18).
+    # So one can come with seconds left; and it signs with temporary credentials, so a URL made near their end lasts
+    # only as long as they do (20 s, seen), and is given out after it has expired, or after S3 refused it, until the
+    # 300 s are up.  Then wait for its successor, asking every SIGNED_POLL, for at most SIGNED_PATIENCE.
+    deadline = Dates.now(Dates.UTC) + SIGNED_PATIENCE[]
+    while !(get(j, "type", nothing) == "public" || expires === nothing ||
+            (u != refused && expires - Dates.now(Dates.UTC) >= SIGNED_MARGIN[])) && Dates.now(Dates.UTC) < deadline
+        left = expires - Dates.now(Dates.UTC)
+        sleep(left > Dates.Millisecond(0) && u != refused ? left + SIGNED_WAIT : SIGNED_POLL[])
         j, u, expires = _locate(name, mission)
+    end
+    if get(j, "type", nothing) != "public" && expires !== nothing && (u == refused || expires <= Dates.now(Dates.UTC))
+        lock(() -> REFRESH_FAILED[path] = Dates.now(Dates.UTC), LOCK)
+        throw(ArgumentError("$path: for $(SIGNED_PATIENCE[]), MAST's locator gave only a URL that had expired or that S3 refused"))
     end
     return lock(LOCK) do
         # a public URL lasts; any other (presigned, or of a type this doesn't know) until it expires, or for this read alone
@@ -130,6 +141,10 @@ keep_public_url!(path, u) = lock(() -> (URLS[path] = String(u)), LOCK)
 function _refresh_url(path, mission, stale)
     # per file, since getting a new URL can wait a minute (`url`), and other files' reads shouldn't wait with it
     lock(lock(() -> get!(ReentrantLock, REFRESH_LOCKS, path), LOCK)) do
+        # another range of the file waited out the locator already, in vain: so does this one
+        failed = lock(() -> get(REFRESH_FAILED, path, nothing), LOCK)
+        failed !== nothing && Dates.now(Dates.UTC) - failed < SIGNED_PATIENCE[] &&
+            throw(ArgumentError("$path: MAST's locator gave no URL that S3 accepts (another read of it gave up at $failed)"))
         kept = lock(() -> get(URLS, path, first(get(SIGNED, path, (nothing,)))), LOCK)
         kept !== nothing && kept != stale && return kept
         return url(path, mission; fresh = true, refused = stale)
