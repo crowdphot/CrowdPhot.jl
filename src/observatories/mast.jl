@@ -39,12 +39,14 @@ const PINNED = Dict{String, NamedTuple}()
 # public bucket has a URL that keeps working.  URLS holds these, and the command line also saves them in the run's
 # image index.  A file not yet released to the public bucket is still in MAST's own archive, and its URL there is
 # presigned and stops working after a few minutes.  SIGNED holds these within the process only, each with the time it
-# expires, and a URL is used until SIGNED_MARGIN before that time.
+# expires, and a URL is used until SIGNED_MARGIN before that time.  The locator can give one with less left (`url`).
 const URLS = Dict{String, String}()
 const SIGNED = Dict{String, Tuple{String, DateTime}}()
 const SIGNED_MARGIN = Dates.Second(60)
+# How long after a presigned URL expires the locator is asked for its successor.
+const SIGNED_WAIT = Dates.Millisecond(2000)
 const LOCK = ReentrantLock()
-const REFRESH_LOCK = ReentrantLock()   # one new URL at a time (`_refresh_url`)
+const REFRESH_LOCKS = Dict{String, ReentrantLock}()   # one new URL at a time per file (`_refresh_url`), under LOCK
 
 # The headers in which MAST's buckets give a file's MD5: the public bucket's Roman files have the first, its HST files
 # the second.
@@ -90,18 +92,29 @@ function url(path, mission; fresh::Bool = false)
     end
     kept === nothing || return kept
     name = product_name(path)
-    body = _retry(() -> String(take!(Downloads.download(LOCATOR[] * mission * LOCATE * name, IOBuffer()))))
-    j = ASDF.YAML.load(body)                # JSON is YAML
-    u = j isa AbstractDict ? get(j, "url", nothing) : nothing
-    u isa AbstractString || throw(ArgumentError("MAST's $mission locator gave no URL for $name: $(first(body, 300))"))
-    u = String(u)
-    expires = _utc(get(j, "expires_at", nothing))
+    j, u, expires = _locate(name, mission)
+    # The locator gives each file's presigned URL to every asker until it expires, so one can come with seconds left
+    # (measured 2026-12-18): then wait for its successor, which has the URL's full lifetime.
+    for _ in 1:2
+        (get(j, "type", nothing) == "public" || expires === nothing || expires - Dates.now(Dates.UTC) >= SIGNED_MARGIN) && break
+        sleep(max(expires - Dates.now(Dates.UTC), Dates.Millisecond(0)) + SIGNED_WAIT)
+        j, u, expires = _locate(name, mission)
+    end
     return lock(LOCK) do
         # a public URL lasts; any other (presigned, or of a type this doesn't know) until it expires, or for this read alone
         # when the locator doesn't say when
         get(j, "type", nothing) == "public" && expires === nothing ? (URLS[path] = u) :
             (SIGNED[path] = (u, something(expires, Dates.now(Dates.UTC))); u)
     end
+end
+
+# The locator's answer for the product `name`: its table, the URL, and when the URL expires (`nothing` if never).
+function _locate(name, mission)
+    body = _retry(() -> String(take!(Downloads.download(LOCATOR[] * mission * LOCATE * name, IOBuffer()))))
+    j = ASDF.YAML.load(body)                # JSON is YAML
+    u = j isa AbstractDict ? get(j, "url", nothing) : nothing
+    u isa AbstractString || throw(ArgumentError("MAST's $mission locator gave no URL for $name: $(first(body, 300))"))
+    return j, String(u), _utc(get(j, "expires_at", nothing))
 end
 
 "The public S3 URL kept for `path` (one that lasts, which a run's image index can keep), or `nothing`."
@@ -113,7 +126,8 @@ keep_public_url!(path, u) = lock(() -> (URLS[path] = String(u)), LOCK)
 # A new URL for `path`, in place of `stale`, which S3 refused.  The ranges of one read are refused together, so the first
 # to get here asks MAST's locator, and the others take the URL it got.
 function _refresh_url(path, mission, stale)
-    lock(REFRESH_LOCK) do
+    # per file, since getting a new URL can wait a minute (`url`), and other files' reads shouldn't wait with it
+    lock(lock(() -> get!(ReentrantLock, REFRESH_LOCKS, path), LOCK)) do
         kept = lock(() -> get(URLS, path, first(get(SIGNED, path, (nothing,)))), LOCK)
         kept !== nothing && kept != stale && return kept
         return url(path, mission; fresh = true)

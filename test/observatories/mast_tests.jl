@@ -37,8 +37,8 @@ end
 # The server: `files` by name, with the MD5 the archive gives for each (in the header MAST's public bucket gives it for
 # HST's FITS files, else Roman's); `gets` counts S3's requests and `asks` the locators', which refuse the next `busy` as
 # too many, and `missions` the missions they were asked for.  With `signed`, the locator gives presigned URLs, as for a file
-# not yet in MAST's public bucket, expiring at `expires`, each numbered by the ask that gave it; S3 refuses those before
-# number `valid_from`.
+# not yet in MAST's public bucket, expiring at `expires` (then at `renew`, if given, as MAST's renews a URL once it has
+# expired), each numbered by the ask that gave it; S3 refuses those before number `valid_from`.
 Base.@kwdef mutable struct FakeMAST
     files::Dict{String, Vector{UInt8}} = Dict()
     md5::Dict{String, String} = Dict()
@@ -47,6 +47,7 @@ Base.@kwdef mutable struct FakeMAST
     busy::Int = 0
     signed::Bool = false
     expires::String = ""
+    renew::String = ""
     valid_from::Int = 0
     missions::Vector{String} = String[]
 end
@@ -71,6 +72,7 @@ function serve(f::FakeMAST)
                 f.asks += 1
                 push!(f.missions, split(target, '/')[2])
                 url = "http://127.0.0.1:$port/s3/$(split(target, '=')[2])"
+                isempty(f.renew) || CrowdPhot.MAST._utc(f.expires) > Dates.now(Dates.UTC) || (f.expires = f.renew)
                 reply(200, [], f.signed ? "{\"url\": \"$url?n=$(f.asks)\", \"type\": \"presigned\", \"expires_at\": \"$(f.expires)\"}" :
                                          "{\"url\": \"$url\", \"type\": \"public\", \"expires_at\": null}")
             else
@@ -176,13 +178,12 @@ end
         a = f.asks
         load_metadata(p); load_image(p; area = nothing)
         @test f.asks == a + 1 && !haskey(URLS, p) && haskey(SIGNED, p)
-        # one about to expire is asked for again at each read (here of the file's head), once for the read's ranges
-        f.expires = utc(Second(30)); empty!(SIGNED)
+        # the locator gives one with less than SIGNED_MARGIN left: its successor is waited for, and then kept
+        f.expires = utc(Second(2)); f.renew = utc(Hour(1)); empty!(SIGNED)
         a = f.asks
-        _mast_tree(p); _mast_tree(p)
-        @test f.asks == a + 2
-        a = f.asks; _mast_fetch(p)
-        @test f.asks == a + 1
+        t = @elapsed (_mast_tree(p); _mast_tree(p))
+        @test f.asks == a + 2 && t >= 2 && SIGNED[p][2] > Dates.now(Dates.UTC) + Minute(30)
+        f.renew = ""
         # one that S3 refuses before then (expired early, or the file moved to the public bucket): asked for again, once
         f.expires = utc(Hour(1)); load_metadata(p)
         f.valid_from = f.asks + 1; a = f.asks
