@@ -37,7 +37,7 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 CrowdPhot = {path = ".."}
 
 [compat]
-Base64 = "1"
+Base64 = "<0.0.1, 1"
 ASDF = "2.0.2"
 Bessels = "0.2"
 CRDSClient = "0.1"
