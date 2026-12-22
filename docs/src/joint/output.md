@@ -350,7 +350,8 @@ With an `initial_catalog`, [`fit_joint_multipass`](@ref) also returns `initial_d
 each given source that is not in the catalog. Its columns are `initial_row`, the `pass` the source was dropped in (0
 before the fit), and the `reason`. A reason is one of `:no_support` (no usable pixel near the source in any image,
 so it is dropped before the fit), `:pruned_snr` or `:pruned_close` (the passes' pruning), `:nonpositive` (the final
-fit's combined flux is not positive), `:unconstrained` (the source lost every usable pixel during the fit), and
+fit's combined flux is not positive), `:unconstrained` (the source lost every usable pixel during the fit, or its usable pixels cannot determine its
+position and fluxes), and
 `:nonfinite` (a numerical failure). Every row of the `initial_catalog` is in exactly one of `catalog.initial_row` and
 `initial_dropped.initial_row`. A starting catalog may therefore cover more sky than the images, and the result keeps
 only the sources inside them.

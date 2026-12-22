@@ -669,6 +669,24 @@ function _bc_inv!(Ai, A, act, w::BCWork)
     return true
 end
 
+# Whether source `s`'s corrected covariance Σ + Vi - V0 over `act` is positive definite (correlations, unridged: the
+# matrix published).  In exact arithmetic H ⪯ H0, so it always is; in Float32 the Krylov projection can lose that order
+# where the position's derivatives are nearly collinear, and the difference of the inverses is then wrong.
+function _bc_covariance_ok(Σ, s, act, w::BCWork)
+    m = length(act)
+    for (i, p) in enumerate(act)
+        v = Σ[p, p, s] + (w.Vi[p, p] - w.V0[p, p])
+        (isfinite(v) && v > 0) || return false
+        w.sP[i] = sqrt(v)
+    end
+    for (j, q) in enumerate(act), (i, p) in enumerate(act)
+        v = Σ[p, q, s] + (w.Vi[p, q] - w.V0[p, q])
+        isfinite(v) || return false
+        w.Ms[i, j] = v / w.sP[i] / w.sP[j]
+    end
+    return _chol_upper!(w.Ms, m)
+end
+
 """
 The band's Krylov solve on its `m` active nodes (`Kn` filled, `B`, `y` its whitened derivatives and residual, `r` the
 preconditioner's columns from `_bc_precond!`, 0 for none): from the derivatives and their preconditioned images, the
@@ -806,7 +824,8 @@ function _bkgcov!(θh, Σ, st, lin, θd, o)
                         ok = _bc_solve!(w, bands, eps2, h, (θ0[1, s], θ0[2, s]), n, tol, H)
                         empty!(act); push!(act, 1, 2)
                         for b in 1:B; (w.H0[2 + b, 2 + b] > 0 && isfinite(Σ[2 + b, 2 + b, s])) && push!(act, 2 + b); end
-                        ok = ok && isfinite(Σ[1, 1, s]) && _bc_inv!(w.Vi, w.H, act, w) && _bc_inv!(w.V0, w.H0, act, w) && _bc_inv!(w.VD, w.HD, act, w)
+                        ok = ok && isfinite(Σ[1, 1, s]) && _bc_inv!(w.Vi, w.H, act, w) && _bc_inv!(w.V0, w.H0, act, w) && _bc_inv!(w.VD, w.HD, act, w) &&
+                             _bc_covariance_ok(Σ, s, act, w)   # else neither θh nor Σ changes: flagged 3, as a failed solve
                         for b in 1:B; w.H0[2 + b, 2 + b] > 0 && (flag[s, b] = Int8(3)); end
                         if !ok
                             Threads.atomic_add!(nfail, 1)

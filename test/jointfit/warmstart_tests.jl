@@ -266,6 +266,37 @@ function dense_H(lin)
     return D .* H .* D'
 end
 
+@testset "a source its pixels cannot determine is dropped" begin
+    # as a real run's star whose center lay beyond a detector's edge: its stamps masked in every image but two pixels of
+    # one, too few for its position and flux. It has flux information, so the significance alone kept it (u_err ~4e4 px)
+    F = field(); n = size(F.θt, 2); u0, v0 = 66.0, 70.0
+    imgs = map(enumerate(F.imgs)) do (e, im)
+        q = F.sc.maps[e](u0, v0); y, x = round(Int, q[1]), round(Int, q[2]); w = copy(im.weight)
+        for j in max(1, x - 4):min(80, x + 4), i in max(1, y - 4):min(80, y + 4); w[i, j] = 0; end
+        e == 1 && (w[y, x] = w[y, x + 1] = 1 / 30)
+        JointImage(im.data, w, im.psf, im.to_sky; band = im.band)
+    end
+    ini = table(F.θt); ini = (; u = vcat(ini.u, u0), v = vcat(ini.v, v0), flux_A = vcat(ini.flux_A, 2000.0), flux_B = vcat(ini.flux_B, 2000.0))
+    R = fit_joint_multipass(imgs, F.frame; options = JointLoopOptions(detect = false, initial_prune = false, max_iter = 1), initial_catalog = ini)
+    @test accounted(R, n + 1) && R.initial_dropped.reason[R.initial_dropped.initial_row .== n + 1] == [:unconstrained]
+    # the own-block test (equilibrated blocks of u, v, flux_A, flux_B): two pixels for u, v, flux_A (singular); a
+    # nonsingular block; positions with no rank of their own (singular unless held fixed); flux_B without information
+    eq(G) = (d = sqrt.([G[i, i] for i in 1:4]); G ./ (d * d'))
+    Jt = [1.0 0.5 2.0 0; 0.3 1.0 1.0 0]; Hd = zeros(4, 4, 4); hd = ones(4, 4)
+    Hd[:, :, 1] = eq(Jt' * Jt + [zeros(3, 4); 0 0 0 1])
+    Hd[:, :, 2] = [1 0.2 0 0; 0.2 1 0 0; 0 0 1 0.1; 0 0 0.1 1]
+    Hd[:, :, 3] = [1 1 0 0; 1 1 0 0; 0 0 1 0; 0 0 0 1]
+    Hd[:, :, 4] = [1 0.2 0 0; 0.2 1 0 0; 0 0 1 0; 0 0 0 0]; hd[4, 4] = 0
+    M = zeros(4, 4); V = zeros(4, 4)
+    @test [J._own_block_ok(M, V, Hd, hd, s, true, Float32) for s in 1:4] == [false, true, false, true]
+    @test J._own_block_ok(M, V, Hd, hd, 3, false, Float32)
+    # a real run's source (u, v, a flux; two usable pixels) as Hd stores it, equilibrated in Float32: its unridged
+    # Cholesky succeeds (λmin/λmax 8e-11), the conditional information does not pass
+    H0 = [4252.211735484263 -7787.2342396224485 -0.11094167098757107; -7787.2342396224485 15088.13548092984 0.2021498663246288; -0.11094167098757107 0.2021498663246288 2.8957687291044237e-6]
+    d0 = sqrt.([H0[i, i] for i in 1:3]); H1 = reshape(Float32.(H0 ./ (d0 * d0')), 3, 3, 1)
+    @test !J._own_block_ok(zeros(3, 3), zeros(3, 3), H1, ones(Float32, 3, 1), 1, true, Float32)
+end
+
 @testset "fixed positions in the solver and the errors" begin
     # W13: every other source fixed, in a field with overlapping stamps; one damped step (CG run to convergence) equals
     # the dense system's with the fixed coordinates removed, and their steps are exactly 0
