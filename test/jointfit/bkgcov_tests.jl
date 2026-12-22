@@ -179,6 +179,23 @@ end
     end
 end
 
+@testset "a correction whose covariance is not positive definite is rejected" begin
+    # a real run's source (u, v, one band's flux) whose stamps held two usable pixels: the ridged inverses of its
+    # singular blocks gave Σ + Vi - V0 an eigenvalue of -5e16, and _sky_errors a negative variance
+    Σb = [1110.8058747017506 48.40127592948339 3.917796450819195e7; 48.40127592948339 2.1100197677220747 1.7070345146462326e6; 3.917796450819195e7 1.7070345146462326e6 1.3818065530113242e12]
+    Vi = [12121.449733791918 528.1610009201853 4.275224338249803e8; 528.1610009201853 23.01689850942513 1.862793837482364e7; 4.275224338249803e8 1.862793837482364e7 1.5078696685162965e13]
+    V0 = [4.228513910808507e7 1.8424397599181402e6 1.4913950123140242e12; 1.8424397599181402e6 80278.42366939537 6.4982769913179504e10; 1.4913950123140242e12 6.4982769913179504e10 5.26014370508605e16]
+    w = J.BCWork(4, 3, 1, Float64); act = [1, 2, 3]
+    Σ = reshape(Σb, 3, 3, 1)
+    w.Vi .= Vi; w.V0 .= V0
+    @test eigmin(Symmetric(Σb + Vi - V0)) < 0 && !J._bc_covariance_ok(Σ, 1, act, w)
+    # a healthy correction (Vi ⪰ V0) passes; positive variances with a correlation above 1 do not
+    w.V0 .= Σb ./ 4; w.Vi .= Σb ./ 2
+    @test J._bc_covariance_ok(Σ, 1, act, w)
+    w.V0 .= 0; w.Vi .= [0 2 0; 2 0 0; 0 0 0]
+    @test !J._bc_covariance_ok(reshape(Matrix(1.0I, 3, 3), 3, 3, 1), 1, act, w)
+end
+
 @testset "Float32 stage in Jy-like units" begin
     # data 1e-10 times smaller, weights 1e20 larger: the pair weights would overflow Float32 without their band scaling
     F = nebula_field(; N = 40)

@@ -90,7 +90,8 @@
   pass whose refinement met it (the PSF bootstrap's builder runs one refinement step per pass this way)
 - `initial_prune = true`: if `false`, never drops a source of `initial_catalog` for its significance. Such a source is
   not pruned below `prune_snr_min`, wins a close pair against a detected source (two given sources both stay), and is
-  kept by the terminal step even when its combined flux is not positive. A source no pixel constrains is still dropped
+  kept by the terminal step even when its combined flux is not positive. A source its pixels do not constrain (none
+  left, or too few to determine its position and fluxes) is still dropped
 - `initial_fixed_positions = false`: `true` holds every source of `initial_catalog` at its given position, so only
   its fluxes are fitted (detected sources stay free)
 """
@@ -337,6 +338,34 @@ function _flux_significance(θh::AbstractMatrix, hdiag::AbstractMatrix)
         nb > 0 && (js[s] = acc / sqrt(nb))
     end
     return js
+end
+
+# Whether source `s`'s equilibrated own block (a `Linearization`'s `Hd`, over its parameters with information, the
+# position only if free) is nonsingular to the precision `T` H was accumulated in: every parameter's information
+# conditional on the others, 1/(A⁻¹)_pp, above 100 eps(T) (within a factor of the block's size of its least
+# eigenvalue, and independent of the parameters' order).  `_flux_significance` sees only the fluxes' diagonal, so a
+# source whose usable pixels cannot fix its position passes it (a star beyond a detector's edge, its wing on two
+# unflagged pixels), and its covariance and background-covariance step are then the ridge's.  `M`, `V`: P x P buffers.
+function _own_block_ok(M, V, Hd, hdiag, s, free_position::Bool, ::Type{T}) where {T}
+    use(p) = hdiag[p, s] > 0 && (free_position || p > 2)
+    m = 0
+    @inbounds for p in axes(Hd, 1)
+        use(p) || continue
+        m += 1; k = 0
+        for q in 1:p; use(q) && (M[k += 1, m] = Hd[q, p, s]); end
+    end
+    m <= 1 && return true
+    _chol_upper!(M, m) || return false
+    @inbounds for c in 1:m, r in m:-1:1                  # V = U⁻¹, so A⁻¹ = V Vᵀ
+        t = r == c ? 1.0 : 0.0
+        for j in (r + 1):m; t -= M[r, j] * V[j, c]; end
+        V[r, c] = t / M[r, r]
+    end
+    @inbounds for i in 1:m
+        t = 0.0; for j in i:m; t += V[i, j]^2; end
+        100 * eps(T) * t < 1 || return false
+    end
+    return true
 end
 
 """
@@ -836,7 +865,15 @@ function _terminal_and_finalize(st, θh, born, λ, pass, o::JointLoopOptions, pr
         r = fit_pass(sc, θd, st.rt, f, λ; work = st.work, fixed = fx)
         θh = Float64.(Array(r.θ))
         fixuv === nothing || for s in axes(θh, 2); isfinite(fixuv[1, s]) && (θh[1:2, s] .= view(fixuv, :, s)); end
-        js = _flux_significance(θh, Array(r.lin.hdiag))
+        hd = Array(r.lin.hdiag); js = _flux_significance(θh, hd)
+        # a source its pixels cannot determine is dropped as unconstrained (its own block singular).  shortcut: r.lin
+        # predates the last accepted step, which can change a stamp's usable pixels; the background covariance's
+        # acceptance check catches a block singular only at the final θh. Test the final linearization if that matters
+        # without it
+        Hd = Array(r.lin.Hd); M = zeros(size(Hd, 1), size(Hd, 1)); V = similar(M)
+        for s in axes(θh, 2)
+            isfinite(js[s]) && !_own_block_ok(M, V, Hd, hd, s, fixuv === nothing || !isfinite(fixuv[1, s]), T) && (js[s] = NaN)
+        end
         free!(r.lin); foreach(KA.unsafe_free!, (θd, r.θ)); fx === nothing || KA.unsafe_free!(fx)
         given(s) = irow !== nothing && irow[s] > 0
         # r.lin is from before the fit's last accepted step, so a given source that step moved off its last pixels
